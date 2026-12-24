@@ -92,32 +92,74 @@ func (l *SQLKnownUsersLister) ListKnownUsernames(ctx context.Context) ([]string,
 	return out, rows.Err()
 }
 
-// UserExitHandler serves admin /user-exits CRUD + batch parser and user self-service routed exits.
-type UserExitHandler struct {
-	store      xraywizard.UserExitStore
-	quota      UserExitQuotaChecker
-	knownUsers KnownUsersLister
-	ssrfOpts   agenthub.SSRFOptions
+// RoutedExitNodeSyncer maintains virtual child nodes for non-silent routed user exits.
+type RoutedExitNodeSyncer interface {
+	SyncRoutedExitNode(ctx context.Context, exitID int64) error
+	RemoveRoutedExitNode(ctx context.Context, exitID int64) error
 }
 
-// RegisterUserExitRoutes mounts admin /api/admin/user-exits/* and user /api/user/routed-exits/* endpoints.
-func RegisterUserExitRoutes(
-	mux *http.ServeMux,
-	tokenStore *auth.TokenStore,
-	userRepo auth.UserRepository,
+// UserExitHandler serves admin /user-exits CRUD + batch parser and user self-service routed exits.
+type UserExitHandler struct {
+	store           xraywizard.UserExitStore
+	quota           UserExitQuotaChecker
+	knownUsers      KnownUsersLister
+	ssrfOpts        agenthub.SSRFOptions
+	nodeSyncer      RoutedExitNodeSyncer
+	onConfigChanged func(ctx context.Context, serverID int64)
+}
+
+// NewUserExitHandler constructs a configurable UserExitHandler.
+func NewUserExitHandler(
 	store xraywizard.UserExitStore,
 	quota UserExitQuotaChecker,
 	knownUsers KnownUsersLister,
 	ssrfOpts ...agenthub.SSRFOptions,
-) {
-	if store == nil || tokenStore == nil || userRepo == nil {
-		panic("RegisterUserExitRoutes requires non-nil store, tokenStore, and userRepo")
+) *UserExitHandler {
+	if store == nil {
+		panic("NewUserExitHandler requires non-nil store")
 	}
 	var opt agenthub.SSRFOptions
 	if len(ssrfOpts) > 0 {
 		opt = ssrfOpts[0]
 	}
-	h := &UserExitHandler{store: store, quota: quota, knownUsers: knownUsers, ssrfOpts: opt}
+	return &UserExitHandler{store: store, quota: quota, knownUsers: knownUsers, ssrfOpts: opt}
+}
+
+// WithNodeSyncer enables automatic virtual routed-exit child node sync.
+func (h *UserExitHandler) WithNodeSyncer(syncer RoutedExitNodeSyncer) *UserExitHandler {
+	h.nodeSyncer = syncer
+	return h
+}
+
+// WithConfigChanged sets the callback invoked to recompile server Xray routing on exit mutations.
+func (h *UserExitHandler) WithConfigChanged(fn func(ctx context.Context, serverID int64)) *UserExitHandler {
+	h.onConfigChanged = fn
+	return h
+}
+
+func (h *UserExitHandler) notifyExitServer(ctx context.Context, serverID *int64) {
+	if h.onConfigChanged != nil && serverID != nil && *serverID > 0 {
+		h.onConfigChanged(ctx, *serverID)
+	}
+}
+
+func (h *UserExitHandler) syncExitNode(ctx context.Context, exitID int64) {
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.SyncRoutedExitNode(ctx, exitID)
+	}
+}
+
+func (h *UserExitHandler) removeExitNode(ctx context.Context, exitID int64) {
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.RemoveRoutedExitNode(ctx, exitID)
+	}
+}
+
+// RegisterRoutes mounts admin /api/admin/user-exits/* and user /api/user/routed-exits/* endpoints.
+func (h *UserExitHandler) RegisterRoutes(mux *http.ServeMux, tokenStore *auth.TokenStore, userRepo auth.UserRepository) {
+	if tokenStore == nil || userRepo == nil {
+		panic("UserExitHandler.RegisterRoutes requires non-nil tokenStore and userRepo")
+	}
 	admin := func(fn http.HandlerFunc) http.Handler {
 		return auth.RequireAdmin(tokenStore, userRepo, fn)
 	}
@@ -139,6 +181,22 @@ func RegisterUserExitRoutes(
 	mux.Handle("POST /api/user/routed-exits", user(h.userCreate))
 	mux.Handle("PUT /api/user/routed-exits/{id}", user(h.userUpdate))
 	mux.Handle("DELETE /api/user/routed-exits/{id}", user(h.userDelete))
+}
+
+// RegisterUserExitRoutes mounts admin /api/admin/user-exits/* and user /api/user/routed-exits/* endpoints.
+func RegisterUserExitRoutes(
+	mux *http.ServeMux,
+	tokenStore *auth.TokenStore,
+	userRepo auth.UserRepository,
+	store xraywizard.UserExitStore,
+	quota UserExitQuotaChecker,
+	knownUsers KnownUsersLister,
+	ssrfOpts ...agenthub.SSRFOptions,
+) {
+	if store == nil || tokenStore == nil || userRepo == nil {
+		panic("RegisterUserExitRoutes requires non-nil store, tokenStore, and userRepo")
+	}
+	NewUserExitHandler(store, quota, knownUsers, ssrfOpts...).RegisterRoutes(mux, tokenStore, userRepo)
 }
 
 type userExitUpsertRequest struct {
@@ -250,6 +308,8 @@ func (h *UserExitHandler) adminCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.syncExitNode(r.Context(), rec.ID)
+	h.notifyExitServer(r.Context(), rec.ServerID)
 	respondJSON(w, http.StatusCreated, rec)
 }
 
@@ -268,6 +328,7 @@ func (h *UserExitHandler) adminUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	oldServerID := existing.ServerID
 	var req userExitUpsertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBadRequest(w, "invalid request body")
@@ -307,6 +368,11 @@ func (h *UserExitHandler) adminUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.syncExitNode(r.Context(), existing.ID)
+	h.notifyExitServer(r.Context(), existing.ServerID)
+	if oldServerID != nil && (existing.ServerID == nil || *oldServerID != *existing.ServerID) {
+		h.notifyExitServer(r.Context(), oldServerID)
+	}
 	respondJSON(w, http.StatusOK, existing)
 }
 
@@ -316,6 +382,7 @@ func (h *UserExitHandler) adminDelete(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, "invalid id")
 		return
 	}
+	existing, _ := h.store.GetUserExit(r.Context(), id)
 	if err := h.store.DeleteUserExit(r.Context(), id); err != nil {
 		if errors.Is(err, xraywizard.ErrUserExitNotFound) {
 			writeError(w, http.StatusNotFound, err)
@@ -323,6 +390,10 @@ func (h *UserExitHandler) adminDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	h.removeExitNode(r.Context(), id)
+	if existing != nil {
+		h.notifyExitServer(r.Context(), existing.ServerID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
@@ -386,7 +457,11 @@ func (h *UserExitHandler) adminBatchImport(w http.ResponseWriter, r *http.Reques
 			skipped = append(skipped, fmt.Sprintf("line %d: %v", it.LineNo, err))
 			continue
 		}
+		h.syncExitNode(r.Context(), rec.ID)
 		imported = append(imported, *rec)
+	}
+	if len(imported) > 0 {
+		h.notifyExitServer(r.Context(), req.ServerID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"imported": imported, "skipped": skipped})
 }
@@ -468,6 +543,8 @@ func (h *UserExitHandler) userCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.syncExitNode(r.Context(), rec.ID)
+	h.notifyExitServer(r.Context(), rec.ServerID)
 	respondJSON(w, http.StatusCreated, rec)
 }
 
@@ -492,6 +569,7 @@ func (h *UserExitHandler) userUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, errors.New("forbidden"))
 		return
 	}
+	oldServerID := existing.ServerID
 	var req userExitUpsertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBadRequest(w, "invalid request body")
@@ -513,6 +591,11 @@ func (h *UserExitHandler) userUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := h.store.UpdateUserExit(r.Context(), existing, nil); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	h.syncExitNode(r.Context(), existing.ID)
+	h.notifyExitServer(r.Context(), existing.ServerID)
+	if oldServerID != nil && (existing.ServerID == nil || *oldServerID != *existing.ServerID) {
+		h.notifyExitServer(r.Context(), oldServerID)
 	}
 	respondJSON(w, http.StatusOK, existing)
 }
@@ -542,5 +625,7 @@ func (h *UserExitHandler) userDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.removeExitNode(r.Context(), id)
+	h.notifyExitServer(r.Context(), existing.ServerID)
 	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }

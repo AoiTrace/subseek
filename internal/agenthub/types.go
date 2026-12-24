@@ -39,6 +39,8 @@ const (
 	MsgAgentRegister        = "agent.register"
 	MsgAgentRegisterAck     = "agent.register_ack"
 	MsgAgentHeartbeat       = "agent.heartbeat"
+	MsgAgentLogs            = "agent.logs"
+	MsgAgentLogsResp        = "agent.logs_result"
 	MsgStatsReport          = "stats.report"
 	MsgXrayModeSwitch       = "xray.mode.switch"
 	MsgXrayConfigSync       = "xray.config.sync"
@@ -142,12 +144,21 @@ type ServerRecord struct {
 	LastResetAt       *time.Time `json:"last_reset_at"`
 	LastSeenAt        *time.Time `json:"last_seen_at"`
 	ConfigVersion     int64      `json:"config_version"`
-	CapabilitiesJSON  string     `json:"capabilities_json"`
-	MetricsJSON       string     `json:"metrics_json"`
-	SortOrder         int        `json:"sort_order"`
-	Remark            string     `json:"remark"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	CapabilitiesJSON       string     `json:"capabilities_json"`
+	MetricsJSON            string     `json:"metrics_json"`
+	SortOrder              int        `json:"sort_order"`
+	Remark                 string     `json:"remark"`
+	DDNSEnabled            bool       `json:"ddns_enabled"`
+	IPv6Enabled            bool       `json:"ipv6_enabled"`
+	SelfStealEnabled       bool       `json:"self_steal_enabled"`
+	HideIP                 bool       `json:"hide_ip"`
+	ExpiresAt              *time.Time `json:"expires_at"`
+	RenewalPrice           float64    `json:"renewal_price"`
+	RenewalCurrency        string     `json:"renewal_currency"`
+	RenewalCycle           string     `json:"renewal_cycle"`
+	TrafficCalibratedBytes int64      `json:"traffic_calibrated_bytes"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 // RegisterPayload is sent by an agent during handshake.
@@ -200,12 +211,36 @@ type HeartbeatPayload struct {
 // UserTrafficDelta holds per-user incremental traffic and live connection telemetry.
 type UserTrafficDelta struct {
 	Email       string   `json:"email"`
+	InboundTag  string   `json:"inbound_tag,omitempty"`
 	UpBytes     int64    `json:"up_bytes"`
 	DownBytes   int64    `json:"down_bytes"`
 	PeakUpBps   int64    `json:"peak_up_bps"`
 	PeakDownBps int64    `json:"peak_down_bps"`
 	ActiveConns int      `json:"active_conns"`
 	OnlineIPs   []string `json:"online_ips"`
+}
+
+// AgentLogsRequest asks an online agent to return recent ring-buffer log lines.
+type AgentLogsRequest struct {
+	Lines int    `json:"lines"`
+	Level string `json:"level,omitempty"`
+	Query string `json:"query,omitempty"`
+}
+
+// AgentLogEntry is one structured log entry returned by agent.logs_result.
+type AgentLogEntry struct {
+	Time   string `json:"time"`
+	Level  string `json:"level"`
+	Source string `json:"source"`
+	Msg    string `json:"msg"`
+}
+
+// AgentLogsResponse is the agent response to agent.logs.
+type AgentLogsResponse struct {
+	OK       bool            `json:"ok"`
+	Lines    []AgentLogEntry `json:"lines"`
+	RawLines []string        `json:"raw_lines"`
+	Error    string          `json:"error,omitempty"`
 }
 
 // InboundTrafficDelta holds per-inbound traffic deltas.

@@ -1221,6 +1221,42 @@ func (h *Hub) ScanXrayInbounds(ctx context.Context, serverID int64, includeUsers
 	return &out, nil
 }
 
+// FetchAgentLogs requests recent ring-buffer logs from an online agent via agent.logs / agent.logs_result.
+func (h *Hub) FetchAgentLogs(ctx context.Context, serverID int64, req AgentLogsRequest, timeout ...time.Duration) (*AgentLogsResponse, error) {
+	if req.Lines <= 0 {
+		req.Lines = 200
+	}
+	if req.Lines > 2000 {
+		req.Lines = 2000
+	}
+	req.Level = strings.TrimSpace(req.Level)
+	req.Query = strings.TrimSpace(req.Query)
+	to := 10 * time.Second
+	if len(timeout) > 0 && timeout[0] > 0 {
+		to = timeout[0]
+	}
+	resp, err := h.RequestCommand(ctx, serverID, MsgAgentLogs, req, to)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("fetch agent logs timed out: %w", err)
+		}
+		return nil, err
+	}
+	var out AgentLogsResponse
+	if len(resp.Payload) > 0 {
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			return nil, fmt.Errorf("decode agent logs response: %w", err)
+		}
+	}
+	if out.Lines == nil {
+		out.Lines = []AgentLogEntry{}
+	}
+	if out.RawLines == nil {
+		out.RawLines = []string{}
+	}
+	return &out, nil
+}
+
 // PushRateLimits hot-pushes merged rate limit rules to an agent.
 func (h *Hub) PushRateLimits(ctx context.Context, serverID int64, req RateLimitPushPayload) (string, error) {
 	return h.DispatchCommand(ctx, serverID, MsgRateLimitPush, req)

@@ -1,12 +1,12 @@
 package handler
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"github.com/AoiTrace/subseek/internal/logger"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,7 +15,10 @@ import (
 	"time"
 
 	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/nodesync"
 	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/xraywizard"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser"
 	"gopkg.in/yaml.v3"
@@ -140,23 +143,58 @@ func parseFetchedSubscriptionContent(body []byte) ([]map[string]any, string, err
 	return clashConfig.Proxies, "Clash YAML", nil
 }
 
+// NodesHandler is the exported alias for configuring reverse inbound sync and URI resolution.
+type NodesHandler = nodesHandler
+
 type nodesHandler struct {
 	repo            *storage.TrafficRepository
 	subscribeDir    string
 	yamlSyncManager *YAMLSyncManager
+	inboundStore    xraywizard.InboundStore
+	nodeSyncer      InboundNodeSyncer
+	onConfigChanged func(ctx context.Context, serverID int64)
+	entryResolver   nodesync.EntryResolver
 }
 
-// NewNodesHandler returns an admin-only handler that manages proxy nodes.
-func NewNodesHandler(repo *storage.TrafficRepository, subscribeDir string) http.Handler {
+// NewConfigurableNodesHandler returns a nodes handler supporting optional Phase 3 dependencies.
+func NewConfigurableNodesHandler(repo *storage.TrafficRepository, subscribeDir string) *nodesHandler {
 	if repo == nil {
 		panic("nodes handler requires repository")
 	}
-
 	return &nodesHandler{
 		repo:            repo,
 		subscribeDir:    subscribeDir,
 		yamlSyncManager: NewYAMLSyncManager(subscribeDir),
 	}
+}
+
+// WithInboundStore enables reverse toggle/delete sync from /nodes to xray_inbounds.
+func (h *nodesHandler) WithInboundStore(store xraywizard.InboundStore) *nodesHandler {
+	h.inboundStore = store
+	return h
+}
+
+// WithNodeSyncer enables cascading child-node cleanup when deleting a managed node.
+func (h *nodesHandler) WithNodeSyncer(syncer InboundNodeSyncer) *nodesHandler {
+	h.nodeSyncer = syncer
+	return h
+}
+
+// WithConfigChanged sets the callback invoked when a managed node toggles or deletes its inbound.
+func (h *nodesHandler) WithConfigChanged(fn func(ctx context.Context, serverID int64)) *nodesHandler {
+	h.onConfigChanged = fn
+	return h
+}
+
+// WithEntryResolver configures forward-chain entry rewriting for GET /api/admin/nodes/uris.
+func (h *nodesHandler) WithEntryResolver(resolver nodesync.EntryResolver) *nodesHandler {
+	h.entryResolver = resolver
+	return h
+}
+
+// NewNodesHandler returns an admin-only handler that manages proxy nodes.
+func NewNodesHandler(repo *storage.TrafficRepository, subscribeDir string) http.Handler {
+	return NewConfigurableNodesHandler(repo, subscribeDir)
 }
 
 func (h *nodesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +205,8 @@ func (h *nodesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 节点管理列表的隐藏 / 取消隐藏(见 nodes_hidden.go)
 	case path == "hidden" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		h.handleHiddenNodes(w, r)
+	case path == "uris" && r.Method == http.MethodGet:
+		h.handleListURIs(w, r)
 	case path == "" && r.Method == http.MethodGet:
 		h.handleList(w, r)
 	case path == "" && r.Method == http.MethodPost:
@@ -189,9 +229,9 @@ func (h *nodesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/config") && r.Method == http.MethodPut:
 		idSegment := strings.TrimSuffix(path, "/config")
 		h.handleUpdateConfig(w, r, idSegment)
-	case path != "" && path != "batch" && path != "fetch-subscription" && !strings.HasSuffix(path, "/probe-binding") && !strings.HasSuffix(path, "/server") && !strings.HasSuffix(path, "/restore-server") && !strings.HasSuffix(path, "/config") && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
+	case path != "" && path != "batch" && path != "fetch-subscription" && path != "uris" && !strings.HasSuffix(path, "/probe-binding") && !strings.HasSuffix(path, "/server") && !strings.HasSuffix(path, "/restore-server") && !strings.HasSuffix(path, "/config") && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
 		h.handleUpdate(w, r, path)
-	case path != "" && path != "batch" && path != "fetch-subscription" && r.Method == http.MethodDelete:
+	case path != "" && path != "batch" && path != "fetch-subscription" && path != "uris" && r.Method == http.MethodDelete:
 		h.handleDelete(w, r, path)
 	case path == "clear" && r.Method == http.MethodPost:
 		h.handleClearAll(w, r)
@@ -401,8 +441,9 @@ func (h *nodesHandler) handleUpdate(w http.ResponseWriter, r *http.Request, idSe
 		return
 	}
 
-	// Save old node name for YAML sync
+	// Save old node name and enabled flag for YAML & inbound reverse sync
 	oldNodeName := existing.NodeName
+	oldEnabled := existing.Enabled
 
 	var req nodeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -513,6 +554,16 @@ func (h *nodesHandler) handleUpdate(w http.ResponseWriter, r *http.Request, idSe
 	}
 
 	logger.Info("[节点更新] 数据库更新成功 - 节点ID, 节点名称", "id", updated.ID, "node_name", updated.NodeName)
+
+	// Reverse-sync enabled state to underlying managed xray_inbound when toggled in /nodes.
+	if req.hasEnabled() && updated.Enabled != oldEnabled && updated.ManagedInboundID != nil && *updated.ManagedInboundID > 0 && h.inboundStore != nil {
+		if inb, ierr := h.inboundStore.GetInbound(r.Context(), *updated.ManagedInboundID); ierr == nil {
+			inb.Enabled = updated.Enabled
+			if uerr := h.inboundStore.UpdateInbound(r.Context(), inb); uerr == nil && h.onConfigChanged != nil {
+				h.onConfigChanged(r.Context(), inb.ServerID)
+			}
+		}
+	}
 
 	// Sync node changes to YAML files using the sync manager
 	if updated.ClashConfig != "" {
@@ -808,6 +859,8 @@ func (h *nodesHandler) handleDelete(w http.ResponseWriter, r *http.Request, idSe
 		return
 	}
 
+	h.reverseDeleteManagedInbound(r.Context(), node)
+
 	// Sync deletion to YAML files using the sync manager
 	if node.NodeName != "" {
 		if err := h.yamlSyncManager.DeleteNode(node.NodeName); err != nil {
@@ -860,14 +913,16 @@ func (h *nodesHandler) handleBatchDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Get all node names before deletion for YAML sync
+	// Get all nodes before deletion for YAML & managed inbound reverse sync
 	nodeNames := make([]string, 0, len(req.NodeIDs))
+	deletedTargets := make([]storage.Node, 0, len(req.NodeIDs))
 	for _, id := range req.NodeIDs {
 		node, err := h.repo.GetNode(r.Context(), id, username)
 		if err != nil {
 			// Skip nodes that don't exist or can't be accessed
 			continue
 		}
+		deletedTargets = append(deletedTargets, node)
 		if node.NodeName != "" {
 			nodeNames = append(nodeNames, node.NodeName)
 		}
@@ -875,11 +930,12 @@ func (h *nodesHandler) handleBatchDelete(w http.ResponseWriter, r *http.Request)
 
 	// Delete nodes from database
 	deletedCount := 0
-	for _, id := range req.NodeIDs {
-		if err := h.repo.DeleteNode(r.Context(), id, username); err != nil {
+	for _, node := range deletedTargets {
+		if err := h.repo.DeleteNode(r.Context(), node.ID, username); err != nil {
 			// Continue with other deletions even if one fails
 			continue
 		}
+		h.reverseDeleteManagedInbound(r.Context(), node)
 		deletedCount++
 	}
 
@@ -1249,11 +1305,15 @@ type nodeDTO struct {
 	Tags              []string  `json:"tags"`
 	OriginalServer    string    `json:"original_server"`
 	ProbeServer       string    `json:"probe_server"`
-	ChainProxyNodeID  *int64    `json:"chain_proxy_node_id"`
-	RelayGroupName    string    `json:"relay_group_name"`
-	RelayGroupNodeIDs []int64   `json:"relay_group_node_ids"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ChainProxyNodeID      *int64    `json:"chain_proxy_node_id"`
+	RelayGroupName        string    `json:"relay_group_name"`
+	RelayGroupNodeIDs     []int64   `json:"relay_group_node_ids"`
+	ManagedServerID       *int64    `json:"managed_server_id"`
+	ManagedInboundID      *int64    `json:"managed_inbound_id"`
+	RoutedParentInboundID *int64    `json:"routed_parent_inbound_id"`
+	RoutedUserExitID      *int64    `json:"routed_user_exit_id"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 func convertNode(node storage.Node) nodeDTO {
@@ -1266,23 +1326,27 @@ func convertNode(node storage.Node) nodeDTO {
 		relayGroupNodeIDs = []int64{}
 	}
 	return nodeDTO{
-		ID:                node.ID,
-		RawURL:            node.RawURL,
-		NodeName:          node.NodeName,
-		Protocol:          node.Protocol,
-		ParsedConfig:      node.ParsedConfig,
-		ClashConfig:       node.ClashConfig,
-		Enabled:           node.Enabled,
-		ProbeEnabled:      node.ProbeEnabled,
-		Tag:               node.Tag,
-		Tags:              tags,
-		OriginalServer:    node.OriginalServer,
-		ProbeServer:       node.ProbeServer,
-		ChainProxyNodeID:  node.ChainProxyNodeID,
-		RelayGroupName:    node.RelayGroupName,
-		RelayGroupNodeIDs: relayGroupNodeIDs,
-		CreatedAt:         node.CreatedAt,
-		UpdatedAt:         node.UpdatedAt,
+		ID:                    node.ID,
+		RawURL:                node.RawURL,
+		NodeName:              node.NodeName,
+		Protocol:              node.Protocol,
+		ParsedConfig:          node.ParsedConfig,
+		ClashConfig:           node.ClashConfig,
+		Enabled:               node.Enabled,
+		ProbeEnabled:          node.ProbeEnabled,
+		Tag:                   node.Tag,
+		Tags:                  tags,
+		OriginalServer:        node.OriginalServer,
+		ProbeServer:           node.ProbeServer,
+		ChainProxyNodeID:      node.ChainProxyNodeID,
+		RelayGroupName:        node.RelayGroupName,
+		RelayGroupNodeIDs:     relayGroupNodeIDs,
+		ManagedServerID:       node.ManagedServerID,
+		ManagedInboundID:      node.ManagedInboundID,
+		RoutedParentInboundID: node.RoutedParentInboundID,
+		RoutedUserExitID:      node.RoutedUserExitID,
+		CreatedAt:             node.CreatedAt,
+		UpdatedAt:             node.UpdatedAt,
 	}
 }
 
@@ -1605,4 +1669,64 @@ func missingRequiredClashField(cfg map[string]interface{}) string {
 		}
 	}
 	return "port"
+}
+
+func (h *nodesHandler) reverseDeleteManagedInbound(ctx context.Context, node storage.Node) {
+	if node.ManagedInboundID == nil || *node.ManagedInboundID <= 0 {
+		return
+	}
+	inbID := *node.ManagedInboundID
+	var serverID int64
+	if node.ManagedServerID != nil {
+		serverID = *node.ManagedServerID
+	}
+	if h.inboundStore != nil {
+		if inb, err := h.inboundStore.GetInbound(ctx, inbID); err == nil {
+			serverID = inb.ServerID
+		}
+		if err := h.inboundStore.DeleteInbound(ctx, inbID); err != nil && !errors.Is(err, xraywizard.ErrInboundNotFound) {
+			logger.Warn("[节点删除] 反向删除受管入站失败", "inbound_id", inbID, "error", err)
+		} else if h.onConfigChanged != nil && serverID > 0 {
+			h.onConfigChanged(ctx, serverID)
+		}
+	}
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.RemoveInboundNodes(ctx, inbID)
+	}
+}
+
+func (h *nodesHandler) handleListURIs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var filter nodesync.URIFilter
+	filter.Username = strings.TrimSpace(q.Get("username"))
+	if raw := strings.TrimSpace(q.Get("server_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeBadRequest(w, "无效的 server_id")
+			return
+		}
+		filter.ServerID = v
+	}
+	if raw := strings.TrimSpace(q.Get("inbound_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeBadRequest(w, "无效的 inbound_id")
+			return
+		}
+		filter.InboundID = v
+	}
+	if raw := strings.TrimSpace(q.Get("package_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeBadRequest(w, "无效的 package_id")
+			return
+		}
+		filter.PackageID = v
+	}
+	items, err := nodesync.ListUserInboundURIs(r.Context(), h.repo.DB(), filter, h.entryResolver)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }

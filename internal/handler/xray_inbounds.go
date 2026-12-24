@@ -13,32 +13,49 @@ import (
 	"github.com/AoiTrace/subseek/internal/xraywizard"
 )
 
+// InboundNodeSyncer synchronizes xray_inbounds lifecycle events into the nodes table.
+type InboundNodeSyncer interface {
+	SyncInbound(ctx context.Context, inboundID int64) error
+	RemoveInboundNodes(ctx context.Context, inboundID int64) error
+}
+
 // XrayInboundHandler serves the 31+ protocol wizard, inbound CRUD, load balancers, and routing compiler preview.
 type XrayInboundHandler struct {
 	inbounds        xraywizard.InboundStore
 	userExits       xraywizard.UserExitStore
 	hub             *agenthub.Hub
+	nodeSyncer      InboundNodeSyncer
 	onConfigChanged func(ctx context.Context, serverID int64)
 }
 
-// RegisterXrayInboundRoutes mounts all Xray wizard, inbound, load balancer, and routing preview APIs.
-func RegisterXrayInboundRoutes(
-	mux *http.ServeMux,
-	tokenStore *auth.TokenStore,
-	userRepo auth.UserRepository,
+// NewXrayInboundHandler constructs a configurable XrayInboundHandler.
+func NewXrayInboundHandler(
 	inboundStore xraywizard.InboundStore,
 	userExitStore xraywizard.UserExitStore,
 	hub *agenthub.Hub,
 	onConfigChanged ...func(ctx context.Context, serverID int64),
-) {
-	if inboundStore == nil || tokenStore == nil || userRepo == nil {
-		panic("RegisterXrayInboundRoutes requires non-nil inboundStore, tokenStore, and userRepo")
+) *XrayInboundHandler {
+	if inboundStore == nil {
+		panic("NewXrayInboundHandler requires non-nil inboundStore")
 	}
 	var cb func(ctx context.Context, serverID int64)
 	if len(onConfigChanged) > 0 {
 		cb = onConfigChanged[0]
 	}
-	h := &XrayInboundHandler{inbounds: inboundStore, userExits: userExitStore, hub: hub, onConfigChanged: cb}
+	return &XrayInboundHandler{inbounds: inboundStore, userExits: userExitStore, hub: hub, onConfigChanged: cb}
+}
+
+// WithNodeSyncer enables automatic inbound -> nodes synchronization on create, update, and delete.
+func (h *XrayInboundHandler) WithNodeSyncer(syncer InboundNodeSyncer) *XrayInboundHandler {
+	h.nodeSyncer = syncer
+	return h
+}
+
+// RegisterRoutes mounts all Xray wizard, inbound, load balancer, and routing preview APIs.
+func (h *XrayInboundHandler) RegisterRoutes(mux *http.ServeMux, tokenStore *auth.TokenStore, userRepo auth.UserRepository) {
+	if tokenStore == nil || userRepo == nil {
+		panic("XrayInboundHandler.RegisterRoutes requires non-nil tokenStore and userRepo")
+	}
 	admin := func(fn http.HandlerFunc) http.Handler {
 		return auth.RequireAdmin(tokenStore, userRepo, fn)
 	}
@@ -61,6 +78,22 @@ func RegisterXrayInboundRoutes(
 	mux.Handle("DELETE /api/xray/load-balancers/{id}", admin(h.deleteLoadBalancer))
 
 	mux.Handle("GET /api/servers/{id}/xray-routing-preview", admin(h.previewServerRouting))
+}
+
+// RegisterXrayInboundRoutes mounts all Xray wizard, inbound, load balancer, and routing preview APIs.
+func RegisterXrayInboundRoutes(
+	mux *http.ServeMux,
+	tokenStore *auth.TokenStore,
+	userRepo auth.UserRepository,
+	inboundStore xraywizard.InboundStore,
+	userExitStore xraywizard.UserExitStore,
+	hub *agenthub.Hub,
+	onConfigChanged ...func(ctx context.Context, serverID int64),
+) {
+	if inboundStore == nil || tokenStore == nil || userRepo == nil {
+		panic("RegisterXrayInboundRoutes requires non-nil inboundStore, tokenStore, and userRepo")
+	}
+	NewXrayInboundHandler(inboundStore, userExitStore, hub, onConfigChanged...).RegisterRoutes(mux, tokenStore, userRepo)
 }
 
 func (h *XrayInboundHandler) getMatrix(w http.ResponseWriter, _ *http.Request) {
@@ -227,6 +260,9 @@ func (h *XrayInboundHandler) createInbound(w http.ResponseWriter, r *http.Reques
 			nginxMsgID = id
 		}
 	}
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.SyncInbound(r.Context(), rec.ID)
+	}
 	if h.onConfigChanged != nil {
 		h.onConfigChanged(r.Context(), rec.ServerID)
 	}
@@ -287,6 +323,9 @@ func (h *XrayInboundHandler) updateInbound(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.SyncInbound(r.Context(), existing.ID)
+	}
 	if h.onConfigChanged != nil {
 		h.onConfigChanged(r.Context(), existing.ServerID)
 	}
@@ -307,6 +346,9 @@ func (h *XrayInboundHandler) deleteInbound(w http.ResponseWriter, r *http.Reques
 		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	if h.nodeSyncer != nil {
+		_ = h.nodeSyncer.RemoveInboundNodes(r.Context(), id)
 	}
 	if h.onConfigChanged != nil && existing != nil {
 		h.onConfigChanged(r.Context(), existing.ServerID)

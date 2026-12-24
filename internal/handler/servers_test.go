@@ -47,7 +47,13 @@ CREATE TABLE servers (
     traffic_limit_bytes INTEGER NOT NULL DEFAULT 0, traffic_used_up INTEGER NOT NULL DEFAULT 0, traffic_used_down INTEGER NOT NULL DEFAULT 0,
     reset_cycle TEXT NOT NULL DEFAULT 'monthly', reset_day INTEGER NOT NULL DEFAULT 1, last_reset_at DATETIME, last_seen_at DATETIME,
     config_version INTEGER NOT NULL DEFAULT 0, capabilities_json TEXT NOT NULL DEFAULT '{}', metrics_json TEXT NOT NULL DEFAULT '{}',
-    sort_order INTEGER NOT NULL DEFAULT 0, remark TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    sort_order INTEGER NOT NULL DEFAULT 0, remark TEXT NOT NULL DEFAULT '',
+    ddns_enabled INTEGER NOT NULL DEFAULT 0, ipv6_enabled INTEGER NOT NULL DEFAULT 0,
+    self_steal_enabled INTEGER NOT NULL DEFAULT 0, hide_ip INTEGER NOT NULL DEFAULT 0,
+    expires_at DATETIME, renewal_price REAL NOT NULL DEFAULT 0,
+    renewal_currency TEXT NOT NULL DEFAULT 'CNY', renewal_cycle TEXT NOT NULL DEFAULT 'monthly',
+    traffic_calibrated_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE load_balancers (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL UNIQUE, name TEXT NOT NULL, strategy TEXT NOT NULL DEFAULT 'roundRobin',

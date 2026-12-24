@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -50,6 +51,15 @@ CREATE TABLE IF NOT EXISTS servers (
     metrics_json        TEXT NOT NULL DEFAULT '{}',
     sort_order          INTEGER NOT NULL DEFAULT 0,
     remark              TEXT NOT NULL DEFAULT '',
+    ddns_enabled        INTEGER NOT NULL DEFAULT 0,
+    ipv6_enabled        INTEGER NOT NULL DEFAULT 0,
+    self_steal_enabled  INTEGER NOT NULL DEFAULT 0,
+    hide_ip             INTEGER NOT NULL DEFAULT 0,
+    expires_at          DATETIME,
+    renewal_price       REAL NOT NULL DEFAULT 0,
+    renewal_currency    TEXT NOT NULL DEFAULT 'CNY',
+    renewal_cycle       TEXT NOT NULL DEFAULT 'monthly',
+    traffic_calibrated_bytes INTEGER NOT NULL DEFAULT 0,
     created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -436,4 +446,129 @@ func (r *TrafficRepository) migrateSubseekSchema() error {
 	}
 
 	return nil
+}
+
+type columnSpec struct {
+	name       string
+	definition string
+}
+
+var phase3NodeColumns = []columnSpec{
+	{name: "managed_server_id", definition: "INTEGER"},
+	{name: "managed_inbound_id", definition: "INTEGER"},
+	{name: "routed_parent_inbound_id", definition: "INTEGER"},
+	{name: "routed_user_exit_id", definition: "INTEGER"},
+}
+
+var phase3ServerColumns = []columnSpec{
+	{name: "ddns_enabled", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{name: "ipv6_enabled", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{name: "self_steal_enabled", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{name: "hide_ip", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{name: "expires_at", definition: "DATETIME"},
+	{name: "renewal_price", definition: "REAL NOT NULL DEFAULT 0"},
+	{name: "renewal_currency", definition: "TEXT NOT NULL DEFAULT 'CNY'"},
+	{name: "renewal_cycle", definition: "TEXT NOT NULL DEFAULT 'monthly'"},
+	{name: "traffic_calibrated_bytes", definition: "INTEGER NOT NULL DEFAULT 0"},
+}
+
+var allowedMigrationTables = map[string]struct{}{
+	"nodes":   {},
+	"servers": {},
+}
+
+func tableExists(db *sql.DB, table string) (bool, error) {
+	var name string
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func ensureTableColumn(db *sql.DB, table, column, definition string) error {
+	if _, ok := allowedMigrationTables[table]; !ok {
+		return fmt.Errorf("migration table %q is not allowed", table)
+	}
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid        int
+			colName    string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &colName, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan %s table info: %w", table, err)
+		}
+		if strings.EqualFold(colName, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s table info: %w", table, err)
+	}
+
+	alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)
+	if _, err := db.Exec(alter); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
+// EnsurePhase3Schema idempotently adds Phase 3 columns and indexes to nodes and servers.
+func EnsurePhase3Schema(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("database handle is nil")
+	}
+
+	hasNodes, err := tableExists(db, "nodes")
+	if err != nil {
+		return fmt.Errorf("check nodes table: %w", err)
+	}
+	if hasNodes {
+		for _, col := range phase3NodeColumns {
+			if err := ensureTableColumn(db, "nodes", col.name, col.definition); err != nil {
+				return err
+			}
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_nodes_managed_inbound ON nodes(managed_inbound_id)`); err != nil {
+			return fmt.Errorf("create idx_nodes_managed_inbound: %w", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_nodes_managed_server ON nodes(managed_server_id)`); err != nil {
+			return fmt.Errorf("create idx_nodes_managed_server: %w", err)
+		}
+	}
+
+	hasServers, err := tableExists(db, "servers")
+	if err != nil {
+		return fmt.Errorf("check servers table: %w", err)
+	}
+	if hasServers {
+		for _, col := range phase3ServerColumns {
+			if err := ensureTableColumn(db, "servers", col.name, col.definition); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// EnsurePhase3Schema runs the idempotent Phase 3 migration on the repository's database.
+func (r *TrafficRepository) EnsurePhase3Schema() error {
+	if r == nil || r.db == nil {
+		return fmt.Errorf("traffic repository not initialized")
+	}
+	return EnsurePhase3Schema(r.db)
 }

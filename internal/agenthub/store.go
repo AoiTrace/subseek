@@ -49,7 +49,10 @@ const serverSelectCols = `id, name, host, agent_domain, backup_master_urls, grou
 	token_hash, token_prefix, hmac_secret_enc, status, agent_version, xray_version, region,
 	traffic_source, traffic_unit, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down,
 	reset_cycle, reset_day, last_reset_at, last_seen_at, config_version, capabilities_json, metrics_json,
-	sort_order, remark, created_at, updated_at`
+	sort_order, remark,
+	ddns_enabled, ipv6_enabled, self_steal_enabled, hide_ip,
+	expires_at, renewal_price, renewal_currency, renewal_cycle, traffic_calibrated_bytes,
+	created_at, updated_at`
 
 func (s *SQLServerStore) ListServerGroups(ctx context.Context) ([]ServerGroupRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name, description, sort_order, created_at, updated_at FROM server_groups ORDER BY sort_order ASC, id ASC`)
@@ -116,11 +119,48 @@ func (s *SQLServerStore) DeleteServerGroup(ctx context.Context, id int64) error 
 	return nil
 }
 
+func parseNullableSQLiteTime(raw sql.NullString) *time.Time {
+	if !raw.Valid || raw.String == "" {
+		return nil
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05",
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, raw.String); err == nil {
+			u := t.UTC()
+			return &u
+		}
+	}
+	return nil
+}
+
+func formatNullableTime(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return t.UTC().Format("2006-01-02 15:04:05")
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func scanServer(row interface{ Scan(...any) error }) (*ServerRecord, error) {
 	var rec ServerRecord
 	var backupRaw string
 	var groupID sql.NullInt64
-	var lastReset, lastSeen sql.NullTime
+	var lastReset, lastSeen sql.NullString
+	var ddnsEnabled, ipv6Enabled, selfStealEnabled, hideIP int
+	var expiresAt sql.NullString
 	err := row.Scan(
 		&rec.ID, &rec.Name, &rec.Host, &rec.AgentDomain, &backupRaw, &groupID,
 		&rec.Role, &rec.CommMode, &rec.XrayMode,
@@ -130,7 +170,10 @@ func scanServer(row interface{ Scan(...any) error }) (*ServerRecord, error) {
 		&rec.TrafficLimitBytes, &rec.TrafficUsedUp, &rec.TrafficUsedDown,
 		&rec.ResetCycle, &rec.ResetDay, &lastReset, &lastSeen,
 		&rec.ConfigVersion, &rec.CapabilitiesJSON, &rec.MetricsJSON,
-		&rec.SortOrder, &rec.Remark, &rec.CreatedAt, &rec.UpdatedAt,
+		&rec.SortOrder, &rec.Remark,
+		&ddnsEnabled, &ipv6Enabled, &selfStealEnabled, &hideIP,
+		&expiresAt, &rec.RenewalPrice, &rec.RenewalCurrency, &rec.RenewalCycle, &rec.TrafficCalibratedBytes,
+		&rec.CreatedAt, &rec.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -144,14 +187,13 @@ func scanServer(row interface{ Scan(...any) error }) (*ServerRecord, error) {
 		v := groupID.Int64
 		rec.GroupID = &v
 	}
-	if lastReset.Valid {
-		t := lastReset.Time
-		rec.LastResetAt = &t
-	}
-	if lastSeen.Valid {
-		t := lastSeen.Time
-		rec.LastSeenAt = &t
-	}
+	rec.LastResetAt = parseNullableSQLiteTime(lastReset)
+	rec.LastSeenAt = parseNullableSQLiteTime(lastSeen)
+	rec.DDNSEnabled = ddnsEnabled != 0
+	rec.IPv6Enabled = ipv6Enabled != 0
+	rec.SelfStealEnabled = selfStealEnabled != 0
+	rec.HideIP = hideIP != 0
+	rec.ExpiresAt = parseNullableSQLiteTime(expiresAt)
 	return &rec, nil
 }
 
@@ -224,6 +266,18 @@ func normalizeServerDefaults(rec *ServerRecord) {
 	if rec.MetricsJSON == "" {
 		rec.MetricsJSON = "{}"
 	}
+	if rec.RenewalCurrency == "" {
+		rec.RenewalCurrency = "CNY"
+	}
+	if rec.RenewalCycle == "" {
+		rec.RenewalCycle = "monthly"
+	}
+	if rec.RenewalPrice < 0 {
+		rec.RenewalPrice = 0
+	}
+	if rec.TrafficCalibratedBytes < 0 {
+		rec.TrafficCalibratedBytes = 0
+	}
 	if rec.BackupMasterURLs == nil {
 		rec.BackupMasterURLs = []string{}
 	}
@@ -244,12 +298,18 @@ func (s *SQLServerStore) CreateServer(ctx context.Context, rec *ServerRecord) er
 		name, host, agent_domain, backup_master_urls, group_id, role, comm_mode, xray_mode,
 		token_hash, token_prefix, hmac_secret_enc, status, agent_version, xray_version, region,
 		traffic_source, traffic_unit, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down,
-		reset_cycle, reset_day, config_version, capabilities_json, metrics_json, sort_order, remark, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		reset_cycle, reset_day, config_version, capabilities_json, metrics_json, sort_order, remark,
+		ddns_enabled, ipv6_enabled, self_steal_enabled, hide_ip,
+		expires_at, renewal_price, renewal_currency, renewal_cycle, traffic_calibrated_bytes,
+		created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.Name, rec.Host, rec.AgentDomain, string(backupJSON), groupID, rec.Role, rec.CommMode, rec.XrayMode,
 		rec.TokenHash, rec.TokenPrefix, rec.HMACSecretEnc, rec.Status, rec.AgentVersion, rec.XrayVersion, rec.Region,
 		rec.TrafficSource, rec.TrafficUnit, rec.TrafficDirection, rec.TrafficLimitBytes, rec.TrafficUsedUp, rec.TrafficUsedDown,
-		rec.ResetCycle, rec.ResetDay, rec.ConfigVersion, rec.CapabilitiesJSON, rec.MetricsJSON, rec.SortOrder, rec.Remark, now, now,
+		rec.ResetCycle, rec.ResetDay, rec.ConfigVersion, rec.CapabilitiesJSON, rec.MetricsJSON, rec.SortOrder, rec.Remark,
+		boolToInt(rec.DDNSEnabled), boolToInt(rec.IPv6Enabled), boolToInt(rec.SelfStealEnabled), boolToInt(rec.HideIP),
+		formatNullableTime(rec.ExpiresAt), rec.RenewalPrice, rec.RenewalCurrency, rec.RenewalCycle, rec.TrafficCalibratedBytes,
+		now, now,
 	)
 	if err != nil {
 		return err
@@ -278,11 +338,17 @@ func (s *SQLServerStore) UpdateServer(ctx context.Context, rec *ServerRecord) er
 	res, err := s.db.ExecContext(ctx, `UPDATE servers SET
 		name = ?, host = ?, agent_domain = ?, backup_master_urls = ?, group_id = ?, role = ?, comm_mode = ?, xray_mode = ?,
 		region = ?, traffic_source = ?, traffic_unit = ?, traffic_direction = ?, traffic_limit_bytes = ?,
-		reset_cycle = ?, reset_day = ?, sort_order = ?, remark = ?, updated_at = ?
+		reset_cycle = ?, reset_day = ?, sort_order = ?, remark = ?,
+		ddns_enabled = ?, ipv6_enabled = ?, self_steal_enabled = ?, hide_ip = ?,
+		expires_at = ?, renewal_price = ?, renewal_currency = ?, renewal_cycle = ?, traffic_calibrated_bytes = ?,
+		updated_at = ?
 		WHERE id = ?`,
 		rec.Name, rec.Host, rec.AgentDomain, string(backupJSON), groupID, rec.Role, rec.CommMode, rec.XrayMode,
 		rec.Region, rec.TrafficSource, rec.TrafficUnit, rec.TrafficDirection, rec.TrafficLimitBytes,
-		rec.ResetCycle, rec.ResetDay, rec.SortOrder, rec.Remark, now, rec.ID,
+		rec.ResetCycle, rec.ResetDay, rec.SortOrder, rec.Remark,
+		boolToInt(rec.DDNSEnabled), boolToInt(rec.IPv6Enabled), boolToInt(rec.SelfStealEnabled), boolToInt(rec.HideIP),
+		formatNullableTime(rec.ExpiresAt), rec.RenewalPrice, rec.RenewalCurrency, rec.RenewalCycle, rec.TrafficCalibratedBytes,
+		now, rec.ID,
 	)
 	if err != nil {
 		return err

@@ -153,12 +153,21 @@ type Server struct {
 	LastResetAt       *time.Time `json:"last_reset_at"`
 	LastSeenAt        *time.Time `json:"last_seen_at"`
 	ConfigVersion     int64      `json:"config_version"`
-	CapabilitiesJSON  string     `json:"capabilities_json"`
-	MetricsJSON       string     `json:"metrics_json"`
-	SortOrder         int        `json:"sort_order"`
-	Remark            string     `json:"remark"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	CapabilitiesJSON       string     `json:"capabilities_json"`
+	MetricsJSON            string     `json:"metrics_json"`
+	SortOrder              int        `json:"sort_order"`
+	Remark                 string     `json:"remark"`
+	DDNSEnabled            bool       `json:"ddns_enabled"`
+	IPv6Enabled            bool       `json:"ipv6_enabled"`
+	SelfStealEnabled       bool       `json:"self_steal_enabled"`
+	HideIP                 bool       `json:"hide_ip"`
+	ExpiresAt              *time.Time `json:"expires_at"`
+	RenewalPrice           float64    `json:"renewal_price"`
+	RenewalCurrency        string     `json:"renewal_currency"`
+	RenewalCycle           string     `json:"renewal_cycle"`
+	TrafficCalibratedBytes int64      `json:"traffic_calibrated_bytes"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 // ServerFilter specifies optional parameterized filters and whitelisted sorting for ListServers.
@@ -354,6 +363,20 @@ func normalizeServerDefaults(s *Server) error {
 	if s.TrafficLimitBytes < 0 {
 		s.TrafficLimitBytes = 0
 	}
+	if s.RenewalPrice < 0 {
+		s.RenewalPrice = 0
+	}
+	s.RenewalCurrency = strings.TrimSpace(s.RenewalCurrency)
+	if s.RenewalCurrency == "" {
+		s.RenewalCurrency = "CNY"
+	}
+	s.RenewalCycle = strings.TrimSpace(s.RenewalCycle)
+	if s.RenewalCycle == "" {
+		s.RenewalCycle = "monthly"
+	}
+	if s.TrafficCalibratedBytes < 0 {
+		s.TrafficCalibratedBytes = 0
+	}
 	if strings.TrimSpace(s.CapabilitiesJSON) == "" {
 		s.CapabilitiesJSON = "{}"
 	}
@@ -502,19 +525,27 @@ const serverSelectColumns = `
 	traffic_used_up, traffic_used_down, reset_cycle, reset_day,
 	last_reset_at, last_seen_at, config_version,
 	capabilities_json, metrics_json, sort_order, remark,
+	ddns_enabled, ipv6_enabled, self_steal_enabled, hide_ip,
+	expires_at, renewal_price, renewal_currency, renewal_cycle,
+	traffic_calibrated_bytes,
 	created_at, updated_at
 `
 
 func (r *TrafficRepository) scanServer(scanner rowScanner) (Server, error) {
 	var (
-		srv          Server
-		backupJSON   string
-		groupID      sql.NullInt64
-		hmacEnc      string
-		lastResetRaw sql.NullString
-		lastSeenRaw  sql.NullString
-		createdRaw   string
-		updatedRaw   string
+		srv              Server
+		backupJSON       string
+		groupID          sql.NullInt64
+		hmacEnc          string
+		lastResetRaw     sql.NullString
+		lastSeenRaw      sql.NullString
+		ddnsEnabled      int
+		ipv6Enabled      int
+		selfStealEnabled int
+		hideIP           int
+		expiresAtRaw     sql.NullString
+		createdRaw       string
+		updatedRaw       string
 	)
 	err := scanner.Scan(
 		&srv.ID, &srv.Name, &srv.Host, &srv.AgentDomain, &backupJSON, &groupID,
@@ -524,10 +555,20 @@ func (r *TrafficRepository) scanServer(scanner rowScanner) (Server, error) {
 		&srv.TrafficUsedUp, &srv.TrafficUsedDown, &srv.ResetCycle, &srv.ResetDay,
 		&lastResetRaw, &lastSeenRaw, &srv.ConfigVersion,
 		&srv.CapabilitiesJSON, &srv.MetricsJSON, &srv.SortOrder, &srv.Remark,
+		&ddnsEnabled, &ipv6Enabled, &selfStealEnabled, &hideIP,
+		&expiresAtRaw, &srv.RenewalPrice, &srv.RenewalCurrency, &srv.RenewalCycle,
+		&srv.TrafficCalibratedBytes,
 		&createdRaw, &updatedRaw,
 	)
 	if err != nil {
 		return Server{}, err
+	}
+	srv.DDNSEnabled = ddnsEnabled != 0
+	srv.IPv6Enabled = ipv6Enabled != 0
+	srv.SelfStealEnabled = selfStealEnabled != 0
+	srv.HideIP = hideIP != 0
+	if expiresAtRaw.Valid {
+		srv.ExpiresAt = parseSQLiteTimePtr(expiresAtRaw.String)
 	}
 	if groupID.Valid {
 		v := groupID.Int64
@@ -594,8 +635,11 @@ func (r *TrafficRepository) CreateServer(ctx context.Context, srv Server, rawAge
 			traffic_source, traffic_unit, traffic_direction, traffic_limit_bytes,
 			traffic_used_up, traffic_used_down, reset_cycle, reset_day,
 			last_reset_at, last_seen_at, config_version,
-			capabilities_json, metrics_json, sort_order, remark
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			capabilities_json, metrics_json, sort_order, remark,
+			ddns_enabled, ipv6_enabled, self_steal_enabled, hide_ip,
+			expires_at, renewal_price, renewal_currency, renewal_cycle,
+			traffic_calibrated_bytes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		srv.Name, srv.Host, srv.AgentDomain, string(backupJSON), groupID,
 		srv.Role, srv.CommMode, srv.XrayMode, tokenHash, tokenPrefix, hmacEnc,
@@ -604,6 +648,9 @@ func (r *TrafficRepository) CreateServer(ctx context.Context, srv Server, rawAge
 		srv.TrafficUsedUp, srv.TrafficUsedDown, srv.ResetCycle, srv.ResetDay,
 		formatNullableSQLiteTime(srv.LastResetAt), formatNullableSQLiteTime(srv.LastSeenAt), srv.ConfigVersion,
 		srv.CapabilitiesJSON, srv.MetricsJSON, srv.SortOrder, srv.Remark,
+		boolToInt(srv.DDNSEnabled), boolToInt(srv.IPv6Enabled), boolToInt(srv.SelfStealEnabled), boolToInt(srv.HideIP),
+		formatNullableSQLiteTime(srv.ExpiresAt), srv.RenewalPrice, srv.RenewalCurrency, srv.RenewalCycle,
+		srv.TrafficCalibratedBytes,
 	)
 	if err != nil {
 		return Server{}, fmt.Errorf("create server: %w", err)
@@ -746,7 +793,11 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 				status = ?, agent_version = ?, xray_version = ?, region = ?,
 				traffic_source = ?, traffic_unit = ?, traffic_direction = ?, traffic_limit_bytes = ?,
 				reset_cycle = ?, reset_day = ?, capabilities_json = ?, metrics_json = ?,
-				sort_order = ?, remark = ?, updated_at = CURRENT_TIMESTAMP
+				sort_order = ?, remark = ?,
+				ddns_enabled = ?, ipv6_enabled = ?, self_steal_enabled = ?, hide_ip = ?,
+				expires_at = ?, renewal_price = ?, renewal_currency = ?, renewal_cycle = ?,
+				traffic_calibrated_bytes = ?,
+				updated_at = CURRENT_TIMESTAMP
 			WHERE id = ?
 		`,
 			srv.Name, srv.Host, srv.AgentDomain, string(backupJSON), groupID,
@@ -754,7 +805,10 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 			srv.Status, srv.AgentVersion, srv.XrayVersion, srv.Region,
 			srv.TrafficSource, srv.TrafficUnit, srv.TrafficDirection, srv.TrafficLimitBytes,
 			srv.ResetCycle, srv.ResetDay, srv.CapabilitiesJSON, srv.MetricsJSON,
-			srv.SortOrder, srv.Remark, srv.ID,
+			srv.SortOrder, srv.Remark,
+			boolToInt(srv.DDNSEnabled), boolToInt(srv.IPv6Enabled), boolToInt(srv.SelfStealEnabled), boolToInt(srv.HideIP),
+			formatNullableSQLiteTime(srv.ExpiresAt), srv.RenewalPrice, srv.RenewalCurrency, srv.RenewalCycle,
+			srv.TrafficCalibratedBytes, srv.ID,
 		)
 	} else {
 		res, err = r.db.ExecContext(ctx, `
@@ -764,7 +818,11 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 				status = ?, agent_version = ?, xray_version = ?, region = ?,
 				traffic_source = ?, traffic_unit = ?, traffic_direction = ?, traffic_limit_bytes = ?,
 				reset_cycle = ?, reset_day = ?, capabilities_json = ?, metrics_json = ?,
-				sort_order = ?, remark = ?, updated_at = CURRENT_TIMESTAMP
+				sort_order = ?, remark = ?,
+				ddns_enabled = ?, ipv6_enabled = ?, self_steal_enabled = ?, hide_ip = ?,
+				expires_at = ?, renewal_price = ?, renewal_currency = ?, renewal_cycle = ?,
+				traffic_calibrated_bytes = ?,
+				updated_at = CURRENT_TIMESTAMP
 			WHERE id = ?
 		`,
 			srv.Name, srv.Host, srv.AgentDomain, string(backupJSON), groupID,
@@ -772,7 +830,10 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 			srv.Status, srv.AgentVersion, srv.XrayVersion, srv.Region,
 			srv.TrafficSource, srv.TrafficUnit, srv.TrafficDirection, srv.TrafficLimitBytes,
 			srv.ResetCycle, srv.ResetDay, srv.CapabilitiesJSON, srv.MetricsJSON,
-			srv.SortOrder, srv.Remark, srv.ID,
+			srv.SortOrder, srv.Remark,
+			boolToInt(srv.DDNSEnabled), boolToInt(srv.IPv6Enabled), boolToInt(srv.SelfStealEnabled), boolToInt(srv.HideIP),
+			formatNullableSQLiteTime(srv.ExpiresAt), srv.RenewalPrice, srv.RenewalCurrency, srv.RenewalCycle,
+			srv.TrafficCalibratedBytes, srv.ID,
 		)
 	}
 	if err != nil {

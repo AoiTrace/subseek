@@ -34,6 +34,46 @@ func GenerateWireGuardKeyPair() (privateKey, publicKey string, err error) {
 	return privateKey, publicKey, nil
 }
 
+// DeriveRealityPublicKey derives the unpadded base64url X25519 public key from a Reality private key.
+func DeriveRealityPublicKey(privateKey string) (string, error) {
+	raw, err := decodeX25519Key(privateKey)
+	if err != nil {
+		return "", fmt.Errorf("decode reality private key: %w", err)
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse reality private key: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
+}
+
+// DeriveWireGuardPublicKey derives the standard base64 X25519 public key from a WireGuard secret key.
+func DeriveWireGuardPublicKey(secretKey string) (string, error) {
+	raw, err := decodeX25519Key(secretKey)
+	if err != nil {
+		return "", fmt.Errorf("decode wireguard secret key: %w", err)
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse wireguard secret key: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
+}
+
+func decodeX25519Key(encoded string) ([]byte, error) {
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+	} {
+		if b, err := enc.DecodeString(encoded); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("expected 32-byte base64 X25519 key")
+}
+
 // GenerateShortID returns a hex-encoded Reality shortId of byteLen bytes (1..8, default 8).
 func GenerateShortID(byteLen int) (string, error) {
 	if byteLen <= 0 {

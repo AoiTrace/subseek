@@ -227,9 +227,13 @@ type Node struct {
 	RelayGroupNodeIDs []int64 // 中转组节点 ID 列表
 	// ProbeEnabled 外部节点连通性探测开关(默认关)。
 	// 每次探测都要起一个 mihomo 进程真连一次,开销不小,所以由用户逐个勾选而不是全量跑。
-	ProbeEnabled bool
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ProbeEnabled          bool
+	ManagedServerID       *int64
+	ManagedInboundID      *int64
+	RoutedParentInboundID *int64
+	RoutedUserExitID      *int64
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 // SubscribeFile represents a subscription file configuration.
@@ -1471,6 +1475,10 @@ CREATE TABLE IF NOT EXISTS rule_providers (
 	}
 
 	if err := r.migrateSubseekSchema(); err != nil {
+		return err
+	}
+
+	if err := r.EnsurePhase3Schema(); err != nil {
 		return err
 	}
 

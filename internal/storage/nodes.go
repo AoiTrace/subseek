@@ -56,6 +56,50 @@ func serializeRelayGroupNodeIDs(ids []int64) string {
 	return string(b)
 }
 
+func nullableInt64Arg(p *int64) any {
+	if p == nil || *p <= 0 {
+		return nil
+	}
+	return *p
+}
+
+func assignNullableInt64(dst **int64, val sql.NullInt64) {
+	if val.Valid {
+		v := val.Int64
+		*dst = &v
+	} else {
+		*dst = nil
+	}
+}
+
+const nodeSelectColumns = `id, username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, COALESCE(tag, 'personal'), COALESCE(original_server, ''), COALESCE(probe_server, ''), COALESCE(tags, '[]'), chain_proxy_node_id, COALESCE(relay_group_name,''), COALESCE(relay_group_node_ids,'[]'), COALESCE(probe_enabled, 0), managed_server_id, managed_inbound_id, routed_parent_inbound_id, routed_user_exit_id, created_at, updated_at`
+
+func scanNodeRow(scanner rowScanner) (Node, error) {
+	var (
+		node                  Node
+		enabled               int
+		probeEnabled          int
+		tagsJSON              string
+		relayGroupNodeIDsJSON string
+		managedServerID       sql.NullInt64
+		managedInboundID      sql.NullInt64
+		routedParentInboundID sql.NullInt64
+		routedUserExitID      sql.NullInt64
+	)
+	if err := scanner.Scan(&node.ID, &node.Username, &node.RawURL, &node.NodeName, &node.Protocol, &node.ParsedConfig, &node.ClashConfig, &enabled, &node.Tag, &node.OriginalServer, &node.ProbeServer, &tagsJSON, &node.ChainProxyNodeID, &node.RelayGroupName, &relayGroupNodeIDsJSON, &probeEnabled, &managedServerID, &managedInboundID, &routedParentInboundID, &routedUserExitID, &node.CreatedAt, &node.UpdatedAt); err != nil {
+		return Node{}, err
+	}
+	node.Enabled = enabled != 0
+	node.ProbeEnabled = probeEnabled != 0
+	assignNullableInt64(&node.ManagedServerID, managedServerID)
+	assignNullableInt64(&node.ManagedInboundID, managedInboundID)
+	assignNullableInt64(&node.RoutedParentInboundID, routedParentInboundID)
+	assignNullableInt64(&node.RoutedUserExitID, routedUserExitID)
+	scanNodeTags(&node, tagsJSON)
+	scanRelayGroupNodeIDs(&node, relayGroupNodeIDsJSON)
+	return node, nil
+}
+
 // HasAnyTag returns true if the node has at least one tag in the given set.
 func (n Node) HasAnyTag(tags map[string]bool) bool {
 	for _, t := range n.Tags {
@@ -106,7 +150,7 @@ func (r *TrafficRepository) ListNodes(ctx context.Context, username string) ([]N
 		return nil, errors.New("username is required")
 	}
 
-	rows, err := r.db.QueryContext(ctx, `SELECT id, username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, COALESCE(tag, 'personal'), COALESCE(original_server, ''), COALESCE(probe_server, ''), COALESCE(tags, '[]'), chain_proxy_node_id, COALESCE(relay_group_name,''), COALESCE(relay_group_node_ids,'[]'), COALESCE(probe_enabled, 0), created_at, updated_at FROM nodes WHERE username = ? ORDER BY created_at DESC`, username)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE username = ? ORDER BY created_at DESC`, username)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
@@ -114,17 +158,10 @@ func (r *TrafficRepository) ListNodes(ctx context.Context, username string) ([]N
 
 	var nodes []Node
 	for rows.Next() {
-		var node Node
-		var enabled int
-		var probeEnabled int
-		var tagsJSON, relayGroupNodeIDsJSON string
-		if err := rows.Scan(&node.ID, &node.Username, &node.RawURL, &node.NodeName, &node.Protocol, &node.ParsedConfig, &node.ClashConfig, &enabled, &node.Tag, &node.OriginalServer, &node.ProbeServer, &tagsJSON, &node.ChainProxyNodeID, &node.RelayGroupName, &relayGroupNodeIDsJSON, &probeEnabled, &node.CreatedAt, &node.UpdatedAt); err != nil {
+		node, err := scanNodeRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan node: %w", err)
 		}
-		node.Enabled = enabled != 0
-		node.ProbeEnabled = probeEnabled != 0
-		scanNodeTags(&node, tagsJSON)
-		scanRelayGroupNodeIDs(&node, relayGroupNodeIDsJSON)
 		nodes = append(nodes, node)
 	}
 
@@ -151,20 +188,14 @@ func (r *TrafficRepository) GetNode(ctx context.Context, id int64, username stri
 		return node, errors.New("username is required")
 	}
 
-	var enabled int
-	var probeEnabled int
-	var tagsJSON, relayGroupNodeIDsJSON string
-	row := r.db.QueryRowContext(ctx, `SELECT id, username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, COALESCE(tag, 'personal'), COALESCE(original_server, ''), COALESCE(probe_server, ''), COALESCE(tags, '[]'), chain_proxy_node_id, COALESCE(relay_group_name,''), COALESCE(relay_group_node_ids,'[]'), COALESCE(probe_enabled, 0), created_at, updated_at FROM nodes WHERE id = ? AND username = ? LIMIT 1`, id, username)
-	if err := row.Scan(&node.ID, &node.Username, &node.RawURL, &node.NodeName, &node.Protocol, &node.ParsedConfig, &node.ClashConfig, &enabled, &node.Tag, &node.OriginalServer, &node.ProbeServer, &tagsJSON, &node.ChainProxyNodeID, &node.RelayGroupName, &relayGroupNodeIDsJSON, &probeEnabled, &node.CreatedAt, &node.UpdatedAt); err != nil {
+	row := r.db.QueryRowContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE id = ? AND username = ? LIMIT 1`, id, username)
+	node, err := scanNodeRow(row)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return node, ErrNodeNotFound
+			return Node{}, ErrNodeNotFound
 		}
-		return node, fmt.Errorf("get node: %w", err)
+		return Node{}, fmt.Errorf("get node: %w", err)
 	}
-	node.Enabled = enabled != 0
-	node.ProbeEnabled = probeEnabled != 0
-	scanNodeTags(&node, tagsJSON)
-	scanRelayGroupNodeIDs(&node, relayGroupNodeIDsJSON)
 
 	return node, nil
 }
@@ -215,7 +246,7 @@ func (r *TrafficRepository) CreateNode(ctx context.Context, node Node) (Node, er
 	}
 	relayGroupNodeIDsJSON := serializeRelayGroupNodeIDs(node.RelayGroupNodeIDs)
 
-	res, err := r.db.ExecContext(ctx, `INSERT INTO nodes (username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, tag, tags, original_server, chain_proxy_node_id, relay_group_name, relay_group_node_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, node.Username, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON)
+	res, err := r.db.ExecContext(ctx, `INSERT INTO nodes (username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, tag, tags, original_server, chain_proxy_node_id, relay_group_name, relay_group_node_ids, managed_server_id, managed_inbound_id, routed_parent_inbound_id, routed_user_exit_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, node.Username, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON, nullableInt64Arg(node.ManagedServerID), nullableInt64Arg(node.ManagedInboundID), nullableInt64Arg(node.RoutedParentInboundID), nullableInt64Arg(node.RoutedUserExitID))
 	if err != nil {
 		return Node{}, fmt.Errorf("create node: %w", err)
 	}
@@ -278,7 +309,7 @@ func (r *TrafficRepository) UpdateNode(ctx context.Context, node Node) (Node, er
 	}
 	relayGroupNodeIDsJSON := serializeRelayGroupNodeIDs(node.RelayGroupNodeIDs)
 
-	res, err := r.db.ExecContext(ctx, `UPDATE nodes SET raw_url = ?, node_name = ?, protocol = ?, parsed_config = ?, clash_config = ?, enabled = ?, tag = ?, tags = ?, original_server = ?, probe_server = ?, chain_proxy_node_id = ?, relay_group_name = ?, relay_group_node_ids = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND username = ?`, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ProbeServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON, node.ID, node.Username)
+	res, err := r.db.ExecContext(ctx, `UPDATE nodes SET raw_url = ?, node_name = ?, protocol = ?, parsed_config = ?, clash_config = ?, enabled = ?, tag = ?, tags = ?, original_server = ?, probe_server = ?, chain_proxy_node_id = ?, relay_group_name = ?, relay_group_node_ids = ?, managed_server_id = ?, managed_inbound_id = ?, routed_parent_inbound_id = ?, routed_user_exit_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND username = ?`, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ProbeServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON, nullableInt64Arg(node.ManagedServerID), nullableInt64Arg(node.ManagedInboundID), nullableInt64Arg(node.RoutedParentInboundID), nullableInt64Arg(node.RoutedUserExitID), node.ID, node.Username)
 	if err != nil {
 		return Node{}, fmt.Errorf("update node: %w", err)
 	}
@@ -447,6 +478,7 @@ func (r *TrafficRepository) DeleteNodeForSync(ctx context.Context, id int64, use
 	}
 
 	_, _ = r.db.ExecContext(ctx, `UPDATE nodes SET chain_proxy_node_id = NULL WHERE chain_proxy_node_id = ? AND username = ?`, id, username)
+	r.pruneRelayGroupMember(ctx, id, username)
 
 	return nil
 }
@@ -467,7 +499,7 @@ func (r *TrafficRepository) BatchCreateNodes(ctx context.Context, nodes []Node) 
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO nodes (username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, tag, tags, original_server, chain_proxy_node_id, relay_group_name, relay_group_node_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO nodes (username, raw_url, node_name, protocol, parsed_config, clash_config, enabled, tag, tags, original_server, chain_proxy_node_id, relay_group_name, relay_group_node_ids, managed_server_id, managed_inbound_id, routed_parent_inbound_id, routed_user_exit_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return nil, fmt.Errorf("prepare insert node: %w", err)
 	}
@@ -541,7 +573,7 @@ func (r *TrafficRepository) BatchCreateNodes(ctx context.Context, nodes []Node) 
 		}
 
 		relayGroupNodeIDsJSON := serializeRelayGroupNodeIDs(node.RelayGroupNodeIDs)
-		res, err := stmt.ExecContext(ctx, node.Username, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON)
+		res, err := stmt.ExecContext(ctx, node.Username, node.RawURL, node.NodeName, node.Protocol, node.ParsedConfig, node.ClashConfig, enabled, node.Tag, tagsJSON, node.OriginalServer, node.ChainProxyNodeID, node.RelayGroupName, relayGroupNodeIDsJSON, nullableInt64Arg(node.ManagedServerID), nullableInt64Arg(node.ManagedInboundID), nullableInt64Arg(node.RoutedParentInboundID), nullableInt64Arg(node.RoutedUserExitID))
 		if err != nil {
 			return nil, fmt.Errorf("insert node %d: %w", idx+1, err)
 		}

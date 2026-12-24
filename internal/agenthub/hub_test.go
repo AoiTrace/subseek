@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS servers (
     metrics_json        TEXT NOT NULL DEFAULT '{}',
     sort_order          INTEGER NOT NULL DEFAULT 0,
     remark              TEXT NOT NULL DEFAULT '',
+    ddns_enabled        INTEGER NOT NULL DEFAULT 0,
+    ipv6_enabled        INTEGER NOT NULL DEFAULT 0,
+    self_steal_enabled  INTEGER NOT NULL DEFAULT 0,
+    hide_ip             INTEGER NOT NULL DEFAULT 0,
+    expires_at          DATETIME,
+    renewal_price       REAL NOT NULL DEFAULT 0,
+    renewal_currency    TEXT NOT NULL DEFAULT 'CNY',
+    renewal_cycle       TEXT NOT NULL DEFAULT 'monthly',
+    traffic_calibrated_bytes INTEGER NOT NULL DEFAULT 0,
     created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );`
@@ -519,4 +528,82 @@ func TestLiteLandingProbeConcurrencyClamped(t *testing.T) {
 		t.Fatalf("expected lite_landing concurrency clamped to 4, got %d", payload.Concurrency)
 	}
 	<-done
+}
+
+func TestFetchAgentLogsAndInboundTag(t *testing.T) {
+	// Verify UserTrafficDelta.InboundTag JSON contract.
+	delta := UserTrafficDelta{Email: "p1-alice", InboundTag: "vless-hk-443", UpBytes: 12, DownBytes: 34}
+	rawDelta, err := json.Marshal(delta)
+	if err != nil {
+		t.Fatalf("marshal delta: %v", err)
+	}
+	if !strings.Contains(string(rawDelta), `"inbound_tag":"vless-hk-443"`) {
+		t.Fatalf("expected inbound_tag in json, got %s", string(rawDelta))
+	}
+	var roundTrip UserTrafficDelta
+	if err := json.Unmarshal(rawDelta, &roundTrip); err != nil || roundTrip.InboundTag != "vless-hk-443" {
+		t.Fatalf("round-trip failed: %+v err=%v", roundTrip, err)
+	}
+
+	hub, store, enc, ts := setupTestHub(t)
+	srv, token, secret := seedServer(t, store, enc, RoleMonitorOnly, CommWS)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/agent/ws"
+	hdr := signHeaders(token, secret, http.MethodGet, "/api/agent/ws", nil, time.Now(), "99998888777766665555444433332222")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Wait for session registration.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !hub.IsServerConnected(srv.ID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Success RPC round-trip (monitor_only role must also be allowed).
+	logsDone := make(chan *AgentLogsResponse, 1)
+	logsErr := make(chan error, 1)
+	go func() {
+		res, err := hub.FetchAgentLogs(context.Background(), srv.ID, AgentLogsRequest{Lines: 50, Level: "INFO", Query: "xray"}, 2*time.Second)
+		if err != nil {
+			logsErr <- err
+			return
+		}
+		logsDone <- res
+	}()
+
+	var reqEnv Envelope
+	if err := conn.ReadJSON(&reqEnv); err != nil {
+		t.Fatalf("read agent.logs: %v", err)
+	}
+	if reqEnv.Type != MsgAgentLogs {
+		t.Fatalf("expected %s, got %s", MsgAgentLogs, reqEnv.Type)
+	}
+	var sentReq AgentLogsRequest
+	_ = json.Unmarshal(reqEnv.Payload, &sentReq)
+	if sentReq.Lines != 50 || sentReq.Level != "INFO" || sentReq.Query != "xray" {
+		t.Fatalf("unexpected logs request: %+v", sentReq)
+	}
+	respPayload, _ := json.Marshal(AgentLogsResponse{
+		OK:       true,
+		Lines:    []AgentLogEntry{{Time: "2026-12-24T15:00:00Z", Level: "INFO", Source: "agent", Msg: "xray started"}},
+		RawLines: []string{"INFO xray started"},
+	})
+	_ = conn.WriteJSON(Envelope{ID: "log-resp-1", Type: MsgAgentLogsResp, ReplyTo: reqEnv.ID, Payload: respPayload})
+
+	select {
+	case err := <-logsErr:
+		t.Fatalf("fetch agent logs error: %v", err)
+	case res := <-logsDone:
+		if !res.OK || len(res.Lines) != 1 || res.Lines[0].Msg != "xray started" {
+			t.Fatalf("unexpected logs response: %+v", res)
+		}
+	}
+
+	// Timeout returns wrapped deadline exceeded error.
+	if _, err := hub.FetchAgentLogs(context.Background(), srv.ID, AgentLogsRequest{Lines: 10}, 60*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on timeout, got %v", err)
+	}
 }
