@@ -9,7 +9,10 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as XrayServersRouteImport } from './routes/xray-servers'
 import { Route as UsersRouteImport } from './routes/users'
+import { Route as UserExitsRouteImport } from './routes/user-exits'
+import { Route as TrafficLedgerRouteImport } from './routes/traffic-ledger'
 import { Route as TemplatesRouteImport } from './routes/templates'
 import { Route as SystemSettingsRouteImport } from './routes/system-settings'
 import { Route as SubscriptionRouteImport } from './routes/subscription'
@@ -17,13 +20,17 @@ import { Route as SubscribeFilesRouteImport } from './routes/subscribe-files'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as RulesRouteImport } from './routes/rules'
 import { Route as RuleProvidersRouteImport } from './routes/rule-providers'
+import { Route as RedeemCodesRouteImport } from './routes/redeem-codes'
 import { Route as ProbeRouteImport } from './routes/probe'
+import { Route as PackagesRouteImport } from './routes/packages'
 import { Route as NodesRouteImport } from './routes/nodes'
+import { Route as MigrateLegacyRouteImport } from './routes/migrate-legacy'
 import { Route as LogsRouteImport } from './routes/logs'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as GeneratorRouteImport } from './routes/generator'
 import { Route as CustomRulesRouteImport } from './routes/custom-rules'
 import { Route as ChangePasswordRouteImport } from './routes/change-password'
+import { Route as CertificatesRouteImport } from './routes/certificates'
 import { Route as R404RouteImport } from './routes/404'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as TemplatesIndexRouteImport } from './routes/templates.index'
@@ -34,9 +41,24 @@ import { Route as NodesIndexRouteImport } from './routes/nodes.index'
 import { Route as CustomRulesIndexRouteImport } from './routes/custom-rules.index'
 import { Route as SubscribeFilesCustomRouteImport } from './routes/subscribe-files.custom'
 
+const XrayServersRoute = XrayServersRouteImport.update({
+  id: '/xray-servers',
+  path: '/xray-servers',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UsersRoute = UsersRouteImport.update({
   id: '/users',
   path: '/users',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UserExitsRoute = UserExitsRouteImport.update({
+  id: '/user-exits',
+  path: '/user-exits',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TrafficLedgerRoute = TrafficLedgerRouteImport.update({
+  id: '/traffic-ledger',
+  path: '/traffic-ledger',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TemplatesRoute = TemplatesRouteImport.update({
@@ -74,14 +96,29 @@ const RuleProvidersRoute = RuleProvidersRouteImport.update({
   path: '/rule-providers',
   getParentRoute: () => rootRouteImport,
 } as any)
+const RedeemCodesRoute = RedeemCodesRouteImport.update({
+  id: '/redeem-codes',
+  path: '/redeem-codes',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ProbeRoute = ProbeRouteImport.update({
   id: '/probe',
   path: '/probe',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PackagesRoute = PackagesRouteImport.update({
+  id: '/packages',
+  path: '/packages',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const NodesRoute = NodesRouteImport.update({
   id: '/nodes',
   path: '/nodes',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MigrateLegacyRoute = MigrateLegacyRouteImport.update({
+  id: '/migrate-legacy',
+  path: '/migrate-legacy',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LogsRoute = LogsRouteImport.update({
@@ -107,6 +144,11 @@ const CustomRulesRoute = CustomRulesRouteImport.update({
 const ChangePasswordRoute = ChangePasswordRouteImport.update({
   id: '/change-password',
   path: '/change-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CertificatesRoute = CertificatesRouteImport.update({
+  id: '/certificates',
+  path: '/certificates',
   getParentRoute: () => rootRouteImport,
 } as any)
 const R404Route = R404RouteImport.update({
@@ -158,13 +200,17 @@ const SubscribeFilesCustomRoute = SubscribeFilesCustomRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
   '/custom-rules': typeof CustomRulesRouteWithChildren
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/migrate-legacy': typeof MigrateLegacyRoute
   '/nodes': typeof NodesRouteWithChildren
+  '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
+  '/redeem-codes': typeof RedeemCodesRoute
   '/rule-providers': typeof RuleProvidersRoute
   '/rules': typeof RulesRoute
   '/settings': typeof SettingsRoute
@@ -172,7 +218,10 @@ export interface FileRoutesByFullPath {
   '/subscription': typeof SubscriptionRouteWithChildren
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
+  '/traffic-ledger': typeof TrafficLedgerRoute
+  '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
+  '/xray-servers': typeof XrayServersRoute
   '/subscribe-files/custom': typeof SubscribeFilesCustomRoute
   '/custom-rules/': typeof CustomRulesIndexRoute
   '/nodes/': typeof NodesIndexRoute
@@ -184,16 +233,23 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/migrate-legacy': typeof MigrateLegacyRoute
+  '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
+  '/redeem-codes': typeof RedeemCodesRoute
   '/rule-providers': typeof RuleProvidersRoute
   '/rules': typeof RulesRoute
   '/settings': typeof SettingsRoute
   '/system-settings': typeof SystemSettingsRoute
+  '/traffic-ledger': typeof TrafficLedgerRoute
+  '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
+  '/xray-servers': typeof XrayServersRoute
   '/subscribe-files/custom': typeof SubscribeFilesCustomRoute
   '/custom-rules': typeof CustomRulesIndexRoute
   '/nodes': typeof NodesIndexRoute
@@ -206,13 +262,17 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
   '/custom-rules': typeof CustomRulesRouteWithChildren
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/migrate-legacy': typeof MigrateLegacyRoute
   '/nodes': typeof NodesRouteWithChildren
+  '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
+  '/redeem-codes': typeof RedeemCodesRoute
   '/rule-providers': typeof RuleProvidersRoute
   '/rules': typeof RulesRoute
   '/settings': typeof SettingsRoute
@@ -220,7 +280,10 @@ export interface FileRoutesById {
   '/subscription': typeof SubscriptionRouteWithChildren
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
+  '/traffic-ledger': typeof TrafficLedgerRoute
+  '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
+  '/xray-servers': typeof XrayServersRoute
   '/subscribe-files/custom': typeof SubscribeFilesCustomRoute
   '/custom-rules/': typeof CustomRulesIndexRoute
   '/nodes/': typeof NodesIndexRoute
@@ -234,13 +297,17 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/404'
+    | '/certificates'
     | '/change-password'
     | '/custom-rules'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/migrate-legacy'
     | '/nodes'
+    | '/packages'
     | '/probe'
+    | '/redeem-codes'
     | '/rule-providers'
     | '/rules'
     | '/settings'
@@ -248,7 +315,10 @@ export interface FileRouteTypes {
     | '/subscription'
     | '/system-settings'
     | '/templates'
+    | '/traffic-ledger'
+    | '/user-exits'
     | '/users'
+    | '/xray-servers'
     | '/subscribe-files/custom'
     | '/custom-rules/'
     | '/nodes/'
@@ -260,16 +330,23 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/404'
+    | '/certificates'
     | '/change-password'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/migrate-legacy'
+    | '/packages'
     | '/probe'
+    | '/redeem-codes'
     | '/rule-providers'
     | '/rules'
     | '/settings'
     | '/system-settings'
+    | '/traffic-ledger'
+    | '/user-exits'
     | '/users'
+    | '/xray-servers'
     | '/subscribe-files/custom'
     | '/custom-rules'
     | '/nodes'
@@ -281,13 +358,17 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/404'
+    | '/certificates'
     | '/change-password'
     | '/custom-rules'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/migrate-legacy'
     | '/nodes'
+    | '/packages'
     | '/probe'
+    | '/redeem-codes'
     | '/rule-providers'
     | '/rules'
     | '/settings'
@@ -295,7 +376,10 @@ export interface FileRouteTypes {
     | '/subscription'
     | '/system-settings'
     | '/templates'
+    | '/traffic-ledger'
+    | '/user-exits'
     | '/users'
+    | '/xray-servers'
     | '/subscribe-files/custom'
     | '/custom-rules/'
     | '/nodes/'
@@ -308,13 +392,17 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   R404Route: typeof R404Route
+  CertificatesRoute: typeof CertificatesRoute
   ChangePasswordRoute: typeof ChangePasswordRoute
   CustomRulesRoute: typeof CustomRulesRouteWithChildren
   GeneratorRoute: typeof GeneratorRoute
   LoginRoute: typeof LoginRoute
   LogsRoute: typeof LogsRoute
+  MigrateLegacyRoute: typeof MigrateLegacyRoute
   NodesRoute: typeof NodesRouteWithChildren
+  PackagesRoute: typeof PackagesRoute
   ProbeRoute: typeof ProbeRoute
+  RedeemCodesRoute: typeof RedeemCodesRoute
   RuleProvidersRoute: typeof RuleProvidersRoute
   RulesRoute: typeof RulesRoute
   SettingsRoute: typeof SettingsRoute
@@ -322,17 +410,41 @@ export interface RootRouteChildren {
   SubscriptionRoute: typeof SubscriptionRouteWithChildren
   SystemSettingsRoute: typeof SystemSettingsRoute
   TemplatesRoute: typeof TemplatesRouteWithChildren
+  TrafficLedgerRoute: typeof TrafficLedgerRoute
+  UserExitsRoute: typeof UserExitsRoute
   UsersRoute: typeof UsersRoute
+  XrayServersRoute: typeof XrayServersRoute
   TemplatesV3IndexRoute: typeof TemplatesV3IndexRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/xray-servers': {
+      id: '/xray-servers'
+      path: '/xray-servers'
+      fullPath: '/xray-servers'
+      preLoaderRoute: typeof XrayServersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/users': {
       id: '/users'
       path: '/users'
       fullPath: '/users'
       preLoaderRoute: typeof UsersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/user-exits': {
+      id: '/user-exits'
+      path: '/user-exits'
+      fullPath: '/user-exits'
+      preLoaderRoute: typeof UserExitsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/traffic-ledger': {
+      id: '/traffic-ledger'
+      path: '/traffic-ledger'
+      fullPath: '/traffic-ledger'
+      preLoaderRoute: typeof TrafficLedgerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/templates': {
@@ -384,6 +496,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof RuleProvidersRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/redeem-codes': {
+      id: '/redeem-codes'
+      path: '/redeem-codes'
+      fullPath: '/redeem-codes'
+      preLoaderRoute: typeof RedeemCodesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/probe': {
       id: '/probe'
       path: '/probe'
@@ -391,11 +510,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProbeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/packages': {
+      id: '/packages'
+      path: '/packages'
+      fullPath: '/packages'
+      preLoaderRoute: typeof PackagesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/nodes': {
       id: '/nodes'
       path: '/nodes'
       fullPath: '/nodes'
       preLoaderRoute: typeof NodesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/migrate-legacy': {
+      id: '/migrate-legacy'
+      path: '/migrate-legacy'
+      fullPath: '/migrate-legacy'
+      preLoaderRoute: typeof MigrateLegacyRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/logs': {
@@ -431,6 +564,13 @@ declare module '@tanstack/react-router' {
       path: '/change-password'
       fullPath: '/change-password'
       preLoaderRoute: typeof ChangePasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/certificates': {
+      id: '/certificates'
+      path: '/certificates'
+      fullPath: '/certificates'
+      preLoaderRoute: typeof CertificatesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/404': {
@@ -562,13 +702,17 @@ const TemplatesRouteWithChildren = TemplatesRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   R404Route: R404Route,
+  CertificatesRoute: CertificatesRoute,
   ChangePasswordRoute: ChangePasswordRoute,
   CustomRulesRoute: CustomRulesRouteWithChildren,
   GeneratorRoute: GeneratorRoute,
   LoginRoute: LoginRoute,
   LogsRoute: LogsRoute,
+  MigrateLegacyRoute: MigrateLegacyRoute,
   NodesRoute: NodesRouteWithChildren,
+  PackagesRoute: PackagesRoute,
   ProbeRoute: ProbeRoute,
+  RedeemCodesRoute: RedeemCodesRoute,
   RuleProvidersRoute: RuleProvidersRoute,
   RulesRoute: RulesRoute,
   SettingsRoute: SettingsRoute,
@@ -576,7 +720,10 @@ const rootRouteChildren: RootRouteChildren = {
   SubscriptionRoute: SubscriptionRouteWithChildren,
   SystemSettingsRoute: SystemSettingsRoute,
   TemplatesRoute: TemplatesRouteWithChildren,
+  TrafficLedgerRoute: TrafficLedgerRoute,
+  UserExitsRoute: UserExitsRoute,
   UsersRoute: UsersRoute,
+  XrayServersRoute: XrayServersRoute,
   TemplatesV3IndexRoute: TemplatesV3IndexRoute,
 }
 export const routeTree = rootRouteImport

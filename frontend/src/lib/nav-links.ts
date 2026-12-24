@@ -1,18 +1,24 @@
-// 导航菜单的**唯一**定义。
+// 导航菜单的唯一定义。
 //
-// 原先清单写在 topbar 里;做「排序 / 显示隐藏」时配置卡片也要拿同一份清单,
-// 于是挪到这里,顶栏与设置卡片都从这里取。
+// 顶栏与「系统设置 → 菜单排序/隐藏」卡片共用这一份清单。
 import {
   Activity,
+  BarChart3,
+  DatabaseZap,
   FileCode,
   Files,
   FileStack,
   Link as LinkIcon,
   ListChecks,
   Network,
+  Package,
   Radar,
+  Route,
   ScrollText,
+  Server,
   Settings,
+  ShieldCheck,
+  Ticket,
   Users,
   Zap,
 } from 'lucide-react'
@@ -34,9 +40,29 @@ export const baseNavLinks = [
     to: '/templates-v3',
     icon: FileStack,
   },
+  {
+    title: '套餐拼车',
+    to: '/packages',
+    icon: Package,
+  },
+  {
+    title: '路由出站',
+    to: '/user-exits',
+    icon: Route,
+  },
+  {
+    title: '流量账本',
+    to: '/traffic-ledger',
+    icon: BarChart3,
+  },
 ]
 
 export const adminNavLinks = [
+  {
+    title: '远程节点',
+    to: '/xray-servers',
+    icon: Server,
+  },
   {
     title: '生成订阅',
     to: '/generator',
@@ -68,6 +94,21 @@ export const adminNavLinks = [
     icon: Radar,
   },
   {
+    title: '兑换码',
+    to: '/redeem-codes',
+    icon: Ticket,
+  },
+  {
+    title: '证书管理',
+    to: '/certificates',
+    icon: ShieldCheck,
+  },
+  {
+    title: '迁移向导',
+    to: '/migrate-legacy',
+    icon: DatabaseZap,
+  },
+  {
     title: '用户管理',
     to: '/users',
     icon: Users,
@@ -96,8 +137,7 @@ export interface NavMenuConfig {
  * 把管理员配置套到算好的菜单上。
  *
  * 两条刻意的规矩:
- *  - 配置里没提到的菜单项**排在最后、保持原有相对顺序**,而不是消失。新版本加了
- *    菜单、而管理员的旧配置里没有它时,不该悄悄看不见。
+ *  - 配置里没提到的菜单项排在最后、保持原有相对顺序,而不是消失。
  *  - 隐藏只影响导航,不影响路由 —— 知道地址照样进得去。它是整理界面用的,不是权限。
  */
 export function applyNavMenuConfig<T extends { to: string }>(
@@ -129,11 +169,7 @@ export const navMenuQueryFn = async (): Promise<NavMenuConfig> => {
   return (res.data?.config ?? { order: [], hidden: [] }) as NavMenuConfig
 }
 
-/**
- * 配置界面要列出的全部菜单项。
- *
- * 与运行时不同:这里不按角色过滤 —— 管理员得能给**所有**可能出现的菜单项排序。
- */
+/** 配置界面要列出的全部菜单项。 */
 export function allNavLinksForConfig(): NavLink[] {
   return [...baseNavLinks, ...adminNavLinks]
 }
