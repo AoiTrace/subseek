@@ -129,6 +129,15 @@ func (s *Service) Store() *Store {
 	return s.store
 }
 
+// ResolveInboundEntry resolves an inbound's public forwarding entry domain/host and mapped port
+// if an enabled forward chain targets that inbound (or terminal serverHost:port).
+func (s *Service) ResolveInboundEntry(ctx context.Context, inboundID int64, serverHost string, port int) (entryHost string, entryPort int, rewritten bool) {
+	if s == nil || s.store == nil {
+		return "", 0, false
+	}
+	return s.store.ResolveInboundEntry(ctx, inboundID, serverHost, port)
+}
+
 // HandleForwardStatus records the active forwarding engine reported by an agent via forward.status.
 func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
 	if serverID <= 0 || strings.TrimSpace(status.ActiveEngine) == "" {

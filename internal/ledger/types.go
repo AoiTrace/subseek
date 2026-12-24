@@ -87,27 +87,31 @@ type Filter struct {
 	InboundID     int64  `json:"inbound_id,omitempty"`
 	SortBy        string `json:"sort_by,omitempty"`
 	SortDir       string `json:"sort_dir,omitempty"` // asc | desc
+	Weighted      *bool  `json:"weighted,omitempty"`
+	Granularity   string `json:"granularity,omitempty"` // daily | hourly
 	Page          int    `json:"page"`
 	PageSize      int    `json:"page_size"`
 }
 
 // LedgerRow is a unified row returned across all 8 dimensions.
 type LedgerRow struct {
-	LedgerDate          string  `json:"ledger_date,omitempty"`
-	ServerID            int64   `json:"server_id,omitempty"`
-	ServerName          string  `json:"server_name,omitempty"`
-	Username            string  `json:"username,omitempty"`
-	UserPackageID       int64   `json:"user_package_id,omitempty"`
-	InboundID           int64   `json:"inbound_id,omitempty"`
-	InboundTag          string  `json:"inbound_tag,omitempty"`
-	ForwardChainID      string  `json:"forward_chain_id,omitempty"`
-	ClientIP            string  `json:"client_ip,omitempty"`
-	IPRegion            string  `json:"ip_region,omitempty"`
-	HopIndex            int     `json:"hop_index,omitempty"`
-	HopServerID         int64   `json:"hop_server_id,omitempty"`
-	UplinkBytes         int64   `json:"uplink_bytes"`
-	DownlinkBytes       int64   `json:"downlink_bytes"`
-	BilledBytes         int64   `json:"billed_bytes"`
+	LedgerDate           string  `json:"ledger_date,omitempty"`
+	LedgerHour           string  `json:"ledger_hour,omitempty"`
+	ServerID             int64   `json:"server_id,omitempty"`
+	ServerName           string  `json:"server_name,omitempty"`
+	Username             string  `json:"username,omitempty"`
+	UserPackageID        int64   `json:"user_package_id,omitempty"`
+	InboundID            int64   `json:"inbound_id,omitempty"`
+	InboundTag           string  `json:"inbound_tag,omitempty"`
+	ForwardChainID       string  `json:"forward_chain_id,omitempty"`
+	ClientIP             string  `json:"client_ip,omitempty"`
+	IPRegion             string  `json:"ip_region,omitempty"`
+	HopIndex             int     `json:"hop_index,omitempty"`
+	HopServerID          int64   `json:"hop_server_id,omitempty"`
+	UplinkBytes          int64   `json:"uplink_bytes"`
+	DownlinkBytes        int64   `json:"downlink_bytes"`
+	RawTotalBytes        int64   `json:"raw_total_bytes,omitempty"`
+	BilledBytes          int64   `json:"billed_bytes"`
 	PeakUpBPS           int64   `json:"peak_up_bps,omitempty"`
 	PeakDownBPS         int64   `json:"peak_down_bps,omitempty"`
 	PeakBPS             int64   `json:"peak_bps,omitempty"`
@@ -182,13 +186,25 @@ type CalendarExpiringUser struct {
 	ExpiresAt     string `json:"expires_at"`
 }
 
+// CalendarRenewingServer identifies a server whose hosting renewal expires on a calendar date.
+type CalendarRenewingServer struct {
+	ServerID        int64   `json:"server_id"`
+	ServerName      string  `json:"server_name"`
+	ExpiresAt       string  `json:"expires_at"`
+	RenewalPrice    float64 `json:"renewal_price"`
+	RenewalCurrency string  `json:"renewal_currency"`
+	RenewalCycle    string  `json:"renewal_cycle"`
+}
+
 // CalendarDay represents one day in Dashboard View 3 (60-day renewal calendar).
 type CalendarDay struct {
-	Date              string                 `json:"date"`
-	ExpiringCount     int                    `json:"expiring_count"`
-	ExpiringUsers     []CalendarExpiringUser `json:"expiring_users,omitempty"`
-	ResetServerCount  int                    `json:"reset_server_count"`
-	ResetServerNames  []string               `json:"reset_server_names,omitempty"`
+	Date             string                   `json:"date"`
+	ExpiringCount    int                      `json:"expiring_count"`
+	ExpiringUsers    []CalendarExpiringUser   `json:"expiring_users,omitempty"`
+	ResetServerCount int                      `json:"reset_server_count"`
+	ResetServerNames []string                 `json:"reset_server_names,omitempty"`
+	RenewServerCount int                      `json:"renew_server_count"`
+	RenewingServers  []CalendarRenewingServer `json:"renewing_servers,omitempty"`
 }
 
 // RenewalCalendarView is Dashboard View 3 response.
@@ -268,7 +284,21 @@ type IPHopUpsert struct {
 	SeenAt        time.Time
 }
 
-// ServerQuotaRecord carries server quota metadata used in forecast calculation.
+// HourlyLedgerUpsert is the persistence payload for traffic_ledger_hourly.
+type HourlyLedgerUpsert struct {
+	LedgerHour    string
+	ServerID      int64
+	Username      string
+	UserPackageID int64
+	InboundID     int64
+	UplinkBytes   int64
+	DownlinkBytes int64
+	BilledBytes   int64
+	PeakUpBPS     int64
+	PeakDownBPS   int64
+}
+
+// ServerQuotaRecord carries server quota and hosting renewal metadata used in forecast & calendar calculation.
 type ServerQuotaRecord struct {
 	ServerID         int64
 	ServerName       string
@@ -278,6 +308,10 @@ type ServerQuotaRecord struct {
 	UsedDownBytes    int64
 	ResetCycle       string
 	ResetDay         int
+	ExpiresAt        *time.Time
+	RenewalPrice     float64
+	RenewalCurrency  string
+	RenewalCycle     string
 }
 
 // DailyUsagePoint holds one day's total byte consumption for a server.

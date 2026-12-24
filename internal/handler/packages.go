@@ -216,6 +216,23 @@ func handleAdminUserPackageItem(w http.ResponseWriter, r *http.Request, svc *bil
 		respondJSON(w, http.StatusOK, updated)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "reset-credentials" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req struct {
+			RotateShortCode bool `json:"rotate_short_code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		updated, err := svc.ResetUserPackageCredentials(r.Context(), id, req.RotateShortCode)
+		if err != nil {
+			writeBillingError(w, err)
+			return
+		}
+		respondJSON(w, http.StatusOK, updated)
+		return
+	}
 	if len(parts) != 1 {
 		writeError(w, http.StatusNotFound, errors.New("not found"))
 		return
@@ -272,10 +289,6 @@ func handleUserPackages(w http.ResponseWriter, r *http.Request, svc *billing.Ser
 }
 
 func handleUserPackageItem(w http.ResponseWriter, r *http.Request, svc *billing.Service) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, http.MethodGet)
-		return
-	}
 	username := auth.UsernameFromContext(r.Context())
 	if username == "" {
 		auth.WriteUnauthorizedResponse(w)
@@ -301,6 +314,28 @@ func handleUserPackageItem(w http.ResponseWriter, r *http.Request, svc *billing.
 	// Strict IDOR protection.
 	if up.Username != username {
 		writeError(w, http.StatusForbidden, errors.New("forbidden"))
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "reset-credentials" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req struct {
+			RotateShortCode bool `json:"rotate_short_code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		updated, err := svc.ResetUserPackageCredentials(r.Context(), id, req.RotateShortCode)
+		if err != nil {
+			writeBillingError(w, err)
+			return
+		}
+		respondJSON(w, http.StatusOK, updated)
+		return
+	}
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
 		return
 	}
 

@@ -483,6 +483,13 @@ func (s *Service) HandleRPC(ctx context.Context, cfg Config, tok *APIToken, sess
 				Error:   &rpcError{Code: -32003, Message: "forbidden: missing required scope " + target.RequiredScope},
 			}, "", false
 		}
+		if tok.OwnerUsername != "" && !IsUserSafeScope(target.RequiredScope) {
+			return &rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32003, Message: "forbidden: user-scoped token cannot invoke admin tool " + target.Name},
+			}, "", false
+		}
 		out, err := target.Run(ctx, params.Arguments)
 		if err != nil {
 			return &rpcResponse{

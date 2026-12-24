@@ -18,6 +18,7 @@ import (
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
 	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/billing"
 	"github.com/AoiTrace/subseek/internal/notify"
 	"github.com/AoiTrace/subseek/internal/scriptengine"
 	"github.com/AoiTrace/subseek/internal/storage"
@@ -91,10 +92,13 @@ type ContextKey string
 const TokenInvalidKey ContextKey = "token_invalid"
 
 type SubscriptionHandler struct {
-	summary  *TrafficSummaryHandler
-	repo     *storage.TrafficRepository
-	baseDir  string
-	fallback string
+	summary       *TrafficSummaryHandler
+	repo          *storage.TrafficRepository
+	baseDir       string
+	fallback      string
+	billingSvc    *billing.Service
+	entryResolver InboundEntryResolver
+	proxyBuilder  ProxyBuilderFunc
 }
 
 type subscriptionEndpoint struct {
@@ -236,6 +240,14 @@ func (h *SubscriptionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	username := auth.UsernameFromContext(r.Context())
 	// 订阅获取开关(见 subscription_fetch.go):token 长链接与短码都在这里汇合。
 	if rejectSubscriptionFetchDisabled(w, r, h.repo, username) {
+		return
+	}
+	// 客户端动态 IP 白名单校验（仅当 security.ip_whitelist_enabled 开启时生效）
+	if rejectByClientIPWhitelist(w, r, h.repo, username) {
+		return
+	}
+	// 套餐子账户动态多客户端订阅管线（无 user_packages 且未传 ?pkg= 时 100% 走原有静态流程）
+	if h.tryServePackageSubscription(w, r, username, requestStart) {
 		return
 	}
 

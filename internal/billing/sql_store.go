@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,15 +15,87 @@ import (
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
 
+// EnsureSchema idempotently adds Phase 3 extension columns to the packages table.
+func EnsureSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
+	}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(packages)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(existing) == 0 {
+		return nil
+	}
+
+	migrations := []struct {
+		col string
+		ddl string
+	}{
+		{"client_templates_json", `ALTER TABLE packages ADD COLUMN client_templates_json TEXT NOT NULL DEFAULT '{}'`},
+		{"bind_all_nodes", `ALTER TABLE packages ADD COLUMN bind_all_nodes INTEGER NOT NULL DEFAULT 0`},
+		{"bill_landing_nodes", `ALTER TABLE packages ADD COLUMN bill_landing_nodes INTEGER NOT NULL DEFAULT 0`},
+		{"natural_day_renew", `ALTER TABLE packages ADD COLUMN natural_day_renew INTEGER NOT NULL DEFAULT 0`},
+		{"allowed_forward_chains_json", `ALTER TABLE packages ADD COLUMN allowed_forward_chains_json TEXT NOT NULL DEFAULT '[]'`},
+	}
+	for _, m := range migrations {
+		if existing[m.col] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
+			return fmt.Errorf("billing: migrate packages.%s: %w", m.col, err)
+		}
+	}
+	return nil
+}
+
 // SQLStore is a 100% parameterized *sql.DB adapter implementing PackageStore
 // against the schema defined in docs/ARCHITECTURE.md section 2.2.
 type SQLStore struct {
-	db *sql.DB
+	db       *sql.DB
+	schemaMu sync.Mutex
+	schemaOK bool
 }
 
 // NewSQLStore wraps an existing SQLite *sql.DB connection.
 func NewSQLStore(db *sql.DB) *SQLStore {
 	return &SQLStore{db: db}
+}
+
+func (s *SQLStore) ensureSchema(ctx context.Context) error {
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.schemaOK {
+		return nil
+	}
+	if err := EnsureSchema(ctx, s.db); err != nil {
+		return err
+	}
+	s.schemaOK = true
+	return nil
 }
 
 func boolToInt(b bool) int {
@@ -150,6 +223,11 @@ func scanPackage(row interface{ Scan(dest ...any) error }) (Package, error) {
 		fbID               sql.NullInt64
 		allowRouted        int
 		allowForward       int
+		clientTplJSON      string
+		bindAll            int
+		billLanding        int
+		naturalDay         int
+		allowedChainsJSON  string
 		enabled            int
 		createdRaw, updRaw string
 	)
@@ -157,7 +235,9 @@ func scanPackage(row interface{ Scan(dest ...any) error }) (Package, error) {
 		&p.ID, &p.Name, &p.Description, &p.TrafficLimitBytes, &p.BillingDirection,
 		&p.DurationDays, &p.ResetMode, &p.ResetDay, &p.SpeedLimitMbps, &p.DeviceLimit,
 		&p.OnlineIPLimit, &p.IPExceedAction, &fbID, &allowRouted, &p.MaxRoutedExits,
-		&allowForward, &p.MaxForwardRules, &p.ForwardMultiplier, &enabled, &p.SortOrder,
+		&allowForward, &p.MaxForwardRules, &p.ForwardMultiplier,
+		&clientTplJSON, &bindAll, &billLanding, &naturalDay, &allowedChainsJSON,
+		&enabled, &p.SortOrder,
 		&createdRaw, &updRaw,
 	)
 	if err != nil {
@@ -172,6 +252,23 @@ func scanPackage(row interface{ Scan(dest ...any) error }) (Package, error) {
 	}
 	p.AllowRoutedExit = allowRouted != 0
 	p.AllowSelfForward = allowForward != 0
+	p.BindAllNodes = bindAll != 0
+	p.BillLandingNodes = billLanding != 0
+	p.NaturalDayRenew = naturalDay != 0
+	p.ClientTemplates = make(map[string]string)
+	if strings.TrimSpace(clientTplJSON) != "" {
+		_ = json.Unmarshal([]byte(clientTplJSON), &p.ClientTemplates)
+		if p.ClientTemplates == nil {
+			p.ClientTemplates = make(map[string]string)
+		}
+	}
+	p.AllowedForwardChains = []string{}
+	if strings.TrimSpace(allowedChainsJSON) != "" {
+		_ = json.Unmarshal([]byte(allowedChainsJSON), &p.AllowedForwardChains)
+		if p.AllowedForwardChains == nil {
+			p.AllowedForwardChains = []string{}
+		}
+	}
 	p.Enabled = enabled != 0
 	p.CreatedAt, _ = parseSQLiteTime(createdRaw)
 	p.UpdatedAt, _ = parseSQLiteTime(updRaw)
@@ -181,28 +278,59 @@ func scanPackage(row interface{ Scan(dest ...any) error }) (Package, error) {
 const packageColumns = `id, name, description, traffic_limit_bytes, billing_direction,
 	duration_days, reset_mode, reset_day, speed_limit_mbps, device_limit,
 	online_ip_limit, ip_exceed_action, fallback_package_id, allow_routed_exit, max_routed_exits,
-	allow_self_forward, max_forward_rules, forward_multiplier, enabled, sort_order,
+	allow_self_forward, max_forward_rules, forward_multiplier,
+	client_templates_json, bind_all_nodes, bill_landing_nodes, natural_day_renew, allowed_forward_chains_json,
+	enabled, sort_order,
 	created_at, updated_at`
+
+func marshalClientTemplates(m map[string]string) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func marshalStringSlice(list []string) string {
+	if len(list) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
 
 func getPackageQ(ctx context.Context, q queryRower, id int64) (Package, error) {
 	return scanPackage(q.QueryRowContext(ctx, `SELECT `+packageColumns+` FROM packages WHERE id = ?`, id))
 }
 
 func (s *SQLStore) CreatePackage(ctx context.Context, p Package) (Package, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return Package{}, err
+	}
 	now := formatTime(time.Now().UTC())
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO packages (
 			name, description, traffic_limit_bytes, billing_direction,
 			duration_days, reset_mode, reset_day, speed_limit_mbps, device_limit,
 			online_ip_limit, ip_exceed_action, fallback_package_id, allow_routed_exit, max_routed_exits,
-			allow_self_forward, max_forward_rules, forward_multiplier, enabled, sort_order,
+			allow_self_forward, max_forward_rules, forward_multiplier,
+			client_templates_json, bind_all_nodes, bill_landing_nodes, natural_day_renew, allowed_forward_chains_json,
+			enabled, sort_order,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Name, p.Description, p.TrafficLimitBytes, p.BillingDirection,
 		p.DurationDays, p.ResetMode, p.ResetDay, p.SpeedLimitMbps, p.DeviceLimit,
 		p.OnlineIPLimit, p.IPExceedAction, formatNullInt64(p.FallbackPackageID),
 		boolToInt(p.AllowRoutedExit), p.MaxRoutedExits,
 		boolToInt(p.AllowSelfForward), p.MaxForwardRules, p.ForwardMultiplier,
+		marshalClientTemplates(p.ClientTemplates), boolToInt(p.BindAllNodes), boolToInt(p.BillLandingNodes),
+		boolToInt(p.NaturalDayRenew), marshalStringSlice(p.AllowedForwardChains),
 		boolToInt(p.Enabled), p.SortOrder, now, now,
 	)
 	if err != nil {
@@ -216,13 +344,18 @@ func (s *SQLStore) CreatePackage(ctx context.Context, p Package) (Package, error
 }
 
 func (s *SQLStore) UpdatePackage(ctx context.Context, p Package) (Package, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return Package{}, err
+	}
 	now := formatTime(time.Now().UTC())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE packages SET
 			name = ?, description = ?, traffic_limit_bytes = ?, billing_direction = ?,
 			duration_days = ?, reset_mode = ?, reset_day = ?, speed_limit_mbps = ?, device_limit = ?,
 			online_ip_limit = ?, ip_exceed_action = ?, fallback_package_id = ?, allow_routed_exit = ?, max_routed_exits = ?,
-			allow_self_forward = ?, max_forward_rules = ?, forward_multiplier = ?, enabled = ?, sort_order = ?,
+			allow_self_forward = ?, max_forward_rules = ?, forward_multiplier = ?,
+			client_templates_json = ?, bind_all_nodes = ?, bill_landing_nodes = ?, natural_day_renew = ?, allowed_forward_chains_json = ?,
+			enabled = ?, sort_order = ?,
 			updated_at = ?
 		WHERE id = ?`,
 		p.Name, p.Description, p.TrafficLimitBytes, p.BillingDirection,
@@ -230,6 +363,8 @@ func (s *SQLStore) UpdatePackage(ctx context.Context, p Package) (Package, error
 		p.OnlineIPLimit, p.IPExceedAction, formatNullInt64(p.FallbackPackageID),
 		boolToInt(p.AllowRoutedExit), p.MaxRoutedExits,
 		boolToInt(p.AllowSelfForward), p.MaxForwardRules, p.ForwardMultiplier,
+		marshalClientTemplates(p.ClientTemplates), boolToInt(p.BindAllNodes), boolToInt(p.BillLandingNodes),
+		boolToInt(p.NaturalDayRenew), marshalStringSlice(p.AllowedForwardChains),
 		boolToInt(p.Enabled), p.SortOrder, now, p.ID,
 	)
 	if err != nil {
@@ -243,6 +378,9 @@ func (s *SQLStore) UpdatePackage(ctx context.Context, p Package) (Package, error
 }
 
 func (s *SQLStore) DeletePackage(ctx context.Context, id int64) error {
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM packages WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -255,10 +393,16 @@ func (s *SQLStore) DeletePackage(ctx context.Context, id int64) error {
 }
 
 func (s *SQLStore) GetPackage(ctx context.Context, id int64) (Package, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return Package{}, err
+	}
 	return getPackageQ(ctx, s.db, id)
 }
 
 func (s *SQLStore) ListPackages(ctx context.Context, includeDisabled bool) ([]Package, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
 	query := `SELECT ` + packageColumns + ` FROM packages`
 	if !includeDisabled {
 		query += ` WHERE enabled = 1`
@@ -281,6 +425,9 @@ func (s *SQLStore) ListPackages(ctx context.Context, includeDisabled bool) ([]Pa
 }
 
 func (s *SQLStore) ReplacePackageNodes(ctx context.Context, packageID int64, nodes []PackageNodeSetting) error {
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := getPackageQ(ctx, tx, packageID); err != nil {
 			return err
@@ -310,19 +457,51 @@ func (s *SQLStore) ReplacePackageNodes(ctx context.Context, packageID int64, nod
 }
 
 func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT
-			pns.id, pns.package_id, pns.inbound_id,
-			xi.server_id, COALESCE(srv.name, ''), COALESCE(srv.host, ''),
-			xi.tag, xi.remark, xi.protocol, xi.transport, xi.security,
-			xi.listen, xi.port, xi.port_range, xi.settings_json, xi.stream_json,
-			xi.traffic_multiplier, xi.enabled,
-			pns.custom_name, pns.sort_order, pns.multiplier_override, pns.speed_override_mbps, pns.enabled
-		FROM package_node_settings pns
-		JOIN xray_inbounds xi ON xi.id = pns.inbound_id
-		LEFT JOIN servers srv ON srv.id = xi.server_id
-		WHERE pns.package_id = ?
-		ORDER BY pns.sort_order ASC, pns.inbound_id ASC`, packageID)
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	var bindAll int
+	if err := s.db.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return []InboundNodeInfo{}, nil
+		}
+		return nil, err
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if bindAll != 0 {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT
+				COALESCE(pns.id, 0), ?, xi.id,
+				xi.server_id, COALESCE(srv.name, ''), COALESCE(srv.host, ''),
+				xi.tag, xi.remark, xi.protocol, xi.transport, xi.security,
+				xi.listen, xi.port, xi.port_range, xi.settings_json, xi.stream_json,
+				xi.traffic_multiplier, xi.enabled,
+				COALESCE(pns.custom_name, ''), COALESCE(pns.sort_order, 0),
+				COALESCE(pns.multiplier_override, -1), COALESCE(pns.speed_override_mbps, -1),
+				COALESCE(pns.enabled, 1)
+			FROM xray_inbounds xi
+			LEFT JOIN servers srv ON srv.id = xi.server_id
+			LEFT JOIN package_node_settings pns ON pns.inbound_id = xi.id AND pns.package_id = ?
+			WHERE xi.enabled = 1 AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY CASE WHEN pns.id IS NULL THEN 1 ELSE 0 END ASC, COALESCE(pns.sort_order, 0) ASC, xi.id ASC`, packageID, packageID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT
+				pns.id, pns.package_id, pns.inbound_id,
+				xi.server_id, COALESCE(srv.name, ''), COALESCE(srv.host, ''),
+				xi.tag, xi.remark, xi.protocol, xi.transport, xi.security,
+				xi.listen, xi.port, xi.port_range, xi.settings_json, xi.stream_json,
+				xi.traffic_multiplier, xi.enabled,
+				pns.custom_name, pns.sort_order, pns.multiplier_override, pns.speed_override_mbps, pns.enabled
+			FROM package_node_settings pns
+			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
+			LEFT JOIN servers srv ON srv.id = xi.server_id
+			WHERE pns.package_id = ?
+			ORDER BY pns.sort_order ASC, pns.inbound_id ASC`, packageID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -352,12 +531,35 @@ func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]Inb
 }
 
 func (s *SQLStore) GetInboundTargets(ctx context.Context, packageID int64) ([]InboundTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT xi.server_id, xi.id, xi.tag, xi.protocol
-		FROM package_node_settings pns
-		JOIN xray_inbounds xi ON xi.id = pns.inbound_id
-		WHERE pns.package_id = ? AND pns.enabled = 1 AND xi.enabled = 1
-		ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	var bindAll int
+	if err := s.db.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return []InboundTarget{}, nil
+		}
+		return nil, err
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if bindAll != 0 {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT xi.server_id, xi.id, xi.tag, xi.protocol
+			FROM xray_inbounds xi
+			LEFT JOIN package_node_settings pns ON pns.inbound_id = xi.id AND pns.package_id = ?
+			WHERE xi.enabled = 1 AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT xi.server_id, xi.id, xi.tag, xi.protocol
+			FROM package_node_settings pns
+			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
+			WHERE pns.package_id = ? AND pns.enabled = 1 AND xi.enabled = 1
+			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -521,6 +723,49 @@ func (s *SQLStore) GetUserPackage(ctx context.Context, id int64) (UserPackage, e
 func (s *SQLStore) GetUserPackageByEmail(ctx context.Context, email string) (UserPackage, error) {
 	return scanUserPackage(s.db.QueryRowContext(ctx,
 		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id WHERE up.credential_email = ?`, email))
+}
+
+func (s *SQLStore) GetUserPackageByShortCode(ctx context.Context, shortCode string) (UserPackage, error) {
+	code := strings.TrimSpace(shortCode)
+	if code == "" {
+		return UserPackage{}, ErrNotFound
+	}
+	return scanUserPackage(s.db.QueryRowContext(ctx,
+		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id WHERE up.sub_short_code = ? LIMIT 1`, code))
+}
+
+func (s *SQLStore) UpdateUserPackageCredentials(ctx context.Context, id int64, newUUID, newSecret string, newShortCode *string) (UserPackage, error) {
+	var updated UserPackage
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := formatTime(time.Now().UTC())
+		var (
+			res sql.Result
+			err error
+		)
+		if newShortCode != nil {
+			res, err = tx.ExecContext(ctx, `
+				UPDATE user_packages SET
+					credential_uuid = ?, credential_secret = ?, sub_short_code = ?,
+					credentials_synced = 0, updated_at = ?
+				WHERE id = ?`, newUUID, newSecret, strings.TrimSpace(*newShortCode), now, id)
+		} else {
+			res, err = tx.ExecContext(ctx, `
+				UPDATE user_packages SET
+					credential_uuid = ?, credential_secret = ?,
+					credentials_synced = 0, updated_at = ?
+				WHERE id = ?`, newUUID, newSecret, now, id)
+		}
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		updated, err = getUserPackageQ(ctx, tx, id)
+		return err
+	})
+	return updated, err
 }
 
 func (s *SQLStore) ListUserPackages(ctx context.Context, username string) ([]UserPackage, error) {

@@ -390,11 +390,38 @@ func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) (
 		return emitted, err
 	}
 
+	// Aggregate multiple inbound sub-stream samples belonging to the same credential email
+	// within this reporting window so cross-inbound bandwidth is measured accurately and
+	// burst counters only record at most one hit per window.
+	aggOrder := make([]string, 0, len(report.Samples))
+	aggByEmail := make(map[string]UserSpeedSample, len(report.Samples))
 	for _, sample := range report.Samples {
 		email := strings.TrimSpace(sample.Email)
 		if email == "" {
 			continue
 		}
+		cur, exists := aggByEmail[email]
+		if !exists {
+			aggOrder = append(aggOrder, email)
+			cur.Email = email
+		}
+		if sample.UpBytes > 0 {
+			cur.UpBytes += sample.UpBytes
+		}
+		if sample.DownBytes > 0 {
+			cur.DownBytes += sample.DownBytes
+		}
+		if sample.PeakUpBPS > 0 {
+			cur.PeakUpBPS += sample.PeakUpBPS
+		}
+		if sample.PeakDownBPS > 0 {
+			cur.PeakDownBPS += sample.PeakDownBPS
+		}
+		aggByEmail[email] = cur
+	}
+
+	for _, email := range aggOrder {
+		sample := aggByEmail[email]
 		user, pkg, nodes, err := s.store.GetUserLimitContextByEmail(ctx, email)
 		if err != nil {
 			continue

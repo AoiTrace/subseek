@@ -239,6 +239,36 @@ func validatePackage(p *Package) error {
 	if p.FallbackPackageID != nil && *p.FallbackPackageID > 0 && p.ID > 0 && *p.FallbackPackageID == p.ID {
 		return fmt.Errorf("%w: fallback_package_id cannot reference itself", ErrInvalidInput)
 	}
+	if p.ClientTemplates == nil {
+		p.ClientTemplates = make(map[string]string)
+	} else {
+		cleaned := make(map[string]string, len(p.ClientTemplates))
+		for k, v := range p.ClientTemplates {
+			key := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			if key != "" && val != "" {
+				cleaned[key] = val
+			}
+		}
+		p.ClientTemplates = cleaned
+	}
+	if p.AllowedForwardChains == nil {
+		p.AllowedForwardChains = []string{}
+	} else {
+		seen := make(map[string]struct{}, len(p.AllowedForwardChains))
+		cleaned := make([]string, 0, len(p.AllowedForwardChains))
+		for _, item := range p.AllowedForwardChains {
+			v := strings.TrimSpace(item)
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; !dup {
+				seen[v] = struct{}{}
+				cleaned = append(cleaned, v)
+			}
+		}
+		p.AllowedForwardChains = cleaned
+	}
 	return nil
 }
 
@@ -407,6 +437,148 @@ func (s *Service) GetUserPackage(ctx context.Context, id int64) (UserPackage, er
 	return s.store.GetUserPackage(ctx, id)
 }
 
+// GetUserPackageByShortCode resolves a single UserPackage by its standalone sub_short_code.
+func (s *Service) GetUserPackageByShortCode(ctx context.Context, shortCode string) (UserPackage, error) {
+	type shortCodeStore interface {
+		GetUserPackageByShortCode(ctx context.Context, shortCode string) (UserPackage, error)
+	}
+	if sc, ok := s.store.(shortCodeStore); ok {
+		return sc.GetUserPackageByShortCode(ctx, shortCode)
+	}
+	code := strings.TrimSpace(shortCode)
+	if code == "" {
+		return UserPackage{}, ErrNotFound
+	}
+	all, err := s.store.ListUserPackages(ctx, "")
+	if err != nil {
+		return UserPackage{}, err
+	}
+	for _, up := range all {
+		if up.SubShortCode == code {
+			return up, nil
+		}
+	}
+	return UserPackage{}, ErrNotFound
+}
+
+// ResetUserPackageCredentials rotates CredentialUUID and CredentialSecret (and optionally SubShortCode),
+// then pushes updated credentials to all servers bound to the package.
+func (s *Service) ResetUserPackageCredentials(ctx context.Context, id int64, rotateShortCode bool) (UserPackage, error) {
+	up, err := s.store.GetUserPackage(ctx, id)
+	if err != nil {
+		return UserPackage{}, err
+	}
+	newUUID := uuid.NewString()
+	newSecret, err := generateSecret(18)
+	if err != nil {
+		return UserPackage{}, err
+	}
+	var newShort *string
+	if rotateShortCode {
+		code, cerr := generateCodeString("", 10)
+		if cerr != nil {
+			return UserPackage{}, cerr
+		}
+		lower := strings.ToLower(code)
+		newShort = &lower
+	}
+
+	type credStore interface {
+		UpdateUserPackageCredentials(ctx context.Context, id int64, newUUID, newSecret string, newShortCode *string) (UserPackage, error)
+	}
+	var updated UserPackage
+	if cs, ok := s.store.(credStore); ok {
+		updated, err = cs.UpdateUserPackageCredentials(ctx, id, newUUID, newSecret, newShort)
+		if err != nil {
+			return UserPackage{}, err
+		}
+	} else {
+		up.CredentialUUID = newUUID
+		up.CredentialSecret = newSecret
+		if newShort != nil {
+			up.SubShortCode = *newShort
+		}
+		up.CredentialsSynced = false
+		updated, err = s.store.UpdateUserPackage(ctx, up)
+		if err != nil {
+			return UserPackage{}, err
+		}
+	}
+
+	if updated.Status == StatusActive || updated.Status == StatusDegraded {
+		if err := s.syncUpsertCredentials(ctx, updated, updated.PackageID); err == nil {
+			updated.CredentialsSynced = true
+			_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
+		}
+		if s.rateLimitHook != nil {
+			_ = s.rateLimitHook.OnUserPackageChanged(ctx, updated.ID)
+		}
+	}
+	return updated, nil
+}
+
+// FixAllUserPackageCycles repairs missing or lagging cycle_reset_at timestamps for all packages
+// whose reset_mode is not "none". Returns the number of user packages updated.
+func (s *Service) FixAllUserPackageCycles(ctx context.Context) (int, error) {
+	now := s.now()
+	all, err := s.store.ListUserPackages(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	pkgCache := make(map[int64]Package)
+	fixed := 0
+	for _, up := range all {
+		if up.Status != StatusActive && up.Status != StatusDegraded && up.Status != StatusExhausted {
+			continue
+		}
+		pkg, ok := pkgCache[up.PackageID]
+		if !ok {
+			pkg, err = s.store.GetPackage(ctx, up.PackageID)
+			if err != nil {
+				continue
+			}
+			pkgCache[up.PackageID] = pkg
+		}
+		if pkg.ResetMode == ResetModeNone || pkg.ResetMode == "" {
+			continue
+		}
+		if up.CycleResetAt != nil && up.CycleResetAt.After(now) {
+			continue
+		}
+		base := up.StartedAt
+		if up.CycleResetAt != nil && !up.CycleResetAt.IsZero() {
+			base = *up.CycleResetAt
+		}
+		if base.IsZero() {
+			base = now
+		}
+		var next *time.Time
+		for i := 0; i < 240; i++ {
+			cand := NextCycleResetAt(base, pkg.ResetMode, pkg.ResetDay)
+			if cand == nil {
+				break
+			}
+			if cand.After(now) {
+				next = cand
+				break
+			}
+			base = *cand
+		}
+		if next == nil {
+			next = NextCycleResetAt(now, pkg.ResetMode, pkg.ResetDay)
+		}
+		if next == nil {
+			continue
+		}
+		up.CycleResetAt = next
+		if _, err := s.store.UpdateUserPackage(ctx, up); err != nil {
+			return fixed, err
+		}
+		fixed++
+	}
+	return fixed, nil
+}
+
 // ListUserPackages lists user packages for a given username (or all if empty; callers must enforce auth).
 func (s *Service) ListUserPackages(ctx context.Context, username string) ([]UserPackage, error) {
 	return s.store.ListUserPackages(ctx, username)
@@ -534,8 +706,28 @@ func applyRenewFields(up *UserPackage, pkg Package, addDays int, addTraffic int6
 		if up.ExpiresAt != nil && up.ExpiresAt.After(now) {
 			base = *up.ExpiresAt
 		}
-		nextExp := base.Add(time.Duration(addDays) * 24 * time.Hour)
-		up.ExpiresAt = &nextExp
+		if pkg.NaturalDayRenew {
+			dayStart := time.Date(base.Year(), base.Month(), base.Day(), 0, 0, 0, 0, time.UTC)
+			var nextExp time.Time
+			if addDays%30 == 0 {
+				months := addDays / 30
+				targetMonth := time.Date(dayStart.Year(), dayStart.Month()+time.Month(months), 1, 0, 0, 0, 0, time.UTC)
+				clamped := clampDay(targetMonth.Year(), targetMonth.Month(), dayStart.Day())
+				nextExp = time.Date(targetMonth.Year(), targetMonth.Month(), clamped, 0, 0, 0, 0, time.UTC)
+			} else {
+				nextExp = dayStart.AddDate(0, 0, addDays)
+			}
+			if !nextExp.After(now) {
+				nextExp = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+			}
+			up.ExpiresAt = &nextExp
+		} else {
+			nextExp := base.Add(time.Duration(addDays) * 24 * time.Hour)
+			up.ExpiresAt = &nextExp
+		}
+	}
+	if up.CycleResetAt == nil && pkg.ResetMode != ResetModeNone && pkg.ResetMode != "" {
+		up.CycleResetAt = NextCycleResetAt(now, pkg.ResetMode, pkg.ResetDay)
 	}
 	if addTraffic > 0 {
 		if up.TrafficLimitBytes > 0 {

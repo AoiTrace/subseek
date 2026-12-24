@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,16 @@ import (
 	"github.com/AoiTrace/subseek/internal/auth"
 	"github.com/AoiTrace/subseek/internal/storage"
 )
+
+// UserCreatePackageBinder optionally binds an initial package when creating a user.
+type UserCreatePackageBinder func(ctx context.Context, username string, packageID int64, durationDays *int) error
+
+var defaultUserCreatePackageBinder UserCreatePackageBinder
+
+// SetDefaultUserCreatePackageBinder wires initial package binding for POST /api/admin/users/create.
+func SetDefaultUserCreatePackageBinder(fn UserCreatePackageBinder) {
+	defaultUserCreatePackageBinder = fn
+}
 
 type userEntry struct {
 	Username            string `json:"username"`
@@ -44,19 +55,22 @@ type userResetResponse struct {
 }
 
 type userCreateRequest struct {
-	Username string `json:"username"`
-	Email    string `json:"email"`
-	Nickname string `json:"nickname"`
-	Password string `json:"password"`
-	Remark   string `json:"remark"`
+	Username         string `json:"username"`
+	Email            string `json:"email"`
+	Nickname         string `json:"nickname"`
+	Password         string `json:"password"`
+	Remark           string `json:"remark"`
+	InitialPackageID int64  `json:"initial_package_id"`
+	DurationDays     *int   `json:"duration_days,omitempty"`
 }
 
 type userCreateResponse struct {
-	Username string `json:"username"`
-	Email    string `json:"email"`
-	Nickname string `json:"nickname"`
-	Role     string `json:"role"`
-	Password string `json:"password"`
+	Username       string `json:"username"`
+	Email          string `json:"email"`
+	Nickname       string `json:"nickname"`
+	Role           string `json:"role"`
+	Password       string `json:"password"`
+	BoundPackageID int64  `json:"bound_package_id,omitempty"`
 }
 
 func NewUserListHandler(repo *storage.TrafficRepository) http.Handler {
@@ -290,13 +304,23 @@ func NewUserCreateHandler(repo *storage.TrafficRepository) http.Handler {
 			return
 		}
 
+		var boundPkgID int64
+		if payload.InitialPackageID > 0 && defaultUserCreatePackageBinder != nil {
+			if err := defaultUserCreatePackageBinder(r.Context(), username, payload.InitialPackageID, payload.DurationDays); err != nil {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+			boundPkgID = payload.InitialPackageID
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(userCreateResponse{
-			Username: username,
-			Email:    email,
-			Nickname: nickname,
-			Role:     role,
-			Password: password,
+			Username:       username,
+			Email:          email,
+			Nickname:       nickname,
+			Role:           role,
+			Password:       password,
+			BoundPackageID: boundPkgID,
 		})
 	})
 }
