@@ -1,19 +1,24 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute, redirect, useNavigate, useSearch } from '@tanstack/react-router'
 import {
   Layers,
+  LayoutGrid,
+  List,
   ListTree,
   Package,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  Share2,
   Ticket,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { FederationConsole } from '@/features/federation/federation-console'
 import { handleServerError } from '@/lib/handle-server-error'
+import type { Phase3PackageRecord } from '@/lib/phase3-workflows-api'
 import { profileQueryFn } from '@/lib/profile'
 import {
   bindUserPackage,
@@ -32,7 +37,6 @@ import {
   updateUserPackage,
 } from '@/lib/subseek-api'
 import type {
-  PackageRecord,
   PackageStatus,
   SubscriptionBundle,
   UserPackageRecord,
@@ -79,6 +83,9 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
 export const Route = createFileRoute('/packages')({
+  validateSearch: (search: Record<string, unknown>): { tab?: 'node' | 'shared' } => ({
+    tab: search.tab === 'shared' ? 'shared' : search.tab === 'node' ? 'node' : undefined,
+  }),
   beforeLoad: () => {
     if (!useAuthStore.getState().auth.accessToken) {
       throw redirect({ to: '/login' })
@@ -87,10 +94,20 @@ export const Route = createFileRoute('/packages')({
   component: PackagesPage,
 })
 
+const STORAGE_PKG_VIEW_MODE = 'subseek_packages_view_mode'
+
 function statusVariant(status: PackageStatus): 'default' | 'secondary' | 'destructive' | 'outline' {
   if (status === 'active') return 'default'
   if (status === 'exhausted' || status === 'expired') return 'destructive'
   return 'secondary'
+}
+
+function getInitialViewMode(): 'card' | 'list' {
+  try {
+    return localStorage.getItem(STORAGE_PKG_VIEW_MODE) === 'list' ? 'list' : 'card'
+  } catch {
+    return 'card'
+  }
 }
 
 function PackagesPage() {
@@ -108,11 +125,11 @@ function PackagesPage() {
         <div>
           <h1 className='flex items-center gap-2 text-2xl font-bold tracking-tight'>
             <Package className='text-primary size-6' />
-            {isAdmin ? '套餐拼车、限速与 SpeedMonitor 中心' : '我的套餐与兑换续期'}
+            {isAdmin ? '套餐管理与跨主控共享中心' : '我的套餐与兑换续期'}
           </h1>
           <p className='text-muted-foreground text-sm'>
             {isAdmin
-              ? '管理套餐模板、节点重命名排序与倍率、多套餐拼车用户实例，以及动态自动限速策略。'
+              ? '管理节点套餐模板、客户端专属模板、多套餐拼车用户实例、自动限速策略及 ECDH 联邦共享套餐。'
               : '查看您当前绑定的全部套餐实例、流量进度、可用节点，或使用兑换码自助续期。'}
           </p>
         </div>
@@ -124,9 +141,23 @@ function PackagesPage() {
 
 function AdminPackagesView() {
   const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const search = useSearch({ from: '/packages' })
+  const topTab = search.tab === 'shared' ? 'shared' : 'node'
+
+  const [viewMode, setViewMode] = useState<'card' | 'list'>(getInitialViewMode)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_PKG_VIEW_MODE, viewMode)
+    } catch {
+      // ignore
+    }
+  }, [viewMode])
+
   const [pkgDialogOpen, setPkgDialogOpen] = useState(false)
-  const [editingPkg, setEditingPkg] = useState<PackageRecord | null>(null)
-  const [nodesPkg, setNodesPkg] = useState<PackageRecord | null>(null)
+  const [editingPkg, setEditingPkg] = useState<Phase3PackageRecord | null>(null)
+  const [nodesPkg, setNodesPkg] = useState<Phase3PackageRecord | null>(null)
 
   const [userFilter, setUserFilter] = useState('')
   const [bindOpen, setBindOpen] = useState(false)
@@ -148,7 +179,7 @@ function AdminPackagesView() {
   const [ovIP, setOvIP] = useState('-1')
   const [ovStatus, setOvStatus] = useState<PackageStatus>('active')
 
-  const { data: packages = [] } = useQuery({
+  const { data: packages = [] } = useQuery<Phase3PackageRecord[]>({
     queryKey: ['admin-packages'],
     queryFn: () => listAdminPackages(true),
   })
@@ -236,222 +267,432 @@ function AdminPackagesView() {
     onError: handleServerError,
   })
 
+  const tplCount = (pkg: Phase3PackageRecord) =>
+    Object.values(pkg.client_templates ?? {}).filter(Boolean).length
+
   return (
     <>
-      <Tabs defaultValue='templates' className='space-y-4'>
-        <TabsList>
-          <TabsTrigger value='templates'>套餐模板 ({packages.length})</TabsTrigger>
-          <TabsTrigger value='carpool'>多套餐拼车实例 ({userPackages.length})</TabsTrigger>
-          <TabsTrigger value='speedmonitor'>SpeedMonitor 自动限速</TabsTrigger>
-        </TabsList>
+      <Tabs
+        value={topTab}
+        onValueChange={(val) => {
+          void navigate({
+            to: '/packages',
+            search: { tab: val === 'shared' ? 'shared' : 'node' },
+            replace: true,
+          })
+        }}
+        className='space-y-4'
+      >
+        <div className='flex flex-wrap items-center justify-between gap-3'>
+          <TabsList>
+            <TabsTrigger value='node'>
+              <Package className='mr-1.5 size-4' />
+              节点套餐 ({packages.length})
+            </TabsTrigger>
+            <TabsTrigger value='shared'>
+              <Share2 className='mr-1.5 size-4' />
+              共享套餐 (ECDH 联邦)
+            </TabsTrigger>
+          </TabsList>
 
-        <TabsContent value='templates' className='space-y-4'>
-          <div className='flex justify-end gap-2'>
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={enforceMutation.isPending}
-              onClick={() => enforceMutation.mutate()}
-            >
-              <Play className='mr-1.5 size-4' />
-              立即巡检到期/耗尽/降级
-            </Button>
-            <Button
-              size='sm'
-              onClick={() => {
-                setEditingPkg(null)
-                setPkgDialogOpen(true)
-              }}
-            >
-              <Plus className='mr-1.5 size-4' />
-              新建套餐模板
-            </Button>
-          </div>
-          <div className='grid gap-4 md:grid-cols-2 lg:grid-cols-3'>
-            {packages.map((pkg) => (
-              <Card key={pkg.id}>
-                <CardHeader className='pb-2'>
-                  <div className='flex items-start justify-between gap-2'>
-                    <CardTitle className='text-base'>{pkg.name}</CardTitle>
-                    <Badge variant={pkg.enabled ? 'default' : 'secondary'}>
-                      {pkg.enabled ? '启用' : '停用'}
-                    </Badge>
-                  </div>
-                  <CardDescription>{pkg.description || '无描述'}</CardDescription>
-                </CardHeader>
-                <CardContent className='space-y-2 text-xs'>
-                  <div className='flex justify-between'>
-                    <span className='text-muted-foreground'>流量 / 计费</span>
-                    <span className='font-medium'>
-                      {pkg.traffic_limit_bytes > 0
-                        ? formatBytes(pkg.traffic_limit_bytes)
-                        : '无限'}{' '}
-                      ({pkg.billing_direction === 'both' ? '双向×2' : '单向×1'})
-                    </span>
-                  </div>
-                  <div className='flex justify-between'>
-                    <span className='text-muted-foreground'>周期 / 重置</span>
-                    <span>
-                      {pkg.duration_days > 0 ? `${pkg.duration_days}天` : '永久'} · {pkg.reset_mode}
-                    </span>
-                  </div>
-                  <div className='flex justify-between'>
-                    <span className='text-muted-foreground'>限速 / 在线 IP</span>
-                    <span>
-                      {pkg.speed_limit_mbps > 0 ? `${pkg.speed_limit_mbps} Mbps` : '不限'} /{' '}
-                      {pkg.online_ip_limit > 0
-                        ? `${pkg.online_ip_limit} (${pkg.ip_exceed_action})`
-                        : '不限'}
-                    </span>
-                  </div>
-                  <div className='flex gap-1.5 pt-2'>
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      className='flex-1'
-                      onClick={() => setNodesPkg(pkg)}
-                    >
-                      <ListTree className='mr-1 size-3.5' />
-                      节点与倍率
-                    </Button>
-                    <Button
-                      size='icon'
-                      variant='ghost'
-                      onClick={() => {
-                        setEditingPkg(pkg)
-                        setPkgDialogOpen(true)
-                      }}
-                    >
-                      <Pencil className='size-4' />
-                    </Button>
-                    <Button
-                      size='icon'
-                      variant='ghost'
-                      onClick={() => deletePkgMutation.mutate(pkg.id)}
-                    >
-                      <Trash2 className='text-destructive size-4' />
-                    </Button>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </TabsContent>
+          {topTab === 'node' && (
+            <div className='flex flex-wrap items-center gap-2'>
+              <div className='flex rounded-md border p-0.5'>
+                <Button
+                  size='sm'
+                  variant={viewMode === 'card' ? 'default' : 'ghost'}
+                  className='h-7 px-2.5 text-xs'
+                  onClick={() => setViewMode('card')}
+                >
+                  <LayoutGrid className='mr-1 size-3.5' />
+                  卡片视图
+                </Button>
+                <Button
+                  size='sm'
+                  variant={viewMode === 'list' ? 'default' : 'ghost'}
+                  className='h-7 px-2.5 text-xs'
+                  onClick={() => setViewMode('list')}
+                >
+                  <List className='mr-1 size-3.5' />
+                  列表视图
+                </Button>
+              </div>
+              <Button
+                size='sm'
+                variant='outline'
+                disabled={enforceMutation.isPending}
+                onClick={() => enforceMutation.mutate()}
+              >
+                <Play className='mr-1.5 size-4' />
+                立即巡检到期/耗尽/降级
+              </Button>
+              <Button
+                size='sm'
+                onClick={() => {
+                  setEditingPkg(null)
+                  setPkgDialogOpen(true)
+                }}
+              >
+                <Plus className='mr-1.5 size-4' />
+                新建套餐模板
+              </Button>
+            </div>
+          )}
+        </div>
 
-        <TabsContent value='carpool' className='space-y-4'>
-          <div className='flex flex-wrap items-center justify-between gap-2'>
-            <Input
-              placeholder='按用户名筛选拼车实例...'
-              value={userFilter}
-              onChange={(e) => setUserFilter(e.target.value)}
-              className='max-w-xs'
-            />
-            <Button
-              size='sm'
-              onClick={() => {
-                setBindPkgId(packages[0] ? String(packages[0].id) : '')
-                setBindOpen(true)
-              }}
-            >
-              <Layers className='mr-1.5 size-4' />
-              绑定新拼车套餐
-            </Button>
-          </div>
-          <Card>
-            <CardContent className='p-0'>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>用户 / 标签</TableHead>
-                    <TableHead>套餐 / 独立凭据</TableHead>
-                    <TableHead>用量 / 限额</TableHead>
-                    <TableHead>到期 / 状态</TableHead>
-                    <TableHead className='text-right'>操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {userPackages.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={5} className='text-muted-foreground py-8 text-center'>
-                        暂无用户套餐实例。
-                      </TableCell>
-                    </TableRow>
-                  ) : (
-                    userPackages.map((up) => {
-                      const pct =
-                        up.effective_limit_bytes > 0
-                          ? Math.min(100, (up.traffic_billed / up.effective_limit_bytes) * 100)
-                          : 0
-                      return (
-                        <TableRow key={up.id}>
-                          <TableCell>
-                            <div className='font-medium'>{up.username}</div>
-                            <div className='text-muted-foreground text-xs'>{up.label}</div>
-                          </TableCell>
-                          <TableCell>
-                            <div className='text-sm'>{up.package_name || `#${up.package_id}`}</div>
-                            <div className='text-muted-foreground font-mono text-[11px]'>
-                              {up.credential_email}
-                            </div>
-                          </TableCell>
-                          <TableCell className='min-w-[160px]'>
-                            <div className='font-mono text-xs'>
-                              {formatBytes(up.traffic_billed)} /{' '}
-                              {up.effective_limit_bytes > 0
-                                ? formatBytes(up.effective_limit_bytes)
-                                : '无限'}
-                            </div>
-                            <Progress value={pct} max={100} className='mt-1 h-1.5' />
-                          </TableCell>
-                          <TableCell>
-                            <div className='flex items-center gap-2'>
-                              <Badge variant={statusVariant(up.status)}>{up.status}</Badge>
-                              <span className='text-xs'>{formatDateShort(up.expires_at)}</span>
-                            </div>
-                          </TableCell>
-                          <TableCell className='text-right'>
-                            <div className='flex justify-end gap-1'>
-                              <Button
-                                size='sm'
-                                variant='outline'
-                                onClick={() => setRenewTarget(up)}
-                              >
-                                <RefreshCw className='mr-1 size-3.5' />
-                                续期
-                              </Button>
-                              <Button
-                                size='sm'
-                                variant='ghost'
-                                onClick={() => {
-                                  setOverrideTarget(up)
-                                  setOvSpeed(String(up.speed_override_mbps))
-                                  setOvIP(String(up.online_ip_override))
-                                  setOvStatus(up.status)
-                                }}
-                              >
-                                覆写
-                              </Button>
-                              <Button
-                                size='icon'
-                                variant='ghost'
-                                onClick={() => deleteUPMutation.mutate(up.id)}
-                              >
-                                <Trash2 className='text-destructive size-4' />
-                              </Button>
-                            </div>
+        {/* Node Packages Tab */}
+        <TabsContent value='node'>
+          <Tabs defaultValue='templates' className='space-y-4'>
+            <TabsList>
+              <TabsTrigger value='templates'>套餐模板 ({packages.length})</TabsTrigger>
+              <TabsTrigger value='carpool'>多套餐拼车实例 ({userPackages.length})</TabsTrigger>
+              <TabsTrigger value='speedmonitor'>SpeedMonitor 自动限速</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value='templates' className='space-y-4'>
+              {packages.length === 0 ? (
+                <Card>
+                  <CardContent className='text-muted-foreground py-12 text-center text-sm'>
+                    暂无套餐模板，点击右上角「新建套餐模板」创建。
+                  </CardContent>
+                </Card>
+              ) : viewMode === 'card' ? (
+                <div className='grid gap-4 md:grid-cols-2 lg:grid-cols-3'>
+                  {packages.map((pkg) => (
+                    <Card key={pkg.id}>
+                      <CardHeader className='pb-2'>
+                        <div className='flex items-start justify-between gap-2'>
+                          <CardTitle className='text-base'>{pkg.name}</CardTitle>
+                          <Badge variant={pkg.enabled ? 'default' : 'secondary'}>
+                            {pkg.enabled ? '启用' : '停用'}
+                          </Badge>
+                        </div>
+                        <CardDescription>{pkg.description || '无描述'}</CardDescription>
+                      </CardHeader>
+                      <CardContent className='space-y-2 text-xs'>
+                        <div className='flex flex-wrap gap-1'>
+                          {pkg.bind_all_nodes && (
+                            <Badge variant='outline' className='text-[10px]'>
+                              全部节点
+                            </Badge>
+                          )}
+                          {pkg.bill_landing_nodes && (
+                            <Badge variant='secondary' className='text-[10px]'>
+                              落地计费
+                            </Badge>
+                          )}
+                          {pkg.natural_day_renew && (
+                            <Badge variant='secondary' className='text-[10px]'>
+                              自然日续期
+                            </Badge>
+                          )}
+                          {tplCount(pkg) > 0 && (
+                            <Badge variant='outline' className='text-[10px]'>
+                              专属模板×{tplCount(pkg)}
+                            </Badge>
+                          )}
+                          {(pkg.allowed_forward_chains?.length ?? 0) > 0 && (
+                            <Badge variant='outline' className='text-[10px]'>
+                              转发链×{pkg.allowed_forward_chains!.length}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className='flex justify-between'>
+                          <span className='text-muted-foreground'>流量 / 计费</span>
+                          <span className='font-medium'>
+                            {pkg.traffic_limit_bytes > 0
+                              ? formatBytes(pkg.traffic_limit_bytes)
+                              : '无限'}{' '}
+                            ({pkg.billing_direction === 'both' ? '双向×2' : '单向×1'})
+                          </span>
+                        </div>
+                        <div className='flex justify-between'>
+                          <span className='text-muted-foreground'>周期 / 重置</span>
+                          <span>
+                            {pkg.duration_days > 0 ? `${pkg.duration_days}天` : '永久'} ·{' '}
+                            {pkg.reset_mode}
+                          </span>
+                        </div>
+                        <div className='flex justify-between'>
+                          <span className='text-muted-foreground'>限速 / 在线 IP</span>
+                          <span>
+                            {pkg.speed_limit_mbps > 0 ? `${pkg.speed_limit_mbps} Mbps` : '不限'} /{' '}
+                            {pkg.online_ip_limit > 0
+                              ? `${pkg.online_ip_limit} (${pkg.ip_exceed_action})`
+                              : '不限'}
+                          </span>
+                        </div>
+                        <div className='flex gap-1.5 pt-2'>
+                          <Button
+                            size='sm'
+                            variant='outline'
+                            className='flex-1'
+                            onClick={() => setNodesPkg(pkg)}
+                          >
+                            <ListTree className='mr-1 size-3.5' />
+                            节点与倍率
+                          </Button>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            onClick={() => {
+                              setEditingPkg(pkg)
+                              setPkgDialogOpen(true)
+                            }}
+                          >
+                            <Pencil className='size-4' />
+                          </Button>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            onClick={() => deletePkgMutation.mutate(pkg.id)}
+                          >
+                            <Trash2 className='text-destructive size-4' />
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
+              ) : (
+                <Card>
+                  <CardContent className='p-0'>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>套餐名称</TableHead>
+                          <TableHead>流量 / 计费</TableHead>
+                          <TableHead>周期 / 续期</TableHead>
+                          <TableHead>限速 / 在线 IP</TableHead>
+                          <TableHead>扩展策略</TableHead>
+                          <TableHead>状态</TableHead>
+                          <TableHead className='text-right'>操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {packages.map((pkg) => (
+                          <TableRow key={pkg.id}>
+                            <TableCell>
+                              <div className='font-medium'>{pkg.name}</div>
+                              <div className='text-muted-foreground max-w-xs truncate text-xs'>
+                                {pkg.description || '—'}
+                              </div>
+                            </TableCell>
+                            <TableCell className='text-xs'>
+                              <div>
+                                {pkg.traffic_limit_bytes > 0
+                                  ? formatBytes(pkg.traffic_limit_bytes)
+                                  : '无限'}
+                              </div>
+                              <div className='text-muted-foreground'>
+                                {pkg.billing_direction === 'both' ? '双向×2' : '单向×1'}
+                              </div>
+                            </TableCell>
+                            <TableCell className='text-xs'>
+                              <div>
+                                {pkg.duration_days > 0 ? `${pkg.duration_days}天` : '永久'}
+                              </div>
+                              <div className='text-muted-foreground'>
+                                {pkg.reset_mode}
+                                {pkg.natural_day_renew ? ' · 自然日' : ''}
+                              </div>
+                            </TableCell>
+                            <TableCell className='text-xs'>
+                              <div>
+                                {pkg.speed_limit_mbps > 0 ? `${pkg.speed_limit_mbps} Mbps` : '不限'}
+                              </div>
+                              <div className='text-muted-foreground'>
+                                IP:{' '}
+                                {pkg.online_ip_limit > 0
+                                  ? `${pkg.online_ip_limit} (${pkg.ip_exceed_action})`
+                                  : '不限'}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <div className='flex flex-wrap gap-1'>
+                                {pkg.bind_all_nodes && (
+                                  <Badge variant='outline' className='text-[10px]'>
+                                    全部节点
+                                  </Badge>
+                                )}
+                                {pkg.bill_landing_nodes && (
+                                  <Badge variant='secondary' className='text-[10px]'>
+                                    落地计费
+                                  </Badge>
+                                )}
+                                {tplCount(pkg) > 0 && (
+                                  <Badge variant='outline' className='text-[10px]'>
+                                    模板×{tplCount(pkg)}
+                                  </Badge>
+                                )}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={pkg.enabled ? 'default' : 'secondary'}>
+                                {pkg.enabled ? '启用' : '停用'}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className='text-right'>
+                              <div className='flex justify-end gap-1'>
+                                <Button
+                                  size='sm'
+                                  variant='outline'
+                                  className='h-7 text-xs'
+                                  onClick={() => setNodesPkg(pkg)}
+                                >
+                                  节点与倍率
+                                </Button>
+                                <Button
+                                  size='icon'
+                                  variant='ghost'
+                                  className='h-7 w-7'
+                                  onClick={() => {
+                                    setEditingPkg(pkg)
+                                    setPkgDialogOpen(true)
+                                  }}
+                                >
+                                  <Pencil className='size-3.5' />
+                                </Button>
+                                <Button
+                                  size='icon'
+                                  variant='ghost'
+                                  className='h-7 w-7'
+                                  onClick={() => deletePkgMutation.mutate(pkg.id)}
+                                >
+                                  <Trash2 className='text-destructive size-3.5' />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+              )}
+            </TabsContent>
+
+            <TabsContent value='carpool' className='space-y-4'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <Input
+                  placeholder='按用户名筛选拼车实例...'
+                  value={userFilter}
+                  onChange={(e) => setUserFilter(e.target.value)}
+                  className='max-w-xs'
+                />
+                <Button
+                  size='sm'
+                  onClick={() => {
+                    setBindPkgId(packages[0] ? String(packages[0].id) : '')
+                    setBindOpen(true)
+                  }}
+                >
+                  <Layers className='mr-1.5 size-4' />
+                  绑定新拼车套餐
+                </Button>
+              </div>
+              <Card>
+                <CardContent className='p-0'>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>用户 / 标签</TableHead>
+                        <TableHead>套餐 / 独立凭据</TableHead>
+                        <TableHead>用量 / 限额</TableHead>
+                        <TableHead>到期 / 状态</TableHead>
+                        <TableHead className='text-right'>操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {userPackages.length === 0 ? (
+                        <TableRow>
+                          <TableCell colSpan={5} className='text-muted-foreground py-8 text-center'>
+                            暂无用户套餐实例。
                           </TableCell>
                         </TableRow>
-                      )
-                    })
-                  )}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
+                      ) : (
+                        userPackages.map((up) => {
+                          const pct =
+                            up.effective_limit_bytes > 0
+                              ? Math.min(100, (up.traffic_billed / up.effective_limit_bytes) * 100)
+                              : 0
+                          return (
+                            <TableRow key={up.id}>
+                              <TableCell>
+                                <div className='font-medium'>{up.username}</div>
+                                <div className='text-muted-foreground text-xs'>{up.label}</div>
+                              </TableCell>
+                              <TableCell>
+                                <div className='text-sm'>{up.package_name || `#${up.package_id}`}</div>
+                                <div className='text-muted-foreground font-mono text-[11px]'>
+                                  {up.credential_email}
+                                </div>
+                              </TableCell>
+                              <TableCell className='min-w-[160px]'>
+                                <div className='font-mono text-xs'>
+                                  {formatBytes(up.traffic_billed)} /{' '}
+                                  {up.effective_limit_bytes > 0
+                                    ? formatBytes(up.effective_limit_bytes)
+                                    : '无限'}
+                                </div>
+                                <Progress value={pct} max={100} className='mt-1 h-1.5' />
+                              </TableCell>
+                              <TableCell>
+                                <div className='flex items-center gap-2'>
+                                  <Badge variant={statusVariant(up.status)}>{up.status}</Badge>
+                                  <span className='text-xs'>{formatDateShort(up.expires_at)}</span>
+                                </div>
+                              </TableCell>
+                              <TableCell className='text-right'>
+                                <div className='flex justify-end gap-1'>
+                                  <Button
+                                    size='sm'
+                                    variant='outline'
+                                    onClick={() => setRenewTarget(up)}
+                                  >
+                                    <RefreshCw className='mr-1 size-3.5' />
+                                    续期
+                                  </Button>
+                                  <Button
+                                    size='sm'
+                                    variant='ghost'
+                                    onClick={() => {
+                                      setOverrideTarget(up)
+                                      setOvSpeed(String(up.speed_override_mbps))
+                                      setOvIP(String(up.online_ip_override))
+                                      setOvStatus(up.status)
+                                    }}
+                                  >
+                                    覆写
+                                  </Button>
+                                  <Button
+                                    size='icon'
+                                    variant='ghost'
+                                    onClick={() => deleteUPMutation.mutate(up.id)}
+                                  >
+                                    <Trash2 className='text-destructive size-4' />
+                                  </Button>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          )
+                        })
+                      )}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            <TabsContent value='speedmonitor'>
+              <SpeedMonitorPanel packages={packages} />
+            </TabsContent>
+          </Tabs>
         </TabsContent>
 
-        <TabsContent value='speedmonitor'>
-          <SpeedMonitorPanel packages={packages} />
+        {/* Shared Packages (ECDH Federation) Tab */}
+        <TabsContent value='shared' className='-mx-4'>
+          <FederationConsole />
         </TabsContent>
       </Tabs>
 
@@ -486,10 +727,14 @@ function AdminPackagesView() {
             <div className='space-y-1'>
               <Label>套餐模板 *</Label>
               <Select value={bindPkgId} onValueChange={setBindPkgId}>
-                <SelectTrigger><SelectValue placeholder='选择套餐' /></SelectTrigger>
+                <SelectTrigger>
+                  <SelectValue placeholder='选择套餐' />
+                </SelectTrigger>
                 <SelectContent>
                   {packages.map((p) => (
-                    <SelectItem key={p.id} value={String(p.id)}>{p.name}</SelectItem>
+                    <SelectItem key={p.id} value={String(p.id)}>
+                      {p.name}
+                    </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -501,15 +746,27 @@ function AdminPackagesView() {
               </div>
               <div className='space-y-1'>
                 <Label>天数 (留空按套餐)</Label>
-                <Input type='number' value={bindDays} onChange={(e) => setBindDays(e.target.value)} />
+                <Input
+                  type='number'
+                  value={bindDays}
+                  onChange={(e) => setBindDays(e.target.value)}
+                />
               </div>
               <div className='space-y-1'>
                 <Label>独立配额 GiB (0=继承)</Label>
-                <Input type='number' value={bindLimitGiB} onChange={(e) => setBindLimitGiB(e.target.value)} />
+                <Input
+                  type='number'
+                  value={bindLimitGiB}
+                  onChange={(e) => setBindLimitGiB(e.target.value)}
+                />
               </div>
               <div className='space-y-1'>
                 <Label>限速覆写 (-1继承/0不限)</Label>
-                <Input type='number' value={bindSpeed} onChange={(e) => setBindSpeed(e.target.value)} />
+                <Input
+                  type='number'
+                  value={bindSpeed}
+                  onChange={(e) => setBindSpeed(e.target.value)}
+                />
               </div>
               <div className='space-y-1'>
                 <Label>在线 IP 覆写 (-1继承)</Label>
@@ -518,7 +775,9 @@ function AdminPackagesView() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant='outline' onClick={() => setBindOpen(false)}>取消</Button>
+            <Button variant='outline' onClick={() => setBindOpen(false)}>
+              取消
+            </Button>
             <Button
               disabled={!bindUsername.trim() || !bindPkgId || bindMutation.isPending}
               onClick={() => bindMutation.mutate()}
@@ -538,19 +797,33 @@ function AdminPackagesView() {
           <div className='space-y-3'>
             <div className='space-y-1'>
               <Label>增加天数</Label>
-              <Input type='number' value={renewDays} onChange={(e) => setRenewDays(e.target.value)} />
+              <Input
+                type='number'
+                value={renewDays}
+                onChange={(e) => setRenewDays(e.target.value)}
+              />
             </div>
             <div className='space-y-1'>
               <Label>追加流量 (GiB)</Label>
-              <Input type='number' value={renewAddGiB} onChange={(e) => setRenewAddGiB(e.target.value)} />
+              <Input
+                type='number'
+                value={renewAddGiB}
+                onChange={(e) => setRenewAddGiB(e.target.value)}
+              />
             </div>
             <div className='flex items-center gap-2'>
-              <Switch checked={renewResetUsage} onCheckedChange={setRenewResetUsage} id='renew-reset' />
+              <Switch
+                checked={renewResetUsage}
+                onCheckedChange={setRenewResetUsage}
+                id='renew-reset'
+              />
               <Label htmlFor='renew-reset'>同时清零已用流量</Label>
             </div>
           </div>
           <DialogFooter>
-            <Button variant='outline' onClick={() => setRenewTarget(null)}>取消</Button>
+            <Button variant='outline' onClick={() => setRenewTarget(null)}>
+              取消
+            </Button>
             <Button disabled={renewMutation.isPending} onClick={() => renewMutation.mutate()}>
               确认续期
             </Button>
@@ -568,7 +841,9 @@ function AdminPackagesView() {
             <div className='space-y-1'>
               <Label>状态</Label>
               <Select value={ovStatus} onValueChange={(v) => setOvStatus(v as PackageStatus)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
                 <SelectContent>
                   <SelectItem value='active'>active</SelectItem>
                   <SelectItem value='disabled'>disabled</SelectItem>
@@ -587,7 +862,9 @@ function AdminPackagesView() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant='outline' onClick={() => setOverrideTarget(null)}>取消</Button>
+            <Button variant='outline' onClick={() => setOverrideTarget(null)}>
+              取消
+            </Button>
             <Button disabled={overrideMutation.isPending} onClick={() => overrideMutation.mutate()}>
               保存
             </Button>

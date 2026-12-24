@@ -1,20 +1,48 @@
 import { useEffect, useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle } from 'lucide-react'
 import { toast } from 'sonner'
+import { listForwardChains } from '@/features/forward/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  listAvailableTemplates,
+  type ClientTemplateKey,
+  type Phase3PackageRecord,
+  type Phase3PackageUpsertPayload,
+} from '@/lib/phase3-workflows-api'
 import {
   bytesToGiB,
   createAdminPackage,
+  createRateLimitRule,
   gibToBytes,
+  listInbounds,
+  listPackageNodes,
+  listRateLimitRules,
+  listServers,
+  setPackageNodes,
   updateAdminPackage,
+  updateRateLimitRule,
 } from '@/lib/subseek-api'
 import type {
   BillingDirection,
   IPExceedAction,
-  PackageRecord,
+  PackageNodeSetting,
+  RateLimitMode,
   ResetMode,
 } from '@/lib/subseek-types'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -38,9 +66,29 @@ import { Textarea } from '@/components/ui/textarea'
 interface PackageFormDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  pkg: PackageRecord | null
-  allPackages: PackageRecord[]
+  pkg: Phase3PackageRecord | null
+  allPackages: Phase3PackageRecord[]
   onSaved: () => void
+}
+
+const CLIENT_TEMPLATE_FIELDS: Array<{ key: ClientTemplateKey; label: string }> = [
+  { key: 'clash', label: 'Clash / Mihomo' },
+  { key: 'singbox', label: 'sing-box' },
+  { key: 'surge', label: 'Surge' },
+  { key: 'loon', label: 'Loon' },
+  { key: 'qx', label: 'QuantumultX' },
+]
+
+interface NodeCheckRow {
+  inbound_id: number
+  selected: boolean
+  server_name: string
+  tag: string
+  protocol: string
+  port: number
+  custom_name: string
+  default_multiplier: number
+  multiplier_override: string
 }
 
 export function PackageFormDialog({
@@ -50,6 +98,7 @@ export function PackageFormDialog({
   allPackages,
   onSaved,
 }: PackageFormDialogProps) {
+  const qc = useQueryClient()
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [trafficGiB, setTrafficGiB] = useState('100')
@@ -69,6 +118,59 @@ export function PackageFormDialog({
   const [forwardMultiplier, setForwardMultiplier] = useState('1')
   const [enabled, setEnabled] = useState(true)
   const [sortOrder, setSortOrder] = useState('0')
+
+  // Phase 3 extensions
+  const [billLandingNodes, setBillLandingNodes] = useState(false)
+  const [naturalDayRenew, setNaturalDayRenew] = useState(false)
+  const [clientTemplates, setClientTemplates] = useState<Partial<Record<ClientTemplateKey, string>>>({})
+  const [allowedChains, setAllowedChains] = useState<string[]>([])
+  const [nodeRows, setNodeRows] = useState<NodeCheckRow[]>([])
+  const [confirmAllNodesOpen, setConfirmAllNodesOpen] = useState(false)
+
+  // Quick package-level auto rate-limit rule
+  const [rlEnabled, setRlEnabled] = useState(false)
+  const [rlId, setRlId] = useState<number | null>(null)
+  const [rlMode, setRlMode] = useState<RateLimitMode>('sustained')
+  const [rlThresholdMbps, setRlThresholdMbps] = useState('200')
+  const [rlSustainSec, setRlSustainSec] = useState('180')
+  const [rlWindowSec, setRlWindowSec] = useState('600')
+  const [rlBurstCount, setRlBurstCount] = useState('3')
+  const [rlLimitMbps, setRlLimitMbps] = useState('50')
+  const [rlDurationSec, setRlDurationSec] = useState('1800')
+  const [rlCooldownSec, setRlCooldownSec] = useState('600')
+
+  const { data: templates = [] } = useQuery({
+    queryKey: ['package-template-options'],
+    queryFn: listAvailableTemplates,
+    enabled: open,
+    staleTime: 60_000,
+  })
+  const { data: forwardChains = [] } = useQuery({
+    queryKey: ['forward-chains-for-pkg'],
+    queryFn: listForwardChains,
+    enabled: open,
+    staleTime: 30_000,
+  })
+  const { data: servers = [] } = useQuery({
+    queryKey: ['servers'],
+    queryFn: listServers,
+    enabled: open,
+  })
+  const { data: allInbounds = [] } = useQuery({
+    queryKey: ['xray-inbounds', 'all'],
+    queryFn: () => listInbounds(),
+    enabled: open,
+  })
+  const { data: boundNodes = [] } = useQuery({
+    queryKey: ['package-nodes', pkg?.id],
+    queryFn: () => listPackageNodes(pkg!.id),
+    enabled: open && Boolean(pkg),
+  })
+  const { data: existingRlRules = [] } = useQuery({
+    queryKey: ['ratelimit-rules', 'package', pkg?.id],
+    queryFn: () => listRateLimitRules('package', pkg!.id),
+    enabled: open && Boolean(pkg),
+  })
 
   useEffect(() => {
     if (!open) return
@@ -92,6 +194,10 @@ export function PackageFormDialog({
       setForwardMultiplier(String(pkg.forward_multiplier || 1))
       setEnabled(pkg.enabled)
       setSortOrder(String(pkg.sort_order || 0))
+      setBillLandingNodes(Boolean(pkg.bill_landing_nodes))
+      setNaturalDayRenew(Boolean(pkg.natural_day_renew))
+      setClientTemplates(pkg.client_templates ?? {})
+      setAllowedChains(pkg.allowed_forward_chains ?? [])
     } else {
       setName('')
       setDescription('')
@@ -112,12 +218,71 @@ export function PackageFormDialog({
       setForwardMultiplier('1')
       setEnabled(true)
       setSortOrder('0')
+      setBillLandingNodes(false)
+      setNaturalDayRenew(false)
+      setClientTemplates({})
+      setAllowedChains([])
     }
   }, [open, pkg])
 
+  useEffect(() => {
+    if (!open) return
+    const srvMap = new Map(servers.map((s) => [s.id, s.name]))
+    const boundMap = new Map((pkg ? boundNodes : []).map((b) => [b.inbound_id, b]))
+    const merged: NodeCheckRow[] = allInbounds.map((inb) => {
+      const bound = boundMap.get(inb.id)
+      return {
+        inbound_id: inb.id,
+        selected: Boolean(bound),
+        server_name: bound?.server_name ?? srvMap.get(inb.server_id) ?? `#${inb.server_id}`,
+        tag: inb.tag,
+        protocol: `${inb.protocol}/${inb.transport}`,
+        port: inb.port,
+        custom_name: bound?.custom_name ?? inb.remark ?? inb.tag,
+        default_multiplier: inb.traffic_multiplier || 1,
+        multiplier_override:
+          bound && bound.multiplier_override >= 0 ? String(bound.multiplier_override) : '',
+      }
+    })
+    setNodeRows(merged)
+  }, [open, pkg, servers, allInbounds, boundNodes])
+
+  useEffect(() => {
+    if (!open) return
+    const rule = pkg ? existingRlRules[0] : undefined
+    if (rule) {
+      setRlId(rule.id)
+      setRlEnabled(rule.enabled)
+      setRlMode(rule.mode)
+      setRlThresholdMbps(String(rule.threshold_mbps))
+      setRlSustainSec(String(rule.sustain_seconds))
+      setRlWindowSec(String(rule.window_seconds))
+      setRlBurstCount(String(rule.burst_count))
+      setRlLimitMbps(String(rule.limit_mbps))
+      setRlDurationSec(String(rule.duration_seconds))
+      setRlCooldownSec(String(rule.cooldown_seconds))
+    } else {
+      setRlId(null)
+      setRlEnabled(false)
+      setRlMode('sustained')
+      setRlThresholdMbps('200')
+      setRlSustainSec('180')
+      setRlWindowSec('600')
+      setRlBurstCount('3')
+      setRlLimitMbps('50')
+      setRlDurationSec('1800')
+      setRlCooldownSec('600')
+    }
+  }, [open, pkg, existingRlRules])
+
   const saveMutation = useMutation({
-    mutationFn: async () => {
-      const payload = {
+    mutationFn: async (bindAllNodes: boolean) => {
+      const cleanedTemplates: Partial<Record<ClientTemplateKey, string>> = {}
+      for (const field of CLIENT_TEMPLATE_FIELDS) {
+        const val = clientTemplates[field.key]?.trim()
+        if (val) cleanedTemplates[field.key] = val
+      }
+      const payload: Phase3PackageUpsertPayload = {
         name: name.trim(),
         description: description.trim(),
         traffic_limit_bytes: gibToBytes(Number(trafficGiB) || 0),
@@ -137,154 +302,650 @@ export function PackageFormDialog({
         forward_multiplier: Number(forwardMultiplier) > 0 ? Number(forwardMultiplier) : 1,
         enabled,
         sort_order: Number(sortOrder) || 0,
+        client_templates: cleanedTemplates,
+        bind_all_nodes: bindAllNodes,
+        bill_landing_nodes: billLandingNodes,
+        natural_day_renew: naturalDayRenew,
+        allowed_forward_chains: allowSelfForward ? allowedChains : [],
       }
-      if (pkg) {
-        return updateAdminPackage(pkg.id, payload)
+
+      const saved = pkg
+        ? await updateAdminPackage(pkg.id, payload)
+        : await createAdminPackage(payload)
+
+      // Sync bound nodes
+      if (bindAllNodes) {
+        if (!pkg || boundNodes.length > 0) {
+          await setPackageNodes(saved.id, []).catch(() => null)
+        }
+      } else {
+        const selectedPayload: PackageNodeSetting[] = nodeRows
+          .filter((r) => r.selected)
+          .map((r, idx) => ({
+            inbound_id: r.inbound_id,
+            custom_name: r.custom_name.trim(),
+            sort_order: idx + 1,
+            multiplier_override:
+              r.multiplier_override.trim() === '' ? -1 : Number(r.multiplier_override),
+            speed_override_mbps: -1,
+            enabled: true,
+          }))
+        await setPackageNodes(saved.id, selectedPayload)
       }
-      return createAdminPackage(payload)
+
+      // Sync quick package auto rate-limit rule if enabled or previously existed
+      if (rlEnabled || rlId !== null) {
+        const rlPayload = {
+          scope: 'package' as const,
+          scope_id: saved.id,
+          mode: rlMode,
+          threshold_mbps: Number(rlThresholdMbps) || 200,
+          sustain_seconds: Number(rlSustainSec) || 180,
+          window_seconds: Number(rlWindowSec) || 600,
+          burst_count: Number(rlBurstCount) || 3,
+          limit_mbps: Number(rlLimitMbps) || 50,
+          duration_seconds: Number(rlDurationSec) || 1800,
+          cooldown_seconds: Number(rlCooldownSec) || 600,
+          enabled: rlEnabled,
+        }
+        try {
+          if (rlId !== null) await updateRateLimitRule(rlId, rlPayload)
+          else if (rlEnabled) await createRateLimitRule(rlPayload)
+        } catch {
+          // Do not block package save if ratelimit sync fails
+        }
+      }
+      return saved
     },
-    onSuccess: () => {
-      toast.success(pkg ? '套餐模板已更新' : '套餐模板已创建')
+    onSuccess: (_, bindAllNodes) => {
+      toast.success(
+        pkg
+          ? `套餐模板已更新（${bindAllNodes ? '关联全部节点' : '关联指定节点'}）`
+          : `套餐模板已创建（${bindAllNodes ? '关联全部节点' : '关联指定节点'}）`
+      )
+      setConfirmAllNodesOpen(false)
       onOpenChange(false)
+      void qc.invalidateQueries({ queryKey: ['package-nodes'] })
+      void qc.invalidateQueries({ queryKey: ['ratelimit-rules'] })
       onSaved()
     },
     onError: handleServerError,
   })
 
+  const selectedNodeCount = nodeRows.filter((r) => r.selected).length
+  const enabledChains = forwardChains.filter((c) => c.enabled)
+
+  const handleSaveClick = () => {
+    if (!name.trim()) return
+    if (selectedNodeCount === 0) {
+      setConfirmAllNodesOpen(true)
+      return
+    }
+    saveMutation.mutate(false)
+  }
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'>
-        <DialogHeader>
-          <DialogTitle>{pkg ? '编辑套餐模板' : '新建套餐模板'}</DialogTitle>
-          <DialogDescription>
-            配置流量配额、单/双向计费、周期重置、默认限速/在线 IP 策略与到期降级备用套餐。
-          </DialogDescription>
-        </DialogHeader>
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className='max-h-[92vh] overflow-y-auto sm:max-w-3xl'>
+          <DialogHeader>
+            <DialogTitle>{pkg ? '编辑套餐模板' : '新建套餐模板'}</DialogTitle>
+            <DialogDescription>
+              配置配额计费、客户端专属模板、自动限速、转发入口链授权及关联入站节点。
+            </DialogDescription>
+          </DialogHeader>
 
-        <div className='grid gap-4 sm:grid-cols-2'>
-          <div className='space-y-1.5 sm:col-span-2'>
-            <Label htmlFor='pkg-name'>套餐名称 *</Label>
-            <Input id='pkg-name' value={name} onChange={(e) => setName(e.target.value)} placeholder='例如: 轻量标准版 200G' />
-          </div>
-          <div className='space-y-1.5 sm:col-span-2'>
-            <Label htmlFor='pkg-desc'>套餐描述</Label>
-            <Textarea id='pkg-desc' rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label>流量配额 (GiB, 0=不限)</Label>
-            <Input type='number' min={0} step='1' value={trafficGiB} onChange={(e) => setTrafficGiB(e.target.value)} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label>计费方向</Label>
-            <Select value={billingDirection} onValueChange={(v) => setBillingDirection(v as BillingDirection)}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value='both'>双向计费 (上传+下载 ×2)</SelectItem>
-                <SelectItem value='down'>单向计费 (仅下行 ×1)</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className='space-y-1.5'>
-            <Label>有效天数 (0=永久)</Label>
-            <Input type='number' min={0} value={durationDays} onChange={(e) => setDurationDays(e.target.value)} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label>周期重置模式</Label>
-            <Select value={resetMode} onValueChange={(v) => setResetMode(v as ResetMode)}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value='bind_day'>按绑定日重置 (bind_day)</SelectItem>
-                <SelectItem value='fixed_day'>按每月固定日重置 (fixed_day)</SelectItem>
-                <SelectItem value='none'>不重置 (none)</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          {resetMode === 'fixed_day' && (
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <div className='space-y-1.5 sm:col-span-2'>
+              <Label htmlFor='pkg-name'>套餐名称 *</Label>
+              <Input
+                id='pkg-name'
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder='例如: 轻量标准版 200G'
+              />
+            </div>
+            <div className='space-y-1.5 sm:col-span-2'>
+              <Label htmlFor='pkg-desc'>套餐描述</Label>
+              <Textarea
+                id='pkg-desc'
+                rows={2}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
             <div className='space-y-1.5'>
-              <Label>固定重置日 (1-28)</Label>
-              <Input type='number' min={1} max={28} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
+              <Label>流量配额 (GiB, 0=不限)</Label>
+              <Input
+                type='number'
+                min={0}
+                step='1'
+                value={trafficGiB}
+                onChange={(e) => setTrafficGiB(e.target.value)}
+              />
             </div>
-          )}
-          <div className='space-y-1.5'>
-            <Label>默认限速 (Mbps, 0=不限)</Label>
-            <Input type='number' min={0} value={speedLimitMbps} onChange={(e) => setSpeedLimitMbps(e.target.value)} />
+            <div className='space-y-1.5'>
+              <Label>计费方向</Label>
+              <Select
+                value={billingDirection}
+                onValueChange={(v) => setBillingDirection(v as BillingDirection)}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='both'>双向计费 (上传+下载 ×2)</SelectItem>
+                  <SelectItem value='down'>单向计费 (仅下行 ×1)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className='space-y-1.5'>
+              <Label>有效天数 (0=永久)</Label>
+              <Input
+                type='number'
+                min={0}
+                value={durationDays}
+                onChange={(e) => setDurationDays(e.target.value)}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label>周期重置模式</Label>
+              <Select value={resetMode} onValueChange={(v) => setResetMode(v as ResetMode)}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='bind_day'>按绑定日重置 (bind_day)</SelectItem>
+                  <SelectItem value='fixed_day'>按每月固定日重置 (fixed_day)</SelectItem>
+                  <SelectItem value='none'>不重置 (none)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {resetMode === 'fixed_day' && (
+              <div className='space-y-1.5'>
+                <Label>固定重置日 (1-28)</Label>
+                <Input
+                  type='number'
+                  min={1}
+                  max={28}
+                  value={resetDay}
+                  onChange={(e) => setResetDay(e.target.value)}
+                />
+              </div>
+            )}
+            <div className='space-y-1.5'>
+              <Label>默认限速 (Mbps, 0=不限)</Label>
+              <Input
+                type='number'
+                min={0}
+                value={speedLimitMbps}
+                onChange={(e) => setSpeedLimitMbps(e.target.value)}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label>设备数上限 (0=不限)</Label>
+              <Input
+                type='number'
+                min={0}
+                value={deviceLimit}
+                onChange={(e) => setDeviceLimit(e.target.value)}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label>同时在线 IP 上限 (0=不限)</Label>
+              <Input
+                type='number'
+                min={0}
+                value={onlineIPLimit}
+                onChange={(e) => setOnlineIPLimit(e.target.value)}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label>IP 超限处理策略</Label>
+              <Select
+                value={ipExceedAction}
+                onValueChange={(v) => setIpExceedAction(v as IPExceedAction)}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='reject'>拒绝新连接 (reject)</SelectItem>
+                  <SelectItem value='kick_oldest'>踢出最早连接 (kick_oldest)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className='space-y-1.5'>
+              <Label>到期/耗尽降级备用套餐</Label>
+              <Select value={fallbackPkgId} onValueChange={setFallbackPkgId}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='none'>不降级（直接停用）</SelectItem>
+                  {allPackages
+                    .filter((p) => p.id !== pkg?.id)
+                    .map((p) => (
+                      <SelectItem key={p.id} value={String(p.id)}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className='space-y-1.5'>
+              <Label>排序号</Label>
+              <Input
+                type='number'
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value)}
+              />
+            </div>
           </div>
-          <div className='space-y-1.5'>
-            <Label>设备数上限 (0=不限)</Label>
-            <Input type='number' min={0} value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label>同时在线 IP 上限 (0=不限)</Label>
-            <Input type='number' min={0} value={onlineIPLimit} onChange={(e) => setOnlineIPLimit(e.target.value)} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label>IP 超限处理策略</Label>
-            <Select value={ipExceedAction} onValueChange={(v) => setIpExceedAction(v as IPExceedAction)}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value='reject'>拒绝新连接 (reject)</SelectItem>
-                <SelectItem value='kick_oldest'>踢出最早连接 (kick_oldest)</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className='space-y-1.5'>
-            <Label>到期/耗尽降级备用套餐</Label>
-            <Select value={fallbackPkgId} onValueChange={setFallbackPkgId}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value='none'>不降级（直接停用）</SelectItem>
-                {allPackages
-                  .filter((p) => p.id !== pkg?.id)
-                  .map((p) => (
-                    <SelectItem key={p.id} value={String(p.id)}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className='space-y-1.5'>
-            <Label>排序号</Label>
-            <Input type='number' value={sortOrder} onChange={(e) => setSortOrder(e.target.value)} />
-          </div>
-        </div>
 
-        <div className='grid gap-3 rounded-md border p-3 sm:grid-cols-2'>
-          <div className='flex items-center justify-between'>
-            <Label htmlFor='pkg-routed-exit'>允许自助路由出站</Label>
-            <Switch id='pkg-routed-exit' checked={allowRoutedExit} onCheckedChange={setAllowRoutedExit} />
-          </div>
-          <div className='space-y-1'>
-            <Label>最大路由出站数</Label>
-            <Input type='number' min={0} disabled={!allowRoutedExit} value={maxRoutedExits} onChange={(e) => setMaxRoutedExits(e.target.value)} />
-          </div>
-          <div className='flex items-center justify-between'>
-            <Label htmlFor='pkg-self-fwd'>允许自助端口转发</Label>
-            <Switch id='pkg-self-fwd' checked={allowSelfForward} onCheckedChange={setAllowSelfForward} />
-          </div>
-          <div className='flex gap-2'>
-            <div className='flex-1 space-y-1'>
-              <Label>转发条数上限</Label>
-              <Input type='number' min={0} disabled={!allowSelfForward} value={maxForwardRules} onChange={(e) => setMaxForwardRules(e.target.value)} />
+          {/* Phase 3: Billing & Renewal Flags */}
+          <div className='grid gap-3 rounded-md border p-3 sm:grid-cols-3'>
+            <div className='flex items-center justify-between gap-2'>
+              <div>
+                <Label htmlFor='pkg-bill-landing' className='text-sm'>
+                  落地/分流计费
+                </Label>
+                <p className='text-muted-foreground text-[11px]'>统计落地出站流量</p>
+              </div>
+              <Switch
+                id='pkg-bill-landing'
+                checked={billLandingNodes}
+                onCheckedChange={setBillLandingNodes}
+              />
             </div>
-            <div className='w-28 space-y-1'>
-              <Label>转发倍率</Label>
-              <Input type='number' step='0.1' min={0.1} disabled={!allowSelfForward} value={forwardMultiplier} onChange={(e) => setForwardMultiplier(e.target.value)} />
+            <div className='flex items-center justify-between gap-2'>
+              <div>
+                <Label htmlFor='pkg-natural-day' className='text-sm'>
+                  自然日续期
+                </Label>
+                <p className='text-muted-foreground text-[11px]'>按自然日 00:00 对齐</p>
+              </div>
+              <Switch
+                id='pkg-natural-day'
+                checked={naturalDayRenew}
+                onCheckedChange={setNaturalDayRenew}
+              />
+            </div>
+            <div className='flex items-center justify-between gap-2'>
+              <Label htmlFor='pkg-enabled' className='text-sm'>
+                启用此套餐模板
+              </Label>
+              <Switch id='pkg-enabled' checked={enabled} onCheckedChange={setEnabled} />
             </div>
           </div>
-          <div className='flex items-center gap-2 sm:col-span-2'>
-            <Switch id='pkg-enabled' checked={enabled} onCheckedChange={setEnabled} />
-            <Label htmlFor='pkg-enabled'>启用此套餐模板</Label>
-          </div>
-        </div>
 
-        <DialogFooter>
-          <Button variant='outline' onClick={() => onOpenChange(false)}>取消</Button>
-          <Button disabled={!name.trim() || saveMutation.isPending} onClick={() => saveMutation.mutate()}>
-            {saveMutation.isPending ? '保存中...' : '保存'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          {/* Phase 3: Per-client exclusive subscription templates */}
+          <div className='space-y-2.5 rounded-md border p-3'>
+            <div>
+              <Label className='text-sm font-medium'>按客户端类型指定专属订阅模板</Label>
+              <p className='text-muted-foreground text-xs'>
+                留空时自动回退用户默认模板或系统默认 V3 模板
+              </p>
+            </div>
+            <div className='grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3'>
+              {CLIENT_TEMPLATE_FIELDS.map((ct) => (
+                <div key={ct.key} className='space-y-1'>
+                  <Label className='text-xs'>{ct.label}</Label>
+                  <Select
+                    value={clientTemplates[ct.key] || '__default__'}
+                    onValueChange={(v) =>
+                      setClientTemplates((prev) => ({
+                        ...prev,
+                        [ct.key]: v === '__default__' ? '' : v,
+                      }))
+                    }
+                  >
+                    <SelectTrigger className='h-8 text-xs'>
+                      <SelectValue placeholder='默认模板' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='__default__'>跟随系统/用户默认</SelectItem>
+                      {templates.map((t) => (
+                        <SelectItem key={`${t.version}-${t.filename}`} value={t.filename}>
+                          [{t.version.toUpperCase()}] {t.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Phase 3: Quick Auto Rate-Limit Rule */}
+          <div className='space-y-2.5 rounded-md border p-3'>
+            <div className='flex items-center justify-between'>
+              <div>
+                <Label htmlFor='pkg-rl-enabled' className='text-sm font-medium'>
+                  套餐级自动限速规则 (SpeedMonitor)
+                </Label>
+                <p className='text-muted-foreground text-xs'>
+                  支持 sustained 持续超速或 burst 突发超速自动临时降速
+                </p>
+              </div>
+              <Switch id='pkg-rl-enabled' checked={rlEnabled} onCheckedChange={setRlEnabled} />
+            </div>
+            {rlEnabled && (
+              <div className='grid gap-2.5 pt-1 sm:grid-cols-3'>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>检测模式</Label>
+                  <Select value={rlMode} onValueChange={(v) => setRlMode(v as RateLimitMode)}>
+                    <SelectTrigger className='h-8 text-xs'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='sustained'>持续超速 (sustained)</SelectItem>
+                      <SelectItem value='burst'>突发超速 (burst)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>触发阈值 (Mbps)</Label>
+                  <Input
+                    type='number'
+                    value={rlThresholdMbps}
+                    onChange={(e) => setRlThresholdMbps(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+                {rlMode === 'sustained' ? (
+                  <div className='space-y-1'>
+                    <Label className='text-xs'>持续秒数</Label>
+                    <Input
+                      type='number'
+                      value={rlSustainSec}
+                      onChange={(e) => setRlSustainSec(e.target.value)}
+                      className='h-8 text-xs'
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className='space-y-1'>
+                      <Label className='text-xs'>窗口秒数</Label>
+                      <Input
+                        type='number'
+                        value={rlWindowSec}
+                        onChange={(e) => setRlWindowSec(e.target.value)}
+                        className='h-8 text-xs'
+                      />
+                    </div>
+                    <div className='space-y-1'>
+                      <Label className='text-xs'>突发次数</Label>
+                      <Input
+                        type='number'
+                        value={rlBurstCount}
+                        onChange={(e) => setRlBurstCount(e.target.value)}
+                        className='h-8 text-xs'
+                      />
+                    </div>
+                  </>
+                )}
+                <div className='space-y-1'>
+                  <Label className='text-xs'>临时限速 (Mbps)</Label>
+                  <Input
+                    type='number'
+                    value={rlLimitMbps}
+                    onChange={(e) => setRlLimitMbps(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>惩罚时长 (秒)</Label>
+                  <Input
+                    type='number'
+                    value={rlDurationSec}
+                    onChange={(e) => setRlDurationSec(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>冷却时长 (秒)</Label>
+                  <Input
+                    type='number'
+                    value={rlCooldownSec}
+                    onChange={(e) => setRlCooldownSec(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Routed exit & Self-forward + allowed chains */}
+          <div className='space-y-3 rounded-md border p-3'>
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <div className='flex items-center justify-between'>
+                <Label htmlFor='pkg-routed-exit'>允许自助路由出站</Label>
+                <Switch
+                  id='pkg-routed-exit'
+                  checked={allowRoutedExit}
+                  onCheckedChange={setAllowRoutedExit}
+                />
+              </div>
+              <div className='space-y-1'>
+                <Label className='text-xs'>最大路由出站数</Label>
+                <Input
+                  type='number'
+                  min={0}
+                  disabled={!allowRoutedExit}
+                  value={maxRoutedExits}
+                  onChange={(e) => setMaxRoutedExits(e.target.value)}
+                  className='h-8 text-xs'
+                />
+              </div>
+              <div className='flex items-center justify-between'>
+                <Label htmlFor='pkg-self-fwd'>允许自助端口转发</Label>
+                <Switch
+                  id='pkg-self-fwd'
+                  checked={allowSelfForward}
+                  onCheckedChange={setAllowSelfForward}
+                />
+              </div>
+              <div className='flex gap-2'>
+                <div className='flex-1 space-y-1'>
+                  <Label className='text-xs'>转发条数上限</Label>
+                  <Input
+                    type='number'
+                    min={0}
+                    disabled={!allowSelfForward}
+                    value={maxForwardRules}
+                    onChange={(e) => setMaxForwardRules(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+                <div className='w-28 space-y-1'>
+                  <Label className='text-xs'>转发倍率</Label>
+                  <Input
+                    type='number'
+                    step='0.1'
+                    min={0.1}
+                    disabled={!allowSelfForward}
+                    value={forwardMultiplier}
+                    onChange={(e) => setForwardMultiplier(e.target.value)}
+                    className='h-8 text-xs'
+                  />
+                </div>
+              </div>
+            </div>
+
+            {allowSelfForward && (
+              <div className='space-y-1.5 border-t pt-2.5'>
+                <Label className='text-xs font-medium'>
+                  授权可用转发入口链 ({allowedChains.length}/{enabledChains.length})
+                </Label>
+                {enabledChains.length === 0 ? (
+                  <p className='text-muted-foreground text-xs'>暂无已启用的转发链。</p>
+                ) : (
+                  <div className='grid gap-1.5 sm:grid-cols-2'>
+                    {enabledChains.map((ch) => {
+                      const checked = allowedChains.includes(ch.id)
+                      return (
+                        <label
+                          key={ch.id}
+                          className='hover:bg-accent/40 flex cursor-pointer items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
+                        >
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(v) =>
+                              setAllowedChains((prev) =>
+                                v ? [...prev, ch.id] : prev.filter((id) => id !== ch.id)
+                              )
+                            }
+                          />
+                          <span className='truncate font-medium'>{ch.name}</span>
+                          {ch.entry_domain && (
+                            <span className='text-muted-foreground truncate font-mono text-[10px]'>
+                              {ch.entry_domain}
+                            </span>
+                          )}
+                        </label>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Phase 3: Same-dialog associated managed inbound nodes */}
+          <div className='space-y-2 rounded-md border p-3'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <div>
+                <Label className='text-sm font-medium'>
+                  关联受管入站节点（已选 {selectedNodeCount}/{nodeRows.length}）
+                </Label>
+                <p className='text-muted-foreground text-xs'>
+                  不勾选任何节点时保存将提示确认并默认关联【全部节点】（含后续新增入站）。
+                </p>
+              </div>
+              {nodeRows.length > 0 && (
+                <div className='flex gap-1.5'>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-7 text-xs'
+                    onClick={() =>
+                      setNodeRows((prev) => prev.map((r) => ({ ...r, selected: true })))
+                    }
+                  >
+                    全选
+                  </Button>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-7 text-xs'
+                    onClick={() =>
+                      setNodeRows((prev) => prev.map((r) => ({ ...r, selected: false })))
+                    }
+                  >
+                    清空
+                  </Button>
+                </div>
+              )}
+            </div>
+            {nodeRows.length === 0 ? (
+              <div className='text-muted-foreground rounded border border-dashed py-4 text-center text-xs'>
+                暂无受管 Xray 入站节点。保存后默认关联未来新增的全部节点。
+              </div>
+            ) : (
+              <div className='max-h-56 space-y-1.5 overflow-y-auto pr-1'>
+                {nodeRows.map((row) => (
+                  <div
+                    key={row.inbound_id}
+                    className='flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
+                  >
+                    <Checkbox
+                      checked={row.selected}
+                      onCheckedChange={(v) =>
+                        setNodeRows((prev) =>
+                          prev.map((item) =>
+                            item.inbound_id === row.inbound_id
+                              ? { ...item, selected: Boolean(v) }
+                              : item
+                          )
+                        )
+                      }
+                    />
+                    <div className='min-w-[160px] flex-1'>
+                      <span className='font-medium'>{row.server_name}</span>
+                      <span className='text-muted-foreground mx-1.5 font-mono'>
+                        {row.tag}
+                      </span>
+                      <Badge variant='outline' className='font-mono text-[10px]'>
+                        {row.protocol}:{row.port}
+                      </Badge>
+                    </div>
+                    <div className='flex items-center gap-1.5'>
+                      <span className='text-muted-foreground'>倍率</span>
+                      <Input
+                        type='number'
+                        step='0.1'
+                        min={0}
+                        disabled={!row.selected}
+                        placeholder={`默认 ${row.default_multiplier}`}
+                        value={row.multiplier_override}
+                        onChange={(e) =>
+                          setNodeRows((prev) =>
+                            prev.map((item) =>
+                              item.inbound_id === row.inbound_id
+                                ? { ...item, multiplier_override: e.target.value }
+                                : item
+                            )
+                          )
+                        }
+                        className='h-7 w-24 text-xs'
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button variant='outline' onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={!name.trim() || saveMutation.isPending}
+              onClick={handleSaveClick}
+            >
+              {saveMutation.isPending ? '保存中...' : '保存'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm binding ALL nodes when none checked */}
+      <AlertDialog open={confirmAllNodesOpen} onOpenChange={setConfirmAllNodesOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle className='flex items-center gap-2'>
+              <AlertTriangle className='size-5 text-amber-500' />
+              确认关联全部节点
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              未勾选特定节点将默认关联【全部节点】（含后续新增入站），确认继续吗？
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>返回勾选</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={saveMutation.isPending}
+              onClick={() => saveMutation.mutate(true)}
+            >
+              确认继续（全部节点）
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   )
 }

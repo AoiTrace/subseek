@@ -1,16 +1,29 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute, Link, redirect } from '@tanstack/react-router'
 import {
   ArrowLeftRight,
+  ChevronDown,
   Cpu,
+  Database,
+  Eye,
+  EyeOff,
+  Flag,
   Globe,
   HardDrive,
   KeyRound,
+  LayoutGrid,
+  Link2,
+  List,
+  MoreHorizontal,
   Network,
+  Package,
   Pencil,
   Plus,
+  Radar,
   RefreshCw,
+  Rocket,
+  Scale,
   Server,
   Sparkles,
   Terminal,
@@ -18,6 +31,14 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  batchAddServerFlags,
+  batchUpdateGeodata,
+  batchUpgradeServers,
+  formatDaysUntil,
+  maskHostOrIP,
+  type Phase3ServerRecord,
+} from '@/lib/phase3-workflows-api'
 import { profileQueryFn } from '@/lib/profile'
 import {
   createLoadBalancer,
@@ -35,6 +56,7 @@ import {
   previewServerRouting,
   rotateServerToken,
   switchServerXrayMode,
+  updateLoadBalancer,
 } from '@/lib/subseek-api'
 import type {
   HeartbeatPayload,
@@ -44,13 +66,16 @@ import type {
   ServerSnapshot,
 } from '@/lib/subseek-types'
 import { useAuthStore } from '@/stores/auth-store'
+import { FederationPeerDialog } from '@/components/xray-servers/federation-peer-dialog'
 import { InboundWizardDialog } from '@/components/xray-servers/inbound-wizard-dialog'
 import { OpsTerminalDialog } from '@/components/xray-servers/ops-terminal-dialog'
 import { RealityDomainPoolDialog } from '@/components/xray-servers/reality-domain-pool-dialog'
+import { ScanClaimDialog } from '@/components/xray-servers/scan-claim-dialog'
 import {
   InstallScriptDialog,
   ServerFormDialog,
 } from '@/components/xray-servers/server-form-dialog'
+import { TopologyPreviewDialog } from '@/components/xray-servers/topology-preview-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -68,7 +93,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -96,6 +129,11 @@ export const Route = createFileRoute('/xray-servers')({
   component: XrayServersPage,
 })
 
+const STORAGE_VIEW_MODE = 'subseek_xray_servers_view_mode'
+const STORAGE_HIDE_IP = 'subseek_xray_servers_hide_ip'
+
+type StatusFilter = 'all' | 'online' | 'offline' | 'error'
+
 const ROLE_LABELS: Record<ServerRecord['role'], string> = {
   full: '完整',
   monitor_only: '仅监控',
@@ -111,6 +149,35 @@ function parseMetrics(raw: string): HeartbeatPayload | null {
   }
 }
 
+function getInitialViewMode(): 'card' | 'list' {
+  try {
+    return localStorage.getItem(STORAGE_VIEW_MODE) === 'list' ? 'list' : 'card'
+  } catch {
+    return 'card'
+  }
+}
+
+function getInitialHideIP(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_HIDE_IP) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function computeUsedBytes(srv: Phase3ServerRecord): number {
+  const calibrated = srv.traffic_calibrated_bytes ?? 0
+  const base =
+    srv.traffic_direction === 'tx'
+      ? srv.traffic_used_up
+      : srv.traffic_direction === 'rx'
+        ? srv.traffic_used_down
+        : srv.traffic_direction === 'max'
+          ? Math.max(srv.traffic_used_up, srv.traffic_used_down)
+          : srv.traffic_used_up + srv.traffic_used_down
+  return base + calibrated
+}
+
 function XrayServersPage() {
   const queryClient = useQueryClient()
   const { auth } = useAuthStore()
@@ -122,8 +189,30 @@ function XrayServersPage() {
   })
   const isAdmin = Boolean(profile?.is_admin)
 
+  const [activeTab, setActiveTab] = useState('servers')
+  const [viewMode, setViewMode] = useState<'card' | 'list'>(getInitialViewMode)
+  const [hideIP, setHideIP] = useState<boolean>(getInitialHideIP)
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [groupFilter, setGroupFilter] = useState<string>('all')
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_VIEW_MODE, viewMode)
+    } catch {
+      // ignore
+    }
+  }, [viewMode])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_HIDE_IP, String(hideIP))
+    } catch {
+      // ignore
+    }
+  }, [hideIP])
+
   const [serverDialogOpen, setServerDialogOpen] = useState(false)
-  const [editingServer, setEditingServer] = useState<ServerRecord | null>(null)
+  const [editingServer, setEditingServer] = useState<Phase3ServerRecord | null>(null)
   const [installModal, setInstallModal] = useState<{
     open: boolean
     title: string
@@ -133,7 +222,10 @@ function XrayServersPage() {
   }>({ open: false, title: '', agentToken: '', hmacSecret: '', installScript: '' })
 
   const [opsServer, setOpsServer] = useState<ServerRecord | null>(null)
+  const [scanServer, setScanServer] = useState<ServerRecord | null>(null)
   const [poolOpen, setPoolOpen] = useState(false)
+  const [fedPeerOpen, setFedPeerOpen] = useState(false)
+  const [topologyOpen, setTopologyOpen] = useState(false)
 
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardServerId, setWizardServerId] = useState<number | null>(null)
@@ -152,12 +244,16 @@ function XrayServersPage() {
   const [groupDesc, setGroupDesc] = useState('')
 
   // LoadBalancer form state
+  const [editingLbId, setEditingLbId] = useState<number | null>(null)
   const [lbTag, setLbTag] = useState('')
   const [lbName, setLbName] = useState('')
   const [lbStrategy, setLbStrategy] = useState<LoadBalancerRecord['strategy']>('leastPing')
   const [lbSelector, setLbSelector] = useState('')
+  const [lbFallbackTag, setLbFallbackTag] = useState('direct')
+  const [lbProbeUrl, setLbProbeUrl] = useState('https://www.gstatic.com/generate_204')
+  const [lbProbeInterval, setLbProbeInterval] = useState('60s')
 
-  const { data: servers = [], refetch: refetchServers } = useQuery({
+  const { data: servers = [], refetch: refetchServers } = useQuery<Phase3ServerRecord[]>({
     queryKey: ['servers'],
     queryFn: listServers,
     enabled: isAdmin,
@@ -176,6 +272,12 @@ function XrayServersPage() {
     enabled: isAdmin,
   })
 
+  const { data: allInbounds = [] } = useQuery({
+    queryKey: ['xray-inbounds', 'all'],
+    queryFn: () => listInbounds(),
+    enabled: isAdmin,
+  })
+
   const { data: inbounds = [] } = useQuery({
     queryKey: ['xray-inbounds', selectedInboundServer],
     queryFn: () =>
@@ -185,20 +287,44 @@ function XrayServersPage() {
     enabled: isAdmin,
   })
 
-  const groupMap = useMemo(
-    () => new Map(groups.map((g) => [g.id, g.name])),
-    [groups]
-  )
-  const serverMap = useMemo(
-    () => new Map(servers.map((s) => [s.id, s.name])),
-    [servers]
-  )
+  const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups])
+  const serverMap = useMemo(() => new Map(servers.map((s) => [s.id, s.name])), [servers])
+
+  const statusCounts = useMemo(() => {
+    const counts = { all: servers.length, online: 0, offline: 0, error: 0 }
+    for (const s of servers) {
+      if (s.status === 'online') counts.online++
+      else if (s.status === 'error') counts.error++
+      else counts.offline++
+    }
+    return counts
+  }, [servers])
+
+  const filteredServers = useMemo(() => {
+    return servers.filter((s) => {
+      if (statusFilter === 'online' && s.status !== 'online') return false
+      if (statusFilter === 'error' && s.status !== 'error') return false
+      if (statusFilter === 'offline' && (s.status === 'online' || s.status === 'error')) {
+        return false
+      }
+      if (groupFilter !== 'all') {
+        if (groupFilter === 'ungrouped' && s.group_id) return false
+        if (groupFilter !== 'ungrouped' && String(s.group_id ?? '') !== groupFilter) {
+          return false
+        }
+      }
+      return true
+    })
+  }, [servers, statusFilter, groupFilter])
+
+  const displayHost = (host: string) => (hideIP ? maskHostOrIP(host) : host)
 
   const deleteServerMutation = useMutation({
     mutationFn: deleteServer,
     onSuccess: () => {
       toast.success('服务器已删除')
       void queryClient.invalidateQueries({ queryKey: ['servers'] })
+      void queryClient.invalidateQueries({ queryKey: ['nodes'] })
     },
     onError: handleServerError,
   })
@@ -239,6 +365,7 @@ function XrayServersPage() {
     onSuccess: () => {
       toast.success('入站已删除')
       void queryClient.invalidateQueries({ queryKey: ['xray-inbounds'] })
+      void queryClient.invalidateQueries({ queryKey: ['nodes'] })
     },
     onError: handleServerError,
   })
@@ -264,9 +391,20 @@ function XrayServersPage() {
     onError: handleServerError,
   })
 
-  const createLbMutation = useMutation({
-    mutationFn: () =>
-      createLoadBalancer({
+  const resetLbForm = () => {
+    setEditingLbId(null)
+    setLbTag('')
+    setLbName('')
+    setLbStrategy('leastPing')
+    setLbSelector('')
+    setLbFallbackTag('direct')
+    setLbProbeUrl('https://www.gstatic.com/generate_204')
+    setLbProbeInterval('60s')
+  }
+
+  const saveLbMutation = useMutation({
+    mutationFn: () => {
+      const payload = {
         tag: lbTag.trim(),
         name: lbName.trim(),
         strategy: lbStrategy,
@@ -274,16 +412,19 @@ function XrayServersPage() {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
-        fallback_tag: 'direct',
-        probe_url: 'https://www.gstatic.com/generate_204',
-        probe_interval: '60s',
+        fallback_tag: lbFallbackTag.trim() || 'direct',
+        probe_url: lbProbeUrl.trim() || 'https://www.gstatic.com/generate_204',
+        probe_interval: lbProbeInterval.trim() || '60s',
         enabled: true,
-      }),
+      }
+      if (editingLbId) {
+        return updateLoadBalancer(editingLbId, payload)
+      }
+      return createLoadBalancer(payload)
+    },
     onSuccess: () => {
-      setLbTag('')
-      setLbName('')
-      setLbSelector('')
-      toast.success('负载均衡器已创建')
+      toast.success(editingLbId ? '负载均衡器已更新' : '负载均衡器已创建')
+      resetLbForm()
       void queryClient.invalidateQueries({ queryKey: ['xray-load-balancers'] })
     },
     onError: handleServerError,
@@ -294,6 +435,42 @@ function XrayServersPage() {
     onSuccess: () => {
       toast.success('负载均衡器已删除')
       void queryClient.invalidateQueries({ queryKey: ['xray-load-balancers'] })
+    },
+    onError: handleServerError,
+  })
+
+  const batchUpgradeMutation = useMutation({
+    mutationFn: () => batchUpgradeServers(),
+    onSuccess: (res) => {
+      toast.success(
+        res.message ||
+          `已向在线服务器下发 Agent 升级任务（成功 ${res.succeeded ?? res.total ?? 0}）`
+      )
+      void queryClient.invalidateQueries({ queryKey: ['servers'] })
+    },
+    onError: handleServerError,
+  })
+
+  const batchGeodataMutation = useMutation({
+    mutationFn: () => batchUpdateGeodata(),
+    onSuccess: (res) => {
+      toast.success(
+        res.message ||
+          `已下发 Geodata 更新任务（成功 ${res.succeeded ?? res.total ?? 0}）`
+      )
+    },
+    onError: handleServerError,
+  })
+
+  const batchAddFlagsMutation = useMutation({
+    mutationFn: () => batchAddServerFlags(),
+    onSuccess: (res) => {
+      toast.success(
+        res.message ||
+          `地区国旗 Emoji 处理完成（更新 ${res.updated ?? res.succeeded ?? 0} 项）`
+      )
+      void queryClient.invalidateQueries({ queryKey: ['servers'] })
+      void queryClient.invalidateQueries({ queryKey: ['nodes'] })
     },
     onError: handleServerError,
   })
@@ -339,19 +516,57 @@ function XrayServersPage() {
           <div>
             <h1 className='flex items-center gap-2 text-2xl font-bold tracking-tight'>
               <Server className='text-primary size-6' />
-              远程服务器与入站编排中心
+              服务管理
             </h1>
             <p className='text-muted-foreground text-sm'>
-              管理多角色远程节点、WS/HTTP/Pull 通信、Xray 热切换、SSE 流式运维终端及三步可视化入站向导。
+              管理多角色远程节点、ECDH 分享接入、扫描认领入站、Xray 热切换及拓扑负载均衡。
             </p>
           </div>
-          <div className='flex flex-wrap gap-2'>
-            <Button variant='outline' onClick={() => setPoolOpen(true)}>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Button
+              variant={hideIP ? 'default' : 'outline'}
+              size='sm'
+              onClick={() => setHideIP((v) => !v)}
+              title='一键脱敏隐藏 IP / Host'
+            >
+              {hideIP ? <EyeOff className='mr-1.5 size-4' /> : <Eye className='mr-1.5 size-4' />}
+              {hideIP ? '已隐藏 IP' : '隐藏 IP'}
+            </Button>
+
+            <div className='flex rounded-md border p-0.5'>
+              <Button
+                size='sm'
+                variant={viewMode === 'card' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => setViewMode('card')}
+              >
+                <LayoutGrid className='mr-1 size-3.5' />
+                卡片
+              </Button>
+              <Button
+                size='sm'
+                variant={viewMode === 'list' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => setViewMode('list')}
+              >
+                <List className='mr-1 size-3.5' />
+                列表
+              </Button>
+            </div>
+
+            <Button variant='outline' size='sm' onClick={() => setFedPeerOpen(true)}>
+              <Link2 className='mr-1.5 size-4' />
+              接入分享服务器
+            </Button>
+
+            <Button variant='outline' size='sm' onClick={() => setPoolOpen(true)}>
               <Globe className='mr-1.5 size-4' />
               REALITY 域名池
             </Button>
+
             <Button
               variant='outline'
+              size='sm'
               onClick={() => {
                 setEditingInbound(null)
                 setWizardServerId(servers[0]?.id ?? null)
@@ -361,7 +576,58 @@ function XrayServersPage() {
               <Sparkles className='mr-1.5 size-4' />
               三步入站向导
             </Button>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant='outline' size='sm'>
+                  <MoreHorizontal className='mr-1 size-4' />
+                  更多
+                  <ChevronDown className='ml-1 size-3.5' />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align='end' className='w-56'>
+                <DropdownMenuItem asChild>
+                  <Link to='/packages' search={{ tab: 'shared' }}>
+                    <Package className='mr-2 size-4' />
+                    共享套餐
+                  </Link>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  disabled={batchUpgradeMutation.isPending}
+                  onClick={() => batchUpgradeMutation.mutate()}
+                >
+                  <Rocket className='mr-2 size-4' />
+                  一键升级全部在线 Agent
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={batchAddFlagsMutation.isPending}
+                  onClick={() => batchAddFlagsMutation.mutate()}
+                >
+                  <Flag className='mr-2 size-4' />
+                  一键加地区国旗 Emoji
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={batchGeodataMutation.isPending}
+                  onClick={() => batchGeodataMutation.mutate()}
+                >
+                  <Database className='mr-2 size-4' />
+                  批量更新 Geodata
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => setTopologyOpen(true)}>
+                  <Network className='mr-2 size-4' />
+                  网络拓扑预览
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setActiveTab('balancers')}>
+                  <Scale className='mr-2 size-4' />
+                  负载均衡器
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
             <Button
+              size='sm'
               onClick={() => {
                 setEditingServer(null)
                 setServerDialogOpen(true)
@@ -373,7 +639,7 @@ function XrayServersPage() {
           </div>
         </div>
 
-        <Tabs defaultValue='servers' className='space-y-4'>
+        <Tabs value={activeTab} onValueChange={setActiveTab} className='space-y-4'>
           <TabsList>
             <TabsTrigger value='servers'>服务器列表 ({servers.length})</TabsTrigger>
             <TabsTrigger value='inbounds'>入站规则 ({inbounds.length})</TabsTrigger>
@@ -383,31 +649,61 @@ function XrayServersPage() {
 
           {/* Servers Tab */}
           <TabsContent value='servers' className='space-y-4'>
-            <div className='flex justify-end'>
+            <div className='flex flex-wrap items-center justify-between gap-3'>
+              <div className='flex flex-wrap items-center gap-2'>
+                {(
+                  [
+                    { id: 'all', label: `全部 (${statusCounts.all})` },
+                    { id: 'online', label: `在线 (${statusCounts.online})` },
+                    { id: 'offline', label: `离线 (${statusCounts.offline})` },
+                    { id: 'error', label: `异常 (${statusCounts.error})` },
+                  ] as const
+                ).map((item) => (
+                  <Button
+                    key={item.id}
+                    size='sm'
+                    variant={statusFilter === item.id ? 'default' : 'outline'}
+                    className='h-8 rounded-full px-3 text-xs'
+                    onClick={() => setStatusFilter(item.id)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+                <Select value={groupFilter} onValueChange={setGroupFilter}>
+                  <SelectTrigger className='h-8 w-44 text-xs'>
+                    <SelectValue placeholder='筛选分组' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='all'>全部分组</SelectItem>
+                    <SelectItem value='ungrouped'>未分组</SelectItem>
+                    {groups.map((g) => (
+                      <SelectItem key={g.id} value={String(g.id)}>
+                        {g.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
               <Button size='sm' variant='ghost' onClick={() => void refetchServers()}>
                 <RefreshCw className='mr-1.5 size-3.5' />
                 刷新状态
               </Button>
             </div>
-            {servers.length === 0 ? (
+
+            {filteredServers.length === 0 ? (
               <Card>
                 <CardContent className='text-muted-foreground py-12 text-center text-sm'>
-                  暂未添加远程服务器，点击右上角“新增服务器”开始接入 Agent。
+                  {servers.length === 0
+                    ? '暂未添加远程服务器，点击右上角「新增服务器」或「接入分享服务器」开始。'
+                    : '当前筛选条件下暂无匹配的服务器。'}
                 </CardContent>
               </Card>
-            ) : (
+            ) : viewMode === 'card' ? (
               <div className='grid gap-4 md:grid-cols-2'>
-                {servers.map((srv) => {
+                {filteredServers.map((srv) => {
                   const metrics = parseMetrics(srv.metrics_json)
                   const unit: 1000 | 1024 = srv.traffic_unit === 1000 ? 1000 : 1024
-                  const usedBytes =
-                    srv.traffic_direction === 'tx'
-                      ? srv.traffic_used_up
-                      : srv.traffic_direction === 'rx'
-                        ? srv.traffic_used_down
-                        : srv.traffic_direction === 'max'
-                          ? Math.max(srv.traffic_used_up, srv.traffic_used_down)
-                          : srv.traffic_used_up + srv.traffic_used_down
+                  const usedBytes = computeUsedBytes(srv)
                   const pct =
                     srv.traffic_limit_bytes > 0
                       ? Math.min(100, (usedBytes / srv.traffic_limit_bytes) * 100)
@@ -420,13 +716,14 @@ function XrayServersPage() {
                     metrics && metrics.disk_total > 0
                       ? (metrics.disk_used / metrics.disk_total) * 100
                       : 0
+                  const expInfo = formatDaysUntil(srv.expires_at)
 
                   return (
                     <Card key={srv.id}>
                       <CardHeader className='pb-3'>
                         <div className='flex flex-wrap items-start justify-between gap-2'>
                           <div>
-                            <CardTitle className='flex items-center gap-2 text-base'>
+                            <CardTitle className='flex flex-wrap items-center gap-2 text-base'>
                               <span
                                 className={`inline-block size-2.5 rounded-full ${
                                   srv.status === 'online'
@@ -442,10 +739,21 @@ function XrayServersPage() {
                                   {groupMap.get(srv.group_id) ?? `组#${srv.group_id}`}
                                 </Badge>
                               )}
+                              {srv.ddns_enabled && (
+                                <Badge variant='secondary' className='text-[10px]'>DDNS</Badge>
+                              )}
+                              {srv.ipv6_enabled && (
+                                <Badge variant='secondary' className='text-[10px]'>IPv6</Badge>
+                              )}
+                              {srv.self_steal_enabled && (
+                                <Badge variant='outline' className='border-amber-500/40 text-[10px] text-amber-600 dark:text-amber-400'>
+                                  自偷
+                                </Badge>
+                              )}
                             </CardTitle>
                             <CardDescription className='mt-1 font-mono text-xs'>
-                              {srv.host}
-                              {srv.agent_domain ? ` · ${srv.agent_domain}` : ''}
+                              {displayHost(srv.host)}
+                              {srv.agent_domain ? ` · ${displayHost(srv.agent_domain)}` : ''}
                               {srv.backup_master_urls?.length
                                 ? ` · 备用主控×${srv.backup_master_urls.length}`
                                 : ''}
@@ -509,8 +817,38 @@ function XrayServersPage() {
                           <Progress value={pct} max={100} />
                         </div>
 
+                        {(srv.expires_at || (srv.renewal_price ?? 0) > 0) && (
+                          <div className='text-muted-foreground flex flex-wrap items-center justify-between gap-2 text-[11px]'>
+                            <span
+                              className={
+                                expInfo.tone === 'danger'
+                                  ? 'text-destructive font-medium'
+                                  : expInfo.tone === 'warning'
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : ''
+                              }
+                            >
+                              到期：{expInfo.label}
+                            </span>
+                            {(srv.renewal_price ?? 0) > 0 && (
+                              <span className='font-mono'>
+                                续费：{srv.renewal_price} {srv.renewal_currency || 'CNY'} /{' '}
+                                {srv.renewal_cycle || 'monthly'}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {/* Action bar */}
                         <div className='flex flex-wrap gap-1.5 pt-1'>
+                          <Button
+                            size='sm'
+                            variant='outline'
+                            onClick={() => setScanServer(srv)}
+                          >
+                            <Radar className='mr-1 size-3.5' />
+                            扫描认领入站
+                          </Button>
                           <Button
                             size='sm'
                             variant='outline'
@@ -519,11 +857,7 @@ function XrayServersPage() {
                             <ArrowLeftRight className='mr-1 size-3.5' />
                             切至 {srv.xray_mode === 'embedded' ? 'external' : 'embedded'}
                           </Button>
-                          <Button
-                            size='sm'
-                            variant='outline'
-                            onClick={() => setOpsServer(srv)}
-                          >
+                          <Button size='sm' variant='outline' onClick={() => setOpsServer(srv)}>
                             <Terminal className='mr-1 size-3.5' />
                             运维终端
                           </Button>
@@ -584,6 +918,196 @@ function XrayServersPage() {
                   )
                 })}
               </div>
+            ) : (
+              <Card>
+                <CardContent className='p-0'>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>名称 / 分组</TableHead>
+                        <TableHead>主机 / 通信</TableHead>
+                        <TableHead>角色 / 内核</TableHead>
+                        <TableHead>CPU / 内存 / 在线</TableHead>
+                        <TableHead>流量配额</TableHead>
+                        <TableHead>到期 / 续费</TableHead>
+                        <TableHead className='text-right'>操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {filteredServers.map((srv) => {
+                        const metrics = parseMetrics(srv.metrics_json)
+                        const unit: 1000 | 1024 = srv.traffic_unit === 1000 ? 1000 : 1024
+                        const usedBytes = computeUsedBytes(srv)
+                        const pct =
+                          srv.traffic_limit_bytes > 0
+                            ? Math.min(100, (usedBytes / srv.traffic_limit_bytes) * 100)
+                            : 0
+                        const memPct =
+                          metrics && metrics.mem_total > 0
+                            ? (metrics.mem_used / metrics.mem_total) * 100
+                            : 0
+                        const expInfo = formatDaysUntil(srv.expires_at)
+
+                        return (
+                          <TableRow key={srv.id}>
+                            <TableCell>
+                              <div className='flex items-center gap-2 font-medium'>
+                                <span
+                                  className={`inline-block size-2 rounded-full ${
+                                    srv.status === 'online'
+                                      ? 'bg-emerald-500'
+                                      : srv.status === 'error'
+                                        ? 'bg-red-500'
+                                        : 'bg-zinc-400'
+                                  }`}
+                                />
+                                {srv.name}
+                              </div>
+                              <div className='mt-0.5 flex flex-wrap gap-1'>
+                                {srv.group_id && (
+                                  <Badge variant='outline' className='text-[10px]'>
+                                    {groupMap.get(srv.group_id) ?? `组#${srv.group_id}`}
+                                  </Badge>
+                                )}
+                                {srv.ddns_enabled && (
+                                  <Badge variant='secondary' className='text-[10px]'>DDNS</Badge>
+                                )}
+                                {srv.ipv6_enabled && (
+                                  <Badge variant='secondary' className='text-[10px]'>IPv6</Badge>
+                                )}
+                                {srv.self_steal_enabled && (
+                                  <Badge variant='outline' className='text-[10px]'>自偷</Badge>
+                                )}
+                              </div>
+                            </TableCell>
+                            <TableCell className='font-mono text-xs'>
+                              <div>{displayHost(srv.host)}</div>
+                              <div className='text-muted-foreground uppercase'>{srv.comm_mode}</div>
+                            </TableCell>
+                            <TableCell>
+                              <div className='flex flex-col gap-1'>
+                                <Badge variant='secondary' className='w-fit text-[10px]'>
+                                  {ROLE_LABELS[srv.role]}
+                                </Badge>
+                                <Badge variant='outline' className='w-fit text-[10px]'>
+                                  {srv.xray_mode}
+                                </Badge>
+                              </div>
+                            </TableCell>
+                            <TableCell className='font-mono text-xs'>
+                              <div>
+                                {metrics ? `${metrics.cpu_pct.toFixed(0)}% / ${memPct.toFixed(0)}%` : '—'}
+                              </div>
+                              <div className='text-muted-foreground text-[11px]'>
+                                {metrics?.online_users ?? 0} 人 / {metrics?.active_conns ?? 0} 连接
+                              </div>
+                            </TableCell>
+                            <TableCell className='min-w-[150px]'>
+                              <div className='font-mono text-[11px]'>
+                                {formatBytes(usedBytes, unit)} /{' '}
+                                {srv.traffic_limit_bytes > 0
+                                  ? formatBytes(srv.traffic_limit_bytes, unit)
+                                  : '无限'}
+                              </div>
+                              <Progress value={pct} max={100} className='mt-1 h-1.5' />
+                            </TableCell>
+                            <TableCell className='text-xs'>
+                              <div
+                                className={
+                                  expInfo.tone === 'danger'
+                                    ? 'text-destructive font-medium'
+                                    : expInfo.tone === 'warning'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : ''
+                                }
+                              >
+                                {expInfo.label}
+                              </div>
+                              {(srv.renewal_price ?? 0) > 0 && (
+                                <div className='text-muted-foreground font-mono text-[11px]'>
+                                  {srv.renewal_price} {srv.renewal_currency || 'CNY'}/
+                                  {srv.renewal_cycle || 'monthly'}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className='text-right'>
+                              <div className='flex justify-end gap-1'>
+                                <Button
+                                  size='sm'
+                                  variant='outline'
+                                  className='h-7 px-2 text-xs'
+                                  onClick={() => setScanServer(srv)}
+                                >
+                                  <Radar className='mr-1 size-3' />
+                                  扫描认领
+                                </Button>
+                                <Button
+                                  size='icon'
+                                  variant='ghost'
+                                  className='h-7 w-7'
+                                  title='运维终端'
+                                  onClick={() => setOpsServer(srv)}
+                                >
+                                  <Terminal className='size-3.5' />
+                                </Button>
+                                <Button
+                                  size='icon'
+                                  variant='ghost'
+                                  className='h-7 w-7'
+                                  title='编辑'
+                                  onClick={() => {
+                                    setEditingServer(srv)
+                                    setServerDialogOpen(true)
+                                  }}
+                                >
+                                  <Pencil className='size-3.5' />
+                                </Button>
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button size='icon' variant='ghost' className='h-7 w-7'>
+                                      <MoreHorizontal className='size-3.5' />
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align='end'>
+                                    <DropdownMenuItem
+                                      onClick={() => {
+                                        setEditingInbound(null)
+                                        setWizardServerId(srv.id)
+                                        setWizardOpen(true)
+                                      }}
+                                    >
+                                      加节点
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => switchModeMutation.mutate(srv)}>
+                                      切至 {srv.xray_mode === 'embedded' ? 'external' : 'embedded'}
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => void handleOpenLive(srv)}>
+                                      在线快照
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => void handlePreviewRouting(srv)}>
+                                      路由预览
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() => rotateTokenMutation.mutate(srv.id)}>
+                                      重签脚本
+                                    </DropdownMenuItem>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      variant='destructive'
+                                      onClick={() => deleteServerMutation.mutate(srv.id)}
+                                    >
+                                      删除服务器
+                                    </DropdownMenuItem>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )
+                      })}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
             )}
           </TabsContent>
 
@@ -609,7 +1133,7 @@ function XrayServersPage() {
                   setEditingInbound(null)
                   setWizardServerId(
                     selectedInboundServer === 'all'
-                      ? servers[0]?.id ?? null
+                      ? (servers[0]?.id ?? null)
                       : Number(selectedInboundServer)
                   )
                   setWizardOpen(true)
@@ -638,7 +1162,7 @@ function XrayServersPage() {
                     {inbounds.length === 0 ? (
                       <TableRow>
                         <TableCell colSpan={7} className='text-muted-foreground py-8 text-center'>
-                          暂无入站规则，请使用“三步入站向导”创建或前往“迁移向导”认领现有入站。
+                          暂无入站规则，请使用“三步入站向导”创建或使用“扫描认领入站”导入现有入站。
                         </TableCell>
                       </TableRow>
                     ) : (
@@ -782,28 +1306,89 @@ function XrayServersPage() {
           <TabsContent value='balancers' className='space-y-4'>
             <Card>
               <CardHeader>
-                <CardTitle className='text-base'>新增全局负载均衡器</CardTitle>
+                <CardTitle className='text-base'>
+                  {editingLbId ? `编辑负载均衡器 #${editingLbId}` : '新增全局负载均衡器'}
+                </CardTitle>
               </CardHeader>
-              <CardContent className='grid gap-3 sm:grid-cols-5'>
-                <Input placeholder='Tag (lb-jp)' value={lbTag} onChange={(e) => setLbTag(e.target.value)} />
-                <Input placeholder='名称 (日本均衡)' value={lbName} onChange={(e) => setLbName(e.target.value)} />
-                <Select value={lbStrategy} onValueChange={(v) => setLbStrategy(v as LoadBalancerRecord['strategy'])}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value='leastPing'>leastPing</SelectItem>
-                    <SelectItem value='leastLoad'>leastLoad</SelectItem>
-                    <SelectItem value='roundRobin'>roundRobin</SelectItem>
-                    <SelectItem value='random'>random</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Input placeholder='出站前缀 Selector (逗号分隔)' value={lbSelector} onChange={(e) => setLbSelector(e.target.value)} />
-                <Button
-                  disabled={!lbTag.trim() || !lbName.trim() || createLbMutation.isPending}
-                  onClick={() => createLbMutation.mutate()}
-                >
-                  <Plus className='mr-1 size-4' />
-                  创建
-                </Button>
+              <CardContent className='grid gap-3 sm:grid-cols-4'>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>Tag *</Label>
+                  <Input
+                    placeholder='lb-jp'
+                    value={lbTag}
+                    onChange={(e) => setLbTag(e.target.value)}
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>名称 *</Label>
+                  <Input
+                    placeholder='日本均衡'
+                    value={lbName}
+                    onChange={(e) => setLbName(e.target.value)}
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>策略</Label>
+                  <Select
+                    value={lbStrategy}
+                    onValueChange={(v) => setLbStrategy(v as LoadBalancerRecord['strategy'])}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='leastPing'>leastPing</SelectItem>
+                      <SelectItem value='leastLoad'>leastLoad</SelectItem>
+                      <SelectItem value='roundRobin'>roundRobin</SelectItem>
+                      <SelectItem value='random'>random</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>回退 Tag</Label>
+                  <Input
+                    placeholder='direct'
+                    value={lbFallbackTag}
+                    onChange={(e) => setLbFallbackTag(e.target.value)}
+                  />
+                </div>
+                <div className='space-y-1 sm:col-span-2'>
+                  <Label className='text-xs'>出站前缀 Selector (逗号分隔)</Label>
+                  <Input
+                    placeholder='exit-jp-, exit-sg-'
+                    value={lbSelector}
+                    onChange={(e) => setLbSelector(e.target.value)}
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>探测 URL</Label>
+                  <Input
+                    value={lbProbeUrl}
+                    onChange={(e) => setLbProbeUrl(e.target.value)}
+                  />
+                </div>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>探测间隔</Label>
+                  <Input
+                    placeholder='60s'
+                    value={lbProbeInterval}
+                    onChange={(e) => setLbProbeInterval(e.target.value)}
+                  />
+                </div>
+                <div className='flex gap-2 sm:col-span-4'>
+                  <Button
+                    disabled={!lbTag.trim() || !lbName.trim() || saveLbMutation.isPending}
+                    onClick={() => saveLbMutation.mutate()}
+                  >
+                    <Plus className='mr-1 size-4' />
+                    {editingLbId ? '保存修改' : '创建负载均衡器'}
+                  </Button>
+                  {editingLbId && (
+                    <Button variant='outline' onClick={resetLbForm}>
+                      取消编辑
+                    </Button>
+                  )}
+                </div>
               </CardContent>
             </Card>
             <Card>
@@ -842,13 +1427,33 @@ function XrayServersPage() {
                             {lb.probe_url} ({lb.probe_interval})
                           </TableCell>
                           <TableCell className='text-right'>
-                            <Button
-                              size='icon'
-                              variant='ghost'
-                              onClick={() => deleteLbMutation.mutate(lb.id)}
-                            >
-                              <Trash2 className='text-destructive size-4' />
-                            </Button>
+                            <div className='flex justify-end gap-1'>
+                              <Button
+                                size='icon'
+                                variant='ghost'
+                                onClick={() => {
+                                  setEditingLbId(lb.id)
+                                  setLbTag(lb.tag)
+                                  setLbName(lb.name)
+                                  setLbStrategy(lb.strategy)
+                                  setLbSelector(lb.selector.join(', '))
+                                  setLbFallbackTag(lb.fallback_tag || 'direct')
+                                  setLbProbeUrl(
+                                    lb.probe_url || 'https://www.gstatic.com/generate_204'
+                                  )
+                                  setLbProbeInterval(lb.probe_interval || '60s')
+                                }}
+                              >
+                                <Pencil className='size-4' />
+                              </Button>
+                              <Button
+                                size='icon'
+                                variant='ghost'
+                                onClick={() => deleteLbMutation.mutate(lb.id)}
+                              >
+                                <Trash2 className='text-destructive size-4' />
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       ))
@@ -897,6 +1502,25 @@ function XrayServersPage() {
         server={opsServer}
       />
 
+      <ScanClaimDialog
+        open={Boolean(scanServer)}
+        onOpenChange={(open) => {
+          if (!open) setScanServer(null)
+        }}
+        server={scanServer}
+      />
+
+      <FederationPeerDialog open={fedPeerOpen} onOpenChange={setFedPeerOpen} />
+
+      <TopologyPreviewDialog
+        open={topologyOpen}
+        onOpenChange={setTopologyOpen}
+        servers={servers}
+        inbounds={allInbounds}
+        loadBalancers={loadBalancers}
+        hideIP={hideIP}
+      />
+
       <RealityDomainPoolDialog
         open={poolOpen}
         onOpenChange={setPoolOpen}
@@ -912,6 +1536,7 @@ function XrayServersPage() {
         editing={editingInbound}
         onSaved={() => {
           void queryClient.invalidateQueries({ queryKey: ['xray-inbounds'] })
+          void queryClient.invalidateQueries({ queryKey: ['nodes'] })
         }}
       />
 
@@ -961,7 +1586,7 @@ function XrayServersPage() {
                       <TableCell className='font-mono text-xs'>{email}</TableCell>
                       <TableCell>{u.active_conns}</TableCell>
                       <TableCell className='font-mono text-xs'>
-                        {(u.online_ips ?? []).join(', ') || '—'}
+                        {(u.online_ips ?? []).map((ip) => displayHost(ip)).join(', ') || '—'}
                       </TableCell>
                     </TableRow>
                   ))
@@ -974,7 +1599,6 @@ function XrayServersPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
     </div>
   )
 }
