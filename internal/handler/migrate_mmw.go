@@ -340,7 +340,9 @@ type MigrateMMWHandler struct {
 	uploadDir    string
 }
 
-// RegisterMigrateMMWRoutes mounts legacy migration and remote inbound claim routes (Admin only).
+// RegisterMigrateMMWRoutes mounts legacy database upload/preview/execute APIs (Admin only).
+// Remote inbound scan/claim routes are owned by ServerHandler.RegisterInboundScanClaimRoutes
+// so claimed inbounds synchronize directly through nodesync.
 func RegisterMigrateMMWRoutes(
 	mux *http.ServeMux,
 	tokenStore *auth.TokenStore,
@@ -366,8 +368,6 @@ func RegisterMigrateMMWRoutes(
 	mux.Handle("POST /api/admin/migrate/mmw/upload", admin(h.uploadDB))
 	mux.Handle("POST /api/admin/migrate/mmw/preview", admin(h.previewDB))
 	mux.Handle("POST /api/admin/migrate/mmw/execute", admin(h.executeMigration))
-	mux.Handle("POST /api/servers/{id}/inbounds/scan", admin(h.scanRemoteInbounds))
-	mux.Handle("POST /api/servers/{id}/inbounds/claim", admin(h.claimRemoteInbounds))
 }
 
 func (h *MigrateMMWHandler) resolveDBPath(fileID, rawPath string) (string, error) {

@@ -722,6 +722,13 @@ func (h *Hub) ingestHeartbeat(ctx context.Context, srv *ServerRecord, hb Heartbe
 	}
 }
 
+func splitCompositeEmail(raw string) (inboundTag, baseEmail string) {
+	if idx := strings.Index(raw, "::"); idx > 0 {
+		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
+	}
+	return "", strings.TrimSpace(raw)
+}
+
 func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, now time.Time) {
 	var totalUp, totalDown int64
 	if srv.TrafficSource == "nic" {
@@ -747,19 +754,38 @@ func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep Stat
 	snap.LastSeenAt = now
 	snap.Status = StatusOnline
 	updated := make(map[string]OnlineUserSnapshot, len(rep.UserDeltas))
+	ipSets := make(map[string]map[string]struct{}, len(rep.UserDeltas))
 	for _, u := range rep.UserDeltas {
-		if u.ActiveConns > 0 || len(u.OnlineIPs) > 0 {
-			ips := make([]string, len(u.OnlineIPs))
-			copy(ips, u.OnlineIPs)
-			updated[u.Email] = OnlineUserSnapshot{
-				Email:       u.Email,
-				ActiveConns: u.ActiveConns,
-				OnlineIPs:   ips,
-				PeakUpBps:   u.PeakUpBps,
-				PeakDownBps: u.PeakDownBps,
-				UpdatedAt:   now.Unix(),
-			}
+		if u.ActiveConns <= 0 && len(u.OnlineIPs) == 0 && u.PeakUpBps <= 0 && u.PeakDownBps <= 0 {
+			continue
 		}
+		_, baseEmail := splitCompositeEmail(u.Email)
+		if baseEmail == "" {
+			continue
+		}
+		cur := updated[baseEmail]
+		cur.Email = baseEmail
+		cur.ActiveConns += u.ActiveConns
+		cur.PeakUpBps += u.PeakUpBps
+		cur.PeakDownBps += u.PeakDownBps
+		cur.UpdatedAt = now.Unix()
+		seen := ipSets[baseEmail]
+		if seen == nil {
+			seen = make(map[string]struct{}, len(u.OnlineIPs))
+			ipSets[baseEmail] = seen
+		}
+		for _, rawIP := range u.OnlineIPs {
+			ip := strings.TrimSpace(rawIP)
+			if ip == "" {
+				continue
+			}
+			if _, exists := seen[ip]; exists {
+				continue
+			}
+			seen[ip] = struct{}{}
+			cur.OnlineIPs = append(cur.OnlineIPs, ip)
+		}
+		updated[baseEmail] = cur
 	}
 	snap.OnlineUsers = updated
 	cbs := append([]StatsCallback(nil), h.statsCallbacks...)

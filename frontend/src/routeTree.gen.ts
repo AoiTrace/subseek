@@ -13,6 +13,7 @@ import { Route as XrayServersRouteImport } from './routes/xray-servers'
 import { Route as UsersRouteImport } from './routes/users'
 import { Route as UserExitsRouteImport } from './routes/user-exits'
 import { Route as TrafficLedgerRouteImport } from './routes/traffic-ledger'
+import { Route as TgBotInvitesRouteImport } from './routes/tg-bot-invites'
 import { Route as TgAppRouteImport } from './routes/tg-app'
 import { Route as TemplatesRouteImport } from './routes/templates'
 import { Route as SystemSettingsRouteImport } from './routes/system-settings'
@@ -68,6 +69,11 @@ const UserExitsRoute = UserExitsRouteImport.update({
 const TrafficLedgerRoute = TrafficLedgerRouteImport.update({
   id: '/traffic-ledger',
   path: '/traffic-ledger',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TgBotInvitesRoute = TgBotInvitesRouteImport.update({
+  id: '/tg-bot-invites',
+  path: '/tg-bot-invites',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TgAppRoute = TgAppRouteImport.update({
@@ -280,6 +286,7 @@ export interface FileRoutesByFullPath {
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
   '/tg-app': typeof TgAppRoute
+  '/tg-bot-invites': typeof TgBotInvitesRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -317,6 +324,7 @@ export interface FileRoutesByTo {
   '/settings': typeof SettingsRoute
   '/system-settings': typeof SystemSettingsRoute
   '/tg-app': typeof TgAppRoute
+  '/tg-bot-invites': typeof TgBotInvitesRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -360,6 +368,7 @@ export interface FileRoutesById {
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
   '/tg-app': typeof TgAppRoute
+  '/tg-bot-invites': typeof TgBotInvitesRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -404,6 +413,7 @@ export interface FileRouteTypes {
     | '/system-settings'
     | '/templates'
     | '/tg-app'
+    | '/tg-bot-invites'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -441,6 +451,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/system-settings'
     | '/tg-app'
+    | '/tg-bot-invites'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -483,6 +494,7 @@ export interface FileRouteTypes {
     | '/system-settings'
     | '/templates'
     | '/tg-app'
+    | '/tg-bot-invites'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -526,6 +538,7 @@ export interface RootRouteChildren {
   SystemSettingsRoute: typeof SystemSettingsRoute
   TemplatesRoute: typeof TemplatesRouteWithChildren
   TgAppRoute: typeof TgAppRoute
+  TgBotInvitesRoute: typeof TgBotInvitesRoute
   TrafficLedgerRoute: typeof TrafficLedgerRoute
   UserExitsRoute: typeof UserExitsRoute
   UsersRoute: typeof UsersRoute
@@ -561,6 +574,13 @@ declare module '@tanstack/react-router' {
       path: '/traffic-ledger'
       fullPath: '/traffic-ledger'
       preLoaderRoute: typeof TrafficLedgerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tg-bot-invites': {
+      id: '/tg-bot-invites'
+      path: '/tg-bot-invites'
+      fullPath: '/tg-bot-invites'
+      preLoaderRoute: typeof TgBotInvitesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/tg-app': {
@@ -918,6 +938,7 @@ const rootRouteChildren: RootRouteChildren = {
   SystemSettingsRoute: SystemSettingsRoute,
   TemplatesRoute: TemplatesRouteWithChildren,
   TgAppRoute: TgAppRoute,
+  TgBotInvitesRoute: TgBotInvitesRoute,
   TrafficLedgerRoute: TrafficLedgerRoute,
   UserExitsRoute: UserExitsRoute,
   UsersRoute: UsersRoute,

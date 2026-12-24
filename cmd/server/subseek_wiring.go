@@ -23,6 +23,8 @@ import (
 	"github.com/AoiTrace/subseek/internal/handler"
 	"github.com/AoiTrace/subseek/internal/ledger"
 	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/mcp"
+	"github.com/AoiTrace/subseek/internal/nodesync"
 	"github.com/AoiTrace/subseek/internal/ratelimit"
 	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/AoiTrace/subseek/internal/xraywizard"
@@ -34,6 +36,7 @@ type SubseekRuntime struct {
 	ServerStore   *agenthub.SQLServerStore
 	InboundStore  *xraywizard.SQLInboundStore
 	UserExitStore *xraywizard.SQLUserExitStore
+	NodeSyncer    *nodesync.Syncer
 	RealityPool   *xraywizard.RealityPoolService
 	ACMESvc       *acme.Service
 	BillingSvc    *billing.Service
@@ -45,6 +48,88 @@ type SubseekRuntime struct {
 
 	pkgHook *delegatingRateLimitHook
 	cancel  context.CancelFunc
+}
+
+func composeXrayEmail(inboundTag, credentialEmail string) string {
+	tag := strings.TrimSpace(inboundTag)
+	email := strings.TrimSpace(credentialEmail)
+	if tag != "" && email != "" && !strings.Contains(email, "::") {
+		return tag + "::" + email
+	}
+	return email
+}
+
+func splitXrayEmail(raw string) (inboundTag, baseEmail string) {
+	if idx := strings.Index(raw, "::"); idx > 0 {
+		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
+	}
+	return "", strings.TrimSpace(raw)
+}
+
+func buildNodesyncProxyBridge(node billing.SubscriptionNode, info billing.InboundNodeInfo, up billing.UserPackage) (map[string]any, error) {
+	transport := strings.TrimSpace(node.Transport)
+	if transport == "" {
+		transport = strings.TrimSpace(info.Transport)
+	}
+	security := strings.TrimSpace(node.Security)
+	if security == "" {
+		security = strings.TrimSpace(info.Security)
+	}
+	host := strings.TrimSpace(node.ServerHost)
+	if host == "" {
+		host = strings.TrimSpace(info.ServerHost)
+	}
+	port := node.Port
+	if port <= 0 {
+		port = info.Port
+	}
+	portRange := strings.TrimSpace(node.PortRange)
+	if portRange == "" {
+		portRange = strings.TrimSpace(info.PortRange)
+	}
+	flow := ""
+	if strings.EqualFold(node.Protocol, "vless") {
+		var settings map[string]any
+		if strings.TrimSpace(info.SettingsJSON) != "" {
+			_ = json.Unmarshal([]byte(info.SettingsJSON), &settings)
+		}
+		if settings != nil {
+			if f, ok := settings["flow"].(string); ok && strings.TrimSpace(f) != "" {
+				flow = strings.TrimSpace(f)
+			}
+		}
+		if flow == "" && (strings.EqualFold(transport, "raw") || strings.EqualFold(transport, "tcp") || transport == "") &&
+			(strings.EqualFold(security, "reality") || strings.EqualFold(security, "tls")) {
+			flow = "xtls-rprx-vision"
+		}
+	}
+	credEmail := nonEmptyStr(node.CredentialEmail, up.CredentialEmail)
+	credUUID := nonEmptyStr(node.CredentialUUID, up.CredentialUUID)
+	credSecret := nonEmptyStr(node.CredentialSecret, up.CredentialSecret)
+	spec := nodesync.InboundProxySpec{
+		InboundID:    node.InboundID,
+		ServerID:     node.ServerID,
+		Tag:          nonEmptyStr(node.InboundTag, info.InboundTag),
+		Remark:       info.InboundRemark,
+		Name:         nonEmptyStr(node.Name, info.CustomName),
+		Host:         host,
+		Port:         port,
+		PortRange:    portRange,
+		Protocol:     nonEmptyStr(node.Protocol, info.Protocol),
+		Transport:    transport,
+		Security:     security,
+		SettingsJSON: info.SettingsJSON,
+		StreamJSON:   info.StreamJSON,
+		Credential: nodesync.UserCredential{
+			Email:    credEmail,
+			UUID:     credUUID,
+			Password: credSecret,
+			PSK:      credSecret,
+			Username: credEmail,
+			Flow:     flow,
+		},
+	}
+	return nodesync.BuildClashProxy(spec)
 }
 
 type delegatingRateLimitHook struct {
@@ -281,7 +366,7 @@ func (p *hubBillingPusher) UpsertUserOnServers(ctx context.Context, cred billing
 		}
 		byServer[t.ServerID] = append(byServer[t.ServerID], agenthub.InboundUserDelta{
 			InboundTag: t.InboundTag,
-			Email:      cred.CredentialEmail,
+			Email:      composeXrayEmail(t.InboundTag, cred.CredentialEmail),
 			Protocol:   strings.ToLower(strings.TrimSpace(t.Protocol)),
 			Account:    acct,
 		})
@@ -302,26 +387,63 @@ func (p *hubBillingPusher) UpsertUserOnServers(ctx context.Context, cred billing
 }
 
 func (p *hubBillingPusher) RemoveUserFromServers(ctx context.Context, credentialEmail string, targets []billing.InboundTarget) error {
-	byServer := make(map[int64][]agenthub.RemoveUserDelta)
+	compositeByServer := make(map[int64][]agenthub.RemoveUserDelta)
+	legacyByServer := make(map[int64][]agenthub.RemoveUserDelta)
 	for _, t := range targets {
 		if t.ServerID <= 0 || t.InboundTag == "" {
 			continue
 		}
-		byServer[t.ServerID] = append(byServer[t.ServerID], agenthub.RemoveUserDelta{
+		composed := composeXrayEmail(t.InboundTag, credentialEmail)
+		compositeByServer[t.ServerID] = append(compositeByServer[t.ServerID], agenthub.RemoveUserDelta{
 			InboundTag: t.InboundTag,
-			Email:      credentialEmail,
+			Email:      composed,
 		})
+		if composed != credentialEmail {
+			legacyByServer[t.ServerID] = append(legacyByServer[t.ServerID], agenthub.RemoveUserDelta{
+				InboundTag: t.InboundTag,
+				Email:      credentialEmail,
+			})
+		}
 	}
+	// Send all composite <inboundTag>::<email> removals first so a missing legacy bare
+	// email can never short-circuit subseek-agent's RemoveUsers loop and leave another
+	// inbound authorized. Legacy bare emails are removed in isolated best-effort calls.
 	var firstErr error
-	for srvID, removes := range byServer {
+	for srvID, removes := range compositeByServer {
 		if _, err := p.hub.SyncXrayConfig(ctx, srvID, agenthub.ConfigSyncPayload{
 			Mode:    "delta",
 			Version: p.nextVersion(),
 			Delta: &agenthub.ConfigDelta{
 				RemoveUsers: removes,
 			},
-		}); err != nil && firstErr == nil {
-			firstErr = err
+		}); err != nil {
+			// Retry each composite entry individually so one missing inbound/user cannot block others.
+			var srvErr error
+			for _, single := range removes {
+				if _, rerr := p.hub.SyncXrayConfig(ctx, srvID, agenthub.ConfigSyncPayload{
+					Mode:    "delta",
+					Version: p.nextVersion(),
+					Delta: &agenthub.ConfigDelta{
+						RemoveUsers: []agenthub.RemoveUserDelta{single},
+					},
+				}); rerr != nil && srvErr == nil {
+					srvErr = rerr
+				}
+			}
+			if srvErr != nil && firstErr == nil {
+				firstErr = srvErr
+			}
+		}
+	}
+	for srvID, removes := range legacyByServer {
+		for _, single := range removes {
+			_, _ = p.hub.SyncXrayConfig(ctx, srvID, agenthub.ConfigSyncPayload{
+				Mode:    "delta",
+				Version: p.nextVersion(),
+				Delta: &agenthub.ConfigDelta{
+					RemoveUsers: []agenthub.RemoveUserDelta{single},
+				},
+			})
 		}
 	}
 	return firstErr
@@ -440,16 +562,17 @@ func (c *XrayConfigCompiler) listActiveCredsForInbound(ctx context.Context, inbo
 	return out, rows.Err()
 }
 
-func buildInboundClientEntry(protocol, settingsJSON, transport, security string, cred activeCredRow) map[string]any {
+func buildInboundClientEntry(inboundTag, protocol, settingsJSON, transport, security string, cred activeCredRow) map[string]any {
 	proto := strings.ToLower(strings.TrimSpace(protocol))
 	var settings map[string]any
 	_ = json.Unmarshal([]byte(settingsJSON), &settings)
+	xrayEmail := composeXrayEmail(inboundTag, cred.CredentialEmail)
 
 	switch proto {
 	case "vless":
 		entry := map[string]any{
 			"id":    cred.CredentialUUID,
-			"email": cred.CredentialEmail,
+			"email": xrayEmail,
 			"level": 0,
 		}
 		if (strings.EqualFold(transport, "raw") || strings.EqualFold(transport, "tcp")) &&
@@ -460,13 +583,13 @@ func buildInboundClientEntry(protocol, settingsJSON, transport, security string,
 	case "vmess":
 		return map[string]any{
 			"id":    cred.CredentialUUID,
-			"email": cred.CredentialEmail,
+			"email": xrayEmail,
 			"level": 0,
 		}
 	case "trojan", "anytls":
 		return map[string]any{
 			"password": cred.CredentialSecret,
-			"email":    cred.CredentialEmail,
+			"email":    xrayEmail,
 			"level":    0,
 		}
 	case "shadowsocks":
@@ -479,7 +602,7 @@ func buildInboundClientEntry(protocol, settingsJSON, transport, security string,
 		return map[string]any{
 			"password": cred.CredentialSecret,
 			"method":   method,
-			"email":    cred.CredentialEmail,
+			"email":    xrayEmail,
 			"level":    0,
 		}
 	case "snell":
@@ -492,14 +615,14 @@ func buildInboundClientEntry(protocol, settingsJSON, transport, security string,
 		return map[string]any{
 			"psk":     cred.CredentialSecret,
 			"version": ver,
-			"email":   cred.CredentialEmail,
+			"email":   xrayEmail,
 			"level":   0,
 		}
 	case "mieru", "naive", "ssh":
 		return map[string]any{
 			"username": cred.CredentialEmail,
 			"password": cred.CredentialSecret,
-			"email":    cred.CredentialEmail,
+			"email":    xrayEmail,
 			"level":    0,
 		}
 	default:
@@ -588,7 +711,8 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfig(ctx context.Context, serv
 		clients := make([]map[string]any, 0, len(creds))
 		for _, cred := range creds {
 			userEmails[cred.Username] = appendUniqueString(userEmails[cred.Username], cred.CredentialEmail)
-			if entry := buildInboundClientEntry(inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, cred); entry != nil {
+			userEmails[cred.Username] = appendUniqueString(userEmails[cred.Username], composeXrayEmail(inb.Tag, cred.CredentialEmail))
+			if entry := buildInboundClientEntry(inb.Tag, inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, cred); entry != nil {
 				clients = append(clients, entry)
 			}
 		}
@@ -932,10 +1056,26 @@ func wireSubseekServices(
 	ssrfOpts := subseekSSRFOptions()
 	masterURL := subseekMasterURL()
 
+	// 0. Ensure Phase 3 schemas idempotently before constructing stores/services.
+	for _, step := range []struct {
+		name string
+		fn   func(context.Context, *sql.DB) error
+	}{
+		{"billing", billing.EnsureSchema},
+		{"ledger", ledger.EnsureSchema},
+		{"mcp", mcp.EnsureSchema},
+		{"phase3_user_features", handler.EnsurePhase3UserFeatureSchema},
+	} {
+		if err := step.fn(parentCtx, db); err != nil {
+			return nil, fmt.Errorf("ensure %s schema: %w", step.name, err)
+		}
+	}
+
 	// 1. Stores backed by the shared WAL+FK SQLite database.
 	serverStore := agenthub.NewSQLServerStore(db)
 	inboundStore := xraywizard.NewSQLInboundStore(db)
 	userExitStore := xraywizard.NewSQLUserExitStore(db, enc)
+	nodeSyncer := nodesync.NewSyncer(repo, inboundStore, serverStore, userExitStore)
 	realityDomainStore := xraywizard.NewSQLRealityDomainStore(db)
 	acmeStore := acme.NewSQLACMEStore(db, enc)
 	billingStore := billing.NewSQLStore(db)
@@ -1086,9 +1226,17 @@ func wireSubseekServices(
 		ledgerUserDeltas := make([]ledger.UserDelta, 0, len(report.UserDeltas))
 
 		for _, u := range report.UserDeltas {
+			tagFromEmail, baseEmail := splitXrayEmail(u.Email)
+			inbTag := strings.TrimSpace(u.InboundTag)
+			if inbTag == "" {
+				inbTag = tagFromEmail
+			}
+			if inbTag == "" && activeInboundCount == 1 {
+				inbTag = singleInboundTag
+			}
 			billingDeltas = append(billingDeltas, billing.UserTrafficDelta{
-				Email:       u.Email,
-				InboundTag:  singleInboundTag,
+				Email:       baseEmail,
+				InboundTag:  inbTag,
 				UpBytes:     u.UpBytes,
 				DownBytes:   u.DownBytes,
 				PeakUpBPS:   u.PeakUpBps,
@@ -1097,15 +1245,15 @@ func wireSubseekServices(
 				OnlineIPs:   append([]string(nil), u.OnlineIPs...),
 			})
 			speedSamples = append(speedSamples, ratelimit.UserSpeedSample{
-				Email:       u.Email,
+				Email:       baseEmail,
 				UpBytes:     u.UpBytes,
 				DownBytes:   u.DownBytes,
 				PeakUpBPS:   u.PeakUpBps,
 				PeakDownBPS: u.PeakDownBps,
 			})
 			ledgerUserDeltas = append(ledgerUserDeltas, ledger.UserDelta{
-				Email:          u.Email,
-				InboundTag:     singleInboundTag,
+				Email:          baseEmail,
+				InboundTag:     inbTag,
 				ForwardChainID: report.ForwardChainID,
 				UpBytes:        u.UpBytes,
 				DownBytes:      u.DownBytes,
@@ -1166,32 +1314,56 @@ func wireSubseekServices(
 		uploadDir: uploadDir,
 	}
 
-	// 12. Mount all Subseek HTTP / WebSocket / SSE route groups.
-	// RegisterServerRoutes mounts both /api/agent/* (HMAC-authenticated) and admin /api/servers/* routes.
-	handler.RegisterServerRoutes(mux, tokenStore, userRepo, hub, serverStore, enc, masterURL, ssrfOpts)
-	handler.RegisterXrayInboundRoutes(mux, tokenStore, userRepo, inboundStore, userExitStore, hub, func(ctx context.Context, serverID int64) {
+	// 12. Wire Phase 3 handler defaults & single authoritative Clash proxy builder.
+	handler.SetDefaultBillingService(billingSvc)
+	handler.SetDefaultProxyBuilder(buildNodesyncProxyBridge)
+	handler.SetDefaultTrafficDashboardHub(hub)
+	handler.SetDefaultUserCreatePackageBinder(func(ctx context.Context, username string, packageID int64, durationDays *int) error {
+		req := billing.BindUserPackageRequest{
+			Username:  username,
+			PackageID: packageID,
+		}
+		if durationDays != nil && *durationDays > 0 {
+			req.DurationDays = durationDays
+		}
+		_, err := billingSvc.BindUserPackage(ctx, req)
+		return err
+	})
+
+	// 13. Mount all Subseek HTTP / WebSocket / SSE route groups.
+	onConfigChanged := func(ctx context.Context, serverID int64) {
 		if err := compiler.SyncServerFullConfig(ctx, serverID); err != nil {
 			logger.Warn("Subseek 入站变更同步 Xray 配置失败", "server_id", serverID, "error", err)
 		}
-	})
+	}
+	srvHandler := handler.NewServerHandler(hub, serverStore, enc, masterURL, ssrfOpts).
+		WithNodeSyncer(nodeSyncer).
+		WithInboundStore(inboundStore).
+		WithConfigChanged(onConfigChanged)
+	srvHandler.RegisterRoutes(mux, tokenStore, userRepo)
+	srvHandler.RegisterInboundScanClaimRoutes(mux, tokenStore, userRepo)
+	handler.NewXrayInboundHandler(inboundStore, userExitStore, hub, onConfigChanged).
+		WithNodeSyncer(nodeSyncer).
+		RegisterRoutes(mux, tokenStore, userRepo)
 	handler.RegisterRealityDomainRoutes(mux, tokenStore, userRepo, realityPool)
-	handler.RegisterUserExitRoutes(
-		mux,
-		tokenStore,
-		userRepo,
+	handler.NewUserExitHandler(
 		userExitStore,
 		handler.NewSQLUserExitQuotaChecker(db),
 		handler.NewSQLKnownUsersLister(db),
 		ssrfOpts,
-	)
+	).
+		WithNodeSyncer(nodeSyncer).
+		WithConfigChanged(onConfigChanged).
+		RegisterRoutes(mux, tokenStore, userRepo)
 	handler.RegisterACMERoutes(mux, tokenStore, userRepo, acmeSvc)
 	handler.RegisterPackageRoutes(mux, tokenStore, userRepo, billingSvc)
 	handler.RegisterRedeemCodeRoutes(mux, tokenStore, userRepo, billingSvc)
 	handler.RegisterRateLimitRoutes(mux, tokenStore, userRepo, rlSvc)
 	handler.RegisterTrafficLedgerRoutes(mux, tokenStore, userRepo, ledgerSvc)
+	handler.RegisterPhase3SettingsRoutes(mux, tokenStore, userRepo, repo, filepath.Join("data", "traffic.db"))
 	handler.RegisterMigrateMMWRoutes(mux, tokenStore, userRepo, migrator, hub, inboundStore, uploadDir)
 
-	// 13. Start background schedulers.
+	// 14. Start background schedulers.
 	rlSvc.StartScheduler(bgCtx)
 	billingSvc.StartScheduler(bgCtx)
 	acmeSvc.StartAutoRenewer(bgCtx, 6*time.Hour)
@@ -1203,6 +1375,7 @@ func wireSubseekServices(
 		ServerStore:   serverStore,
 		InboundStore:  inboundStore,
 		UserExitStore: userExitStore,
+		NodeSyncer:    nodeSyncer,
 		RealityPool:   realityPool,
 		ACMESvc:       acmeSvc,
 		BillingSvc:    billingSvc,

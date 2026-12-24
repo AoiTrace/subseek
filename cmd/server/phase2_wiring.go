@@ -24,6 +24,7 @@ import (
 	"github.com/AoiTrace/subseek/internal/logger"
 	"github.com/AoiTrace/subseek/internal/mcp"
 	"github.com/AoiTrace/subseek/internal/mesh"
+	"github.com/AoiTrace/subseek/internal/nodesync"
 	"github.com/AoiTrace/subseek/internal/notify"
 	"github.com/AoiTrace/subseek/internal/probe"
 	"github.com/AoiTrace/subseek/internal/speedbench"
@@ -113,6 +114,7 @@ func wirePhase2Services(
 		{"mesh", mesh.EnsureSchema},
 		{"mcp", mcp.EnsureSchema},
 		{"branding", branding.EnsureSchema},
+		{"phase3_user_features", handler.EnsurePhase3UserFeatureSchema},
 	}
 	for _, step := range schemaSteps {
 		if err := step.fn(parentCtx, db); err != nil {
@@ -134,6 +136,11 @@ func wirePhase2Services(
 		return nil, fmt.Errorf("init forward service: %w", err)
 	}
 	forward.RegisterRoutes(mux, tokenStore, userRepo, forwardSvc)
+	handler.SetDefaultInboundEntryResolver(forwardSvc)
+	if rt.NodeSyncer != nil {
+		rt.NodeSyncer.WithEntryResolver(forwardSvc.ResolveInboundEntry)
+		_ = rt.NodeSyncer.ReconcileAll(parentCtx)
+	}
 
 	// Wire automatic disabling/unsyncing of user forward rules when a user package expires/exhausts/suspends.
 	if rt.pkgHook != nil && rt.BillingStore != nil {
@@ -228,6 +235,7 @@ func wirePhase2Services(
 		RequireHTTPS:  !ssrfOpts.AllowLoopback && envBool("SUBSEEK_FED_REQUIRE_HTTPS"),
 		InboundBackend: &federationInboundBackend{
 			inboundStore: rt.InboundStore,
+			nodeSyncer:   rt.NodeSyncer,
 			compiler:     rt.Compiler,
 		},
 	})
@@ -271,6 +279,7 @@ func wirePhase2Services(
 			serverStore:  rt.ServerStore,
 			hub:          rt.Hub,
 			inboundStore: rt.InboundStore,
+			nodeSyncer:   rt.NodeSyncer,
 			compiler:     rt.Compiler,
 			billingSvc:   rt.BillingSvc,
 			ledgerSvc:    rt.LedgerSvc,
@@ -287,6 +296,7 @@ func wirePhase2Services(
 		return nil, fmt.Errorf("init mcp service: %w", err)
 	}
 	mcpSvc.RegisterRoutes(mux, requireAdmin)
+	handler.RegisterPhase3UserFeatureRoutes(mux, tokenStore, userRepo, repo, rt.BillingSvc, mcpSvc, rt.Hub)
 
 	// 9. Branding & Theme Center (M4) — wire first-paint index.html transform & live reload callback.
 	brandingSvc, err := branding.NewService(branding.Deps{
@@ -955,6 +965,7 @@ func (a *speedbenchTestersAdapter) Dispatch(ctx context.Context, testerID int64,
 
 type federationInboundBackend struct {
 	inboundStore *xraywizard.SQLInboundStore
+	nodeSyncer   *nodesync.Syncer
 	compiler     *XrayConfigCompiler
 }
 
@@ -984,6 +995,7 @@ func (b *federationInboundBackend) UpsertInbound(ctx context.Context, share fede
 	if mult <= 0 {
 		mult = 1.0
 	}
+	var syncedID int64
 	if existing == nil {
 		rec := &xraywizard.InboundRecord{
 			ServerID:          share.ServerID,
@@ -1003,6 +1015,7 @@ func (b *federationInboundBackend) UpsertInbound(ctx context.Context, share fede
 		if err := b.inboundStore.CreateInbound(ctx, rec); err != nil {
 			return err
 		}
+		syncedID = rec.ID
 	} else {
 		existing.Remark = remark
 		existing.Protocol = inb.Protocol
@@ -1017,6 +1030,10 @@ func (b *federationInboundBackend) UpsertInbound(ctx context.Context, share fede
 		if err := b.inboundStore.UpdateInbound(ctx, existing); err != nil {
 			return err
 		}
+		syncedID = existing.ID
+	}
+	if b.nodeSyncer != nil && syncedID > 0 {
+		_ = b.nodeSyncer.SyncInbound(ctx, syncedID)
 	}
 	if b.compiler != nil {
 		_ = b.compiler.SyncServerFullConfig(ctx, share.ServerID)
@@ -1034,6 +1051,9 @@ func (b *federationInboundBackend) DeleteInbound(ctx context.Context, share fede
 	}
 	if err := b.inboundStore.DeleteInbound(ctx, existing.ID); err != nil {
 		return err
+	}
+	if b.nodeSyncer != nil {
+		_ = b.nodeSyncer.RemoveInboundNodes(ctx, existing.ID)
 	}
 	if b.compiler != nil {
 		_ = b.compiler.SyncServerFullConfig(ctx, share.ServerID)
@@ -1114,6 +1134,7 @@ type mcpDataProvider struct {
 	serverStore  *agenthub.SQLServerStore
 	hub          *agenthub.Hub
 	inboundStore *xraywizard.SQLInboundStore
+	nodeSyncer   *nodesync.Syncer
 	compiler     *XrayConfigCompiler
 	billingSvc   *billing.Service
 	ledgerSvc    *ledger.Service
@@ -1170,6 +1191,9 @@ func (p *mcpDataProvider) CreateInbound(ctx context.Context, args json.RawMessag
 	req.Enabled = true
 	if err := p.inboundStore.CreateInbound(ctx, &req); err != nil {
 		return nil, err
+	}
+	if p.nodeSyncer != nil {
+		_ = p.nodeSyncer.SyncInbound(ctx, req.ID)
 	}
 	if p.compiler != nil {
 		_ = p.compiler.SyncServerFullConfig(ctx, req.ServerID)

@@ -134,6 +134,36 @@ func RegisterPhase3UserFeatureRoutes(
 		handleAdminUsersOverview(w, r, repo, billingSvc, hub)
 	})))
 
+	// Admin reset user's subscription token (Go 1.22 pattern beats /api/admin/users/ prefix).
+	mux.Handle("POST /api/admin/users/{username}/reset-token", auth.RequireAdmin(tokenStore, userRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		username := strings.TrimSpace(r.PathValue("username"))
+		if username == "" {
+			writeBadRequest(w, "username is required")
+			return
+		}
+		if _, err := repo.GetUser(r.Context(), username); err != nil {
+			if errors.Is(err, storage.ErrUserNotFound) {
+				writeError(w, http.StatusNotFound, errors.New("user not found"))
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		tok, err := repo.ResetUserToken(r.Context(), username)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		shortCode, _ := repo.GetEffectiveUserShortCode(r.Context(), username)
+		if m := GetSilentModeManager(); m != nil {
+			m.InvalidateShortLinkCache()
+		}
+		respondJSON(w, http.StatusOK, map[string]any{
+			"token":           tok,
+			"user_short_code": shortCode,
+		})
+	})))
+
 	// Admin fix missing/stale package cycles
 	mux.Handle("/api/admin/users/fix-cycles", auth.RequireAdmin(tokenStore, userRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -201,6 +231,27 @@ func handleAdminUsersOverview(w http.ResponseWriter, r *http.Request, repo *stor
 		}
 	}
 
+	// Batch prefetch user short codes and subscription fetch states (avoid N+1).
+	type userShortCodes struct {
+		random string
+		custom string
+	}
+	shortCodesByUser := make(map[string]userShortCodes, len(users))
+	if sqliteTableExists(ctx, db, "user_tokens") {
+		rows, err := db.QueryContext(ctx, `SELECT username, COALESCE(user_short_code, ''), COALESCE(custom_user_short_code, '') FROM user_tokens`)
+		if err == nil {
+			for rows.Next() {
+				var un, rc, cc string
+				if err := rows.Scan(&un, &rc, &cc); err == nil {
+					shortCodesByUser[un] = userShortCodes{random: rc, custom: cc}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	subFetchMap, _ := repo.ListUserSubscriptionFetch(ctx)
+	subFetchNow := subscriptionFetchNow()
+
 	// User packages + package definitions
 	pkgMap := make(map[int64]billing.Package)
 	upsByUser := make(map[string][]billing.UserPackage)
@@ -260,13 +311,16 @@ func handleAdminUsersOverview(w http.ResponseWriter, r *http.Request, repo *stor
 		tgUsername, tgBound := tgByUser[u.Username]
 		ups := upsByUser[u.Username]
 		var (
-			totalBilled   int64
-			totalQuota    int64
-			hasUnlimited  bool
-			nearestExpire *time.Time
-			liveUpBPS     int64
-			liveDownBPS   int64
-			onlineIPSet   = make(map[string]struct{})
+			totalBilled       int64
+			totalQuota        int64
+			hasUnlimited      bool
+			nearestExpire     *time.Time
+			liveUpBPS         int64
+			liveDownBPS       int64
+			activePkgCount    int
+			primaryPkgName    string
+			fallbackPkgName   string
+			onlineIPSet       = make(map[string]struct{})
 		)
 		pkgSummaries := make([]map[string]any, 0, len(ups))
 		for _, up := range ups {
@@ -277,6 +331,22 @@ func handleAdminUsersOverview(w http.ResponseWriter, r *http.Request, repo *stor
 				hasUnlimited = true
 			} else {
 				totalQuota += effLimit
+			}
+			pkgLabel := strings.TrimSpace(up.PackageName)
+			if pkgLabel == "" {
+				pkgLabel = strings.TrimSpace(pkg.Name)
+			}
+			if pkgLabel == "" {
+				pkgLabel = strings.TrimSpace(up.Label)
+			}
+			if fallbackPkgName == "" && pkgLabel != "" {
+				fallbackPkgName = pkgLabel
+			}
+			if up.Status == billing.StatusActive {
+				activePkgCount++
+				if primaryPkgName == "" && pkgLabel != "" {
+					primaryPkgName = pkgLabel
+				}
 			}
 			if up.ExpiresAt != nil && (nearestExpire == nil || up.ExpiresAt.Before(*nearestExpire)) {
 				t := *up.ExpiresAt
@@ -292,14 +362,21 @@ func handleAdminUsersOverview(w http.ResponseWriter, r *http.Request, repo *stor
 			pkgSummaries = append(pkgSummaries, map[string]any{
 				"id":                    up.ID,
 				"package_id":            up.PackageID,
-				"package_name":          up.PackageName,
+				"package_name":          pkgLabel,
 				"label":                 up.Label,
 				"status":                up.Status,
 				"traffic_billed":        up.TrafficBilled,
 				"effective_limit_bytes": effLimit,
 				"expires_at":            up.ExpiresAt,
 				"cycle_reset_at":        up.CycleResetAt,
+				"sub_short_code":        up.SubShortCode,
+				"speed_override_mbps":   up.SpeedOverrideMbps,
+				"device_override":       up.DeviceOverride,
+				"online_ip_override":    up.OnlineIPOverride,
 			})
+		}
+		if primaryPkgName == "" {
+			primaryPkgName = fallbackPkgName
 		}
 		if hasUnlimited {
 			totalQuota = 0
@@ -312,24 +389,47 @@ func handleAdminUsersOverview(w http.ResponseWriter, r *http.Request, repo *stor
 		if nearestExpire != nil {
 			nearestExpStr = nearestExpire.UTC().Format(time.RFC3339)
 		}
+		sc := shortCodesByUser[u.Username]
+		effectiveShortCode := sc.custom
+		if effectiveShortCode == "" {
+			effectiveShortCode = sc.random
+		}
+		subFetchState := storage.SubscriptionFetchOn
+		var subFetchUntil int64
+		if st, ok := subFetchMap[u.Username]; ok {
+			st = st.Effective(subFetchNow)
+			subFetchState = st.State
+			subFetchUntil = st.Until
+		}
 		items = append(items, map[string]any{
-			"username":             u.Username,
-			"email":                u.Email,
-			"nickname":             u.Nickname,
-			"role":                 u.Role,
-			"is_active":            u.IsActive,
-			"remark":               u.Remark,
-			"telegram_bound":       tgBound,
-			"telegram_username":    tgUsername,
-			"packages":             pkgSummaries,
-			"package_count":        len(ups),
-			"total_billed_bytes":   totalBilled,
-			"total_quota_bytes":    totalQuota,
-			"usage_ratio":          usageRatio,
-			"nearest_expires_at":   nearestExpStr,
-			"realtime_up_bps":      liveUpBPS,
-			"realtime_down_bps":    liveDownBPS,
-			"online_ip_count":      len(onlineIPSet),
+			"username":                 u.Username,
+			"email":                    u.Email,
+			"nickname":                 u.Nickname,
+			"role":                     u.Role,
+			"is_active":                u.IsActive,
+			"remark":                   u.Remark,
+			"telegram_bound":           tgBound,
+			"telegram_username":        tgUsername,
+			"user_short_code":          effectiveShortCode,
+			"custom_user_short_code":   sc.custom,
+			"subscription_fetch":       subFetchState,
+			"subscription_fetch_until": subFetchUntil,
+			"packages":                 pkgSummaries,
+			"package_count":            len(ups),
+			"active_package_count":     activePkgCount,
+			"primary_package_name":     primaryPkgName,
+			"total_billed_bytes":       totalBilled,
+			"traffic_used_bytes":       totalBilled,
+			"total_quota_bytes":        totalQuota,
+			"traffic_limit_bytes":      totalQuota,
+			"usage_ratio":              usageRatio,
+			"traffic_ratio":            usageRatio,
+			"nearest_expires_at":       nearestExpStr,
+			"realtime_up_bps":          liveUpBPS,
+			"live_up_bps":              liveUpBPS,
+			"realtime_down_bps":        liveDownBPS,
+			"live_down_bps":            liveDownBPS,
+			"online_ip_count":          len(onlineIPSet),
 		})
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"users": items, "total": len(items)})
@@ -601,9 +701,12 @@ func handleQRLoginIssue(w http.ResponseWriter, r *http.Request, repo *storage.Tr
 		return
 	}
 	serverURL := requestScheme(r) + "://" + r.Host
+	loginURL := fmt.Sprintf("%s/login?qr_token=%s", serverURL, url.QueryEscape(raw))
 	deepLink := fmt.Sprintf("subseek://login?server=%s&token=%s", url.QueryEscape(serverURL), url.QueryEscape(raw))
 	respondJSON(w, http.StatusOK, map[string]any{
 		"token":      raw,
+		"qr_token":   raw,
+		"login_url":  loginURL,
 		"expires_at": exp.Format(time.RFC3339),
 		"deep_link":  deepLink,
 	})
@@ -616,6 +719,7 @@ func handleQRLoginExchange(w http.ResponseWriter, r *http.Request, tokenStore *a
 	}
 	var req struct {
 		Token      string `json:"token"`
+		QRToken    string `json:"qr_token"`
 		RememberMe bool   `json:"remember_me"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
@@ -623,6 +727,9 @@ func handleQRLoginExchange(w http.ResponseWriter, r *http.Request, tokenStore *a
 		return
 	}
 	rawToken := strings.TrimSpace(req.Token)
+	if rawToken == "" {
+		rawToken = strings.TrimSpace(req.QRToken)
+	}
 	if rawToken == "" {
 		writeBadRequest(w, "token is required")
 		return

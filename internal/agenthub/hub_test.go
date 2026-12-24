@@ -607,3 +607,62 @@ func TestFetchAgentLogsAndInboundTag(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded on timeout, got %v", err)
 	}
 }
+
+func TestIngestStatsReportAggregatesMultiInboundOnlineUsers(t *testing.T) {
+	hub, store, enc, _ := setupTestHub(t)
+	srv, _, _ := seedServer(t, store, enc, RoleFull, CommWS)
+
+	rep := StatsReportPayload{
+		WindowStart: time.Now().Add(-10 * time.Second).Unix(),
+		WindowEnd:   time.Now().Unix(),
+		UserDeltas: []UserTrafficDelta{
+			{
+				Email:       "vless-1x::p1-alice",
+				InboundTag:  "vless-1x",
+				UpBytes:     100,
+				DownBytes:   200,
+				PeakUpBps:   1000,
+				PeakDownBps: 2000,
+				ActiveConns: 2,
+				OnlineIPs:   []string{"203.0.113.10", "203.0.113.11"},
+			},
+			{
+				Email:       "vless-2x::p1-alice",
+				InboundTag:  "vless-2x",
+				UpBytes:     300,
+				DownBytes:   400,
+				PeakUpBps:   3000,
+				PeakDownBps: 4000,
+				ActiveConns: 3,
+				OnlineIPs:   []string{"203.0.113.11", "203.0.113.12"},
+			},
+			{
+				Email:       "p1-bob",
+				InboundTag:  "vless-1x",
+				PeakUpBps:   500,
+				PeakDownBps: 0,
+				ActiveConns: 0,
+			},
+		},
+	}
+
+	hub.ingestStatsReport(context.Background(), srv, rep, time.Now().UTC())
+	snap, ok := hub.GetLiveSnapshot(srv.ID)
+	if !ok {
+		t.Fatalf("expected live snapshot for server %d", srv.ID)
+	}
+	alice, ok := snap.OnlineUsers["p1-alice"]
+	if !ok {
+		t.Fatalf("expected aggregated p1-alice entry, got %+v", snap.OnlineUsers)
+	}
+	if alice.ActiveConns != 5 || alice.PeakUpBps != 4000 || alice.PeakDownBps != 6000 {
+		t.Fatalf("unexpected aggregated metrics for p1-alice: %+v", alice)
+	}
+	if strings.Join(alice.OnlineIPs, ",") != "203.0.113.10,203.0.113.11,203.0.113.12" {
+		t.Fatalf("expected deduplicated merged IPs, got %+v", alice.OnlineIPs)
+	}
+	bob, ok := snap.OnlineUsers["p1-bob"]
+	if !ok || bob.PeakUpBps != 500 {
+		t.Fatalf("expected bps-only p1-bob entry, got %+v", snap.OnlineUsers)
+	}
+}

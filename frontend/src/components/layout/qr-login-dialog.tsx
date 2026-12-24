@@ -63,7 +63,7 @@ export function QrLoginDialog({ open, onOpenChange }: QrLoginDialogProps) {
   }, [open, remainingSec])
 
   const expired = Boolean(payload) && remainingSec <= 0
-  const qrValue = payload?.deep_link || payload?.login_url || payload?.token || ''
+  const qrValue = payload?.login_url || payload?.deep_link || payload?.token || ''
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -119,20 +119,41 @@ export function QrLoginDialog({ open, onOpenChange }: QrLoginDialogProps) {
                 </div>
               </div>
 
-              <div className='space-y-1.5'>
-                <div className='text-muted-foreground text-xs'>深链 / 登录地址</div>
-                <div className='flex items-center gap-2'>
-                  <code className='bg-muted flex-1 truncate rounded border px-2.5 py-1.5 font-mono text-xs'>
-                    {qrValue}
-                  </code>
-                  <Button
-                    size='sm'
-                    variant='outline'
-                    onClick={() => void copyToClipboard(qrValue, '扫码登录深链')}
-                  >
-                    <Copy className='size-3.5' />
-                  </Button>
-                </div>
+              <div className='space-y-2.5'>
+                {payload.login_url && (
+                  <div className='space-y-1'>
+                    <div className='text-muted-foreground text-xs'>浏览器扫码直达登录链接</div>
+                    <div className='flex items-center gap-2'>
+                      <code className='bg-muted flex-1 truncate rounded border px-2.5 py-1.5 font-mono text-xs'>
+                        {payload.login_url}
+                      </code>
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        onClick={() => void copyToClipboard(payload.login_url!, '登录链接')}
+                      >
+                        <Copy className='size-3.5' />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {payload.deep_link && payload.deep_link !== payload.login_url && (
+                  <div className='space-y-1'>
+                    <div className='text-muted-foreground text-xs'>客户端深链</div>
+                    <div className='flex items-center gap-2'>
+                      <code className='bg-muted flex-1 truncate rounded border px-2.5 py-1.5 font-mono text-xs'>
+                        {payload.deep_link}
+                      </code>
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        onClick={() => void copyToClipboard(payload.deep_link, '扫码登录深链')}
+                      >
+                        <Copy className='size-3.5' />
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <Button

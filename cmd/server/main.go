@@ -208,8 +208,9 @@ func main() {
 	// clash rule-provider → Loon 规则行的解析器。装在这里而不是转换模块里:
 	// 模块是纯函数不联网,而这边有 SSRF 安全的抓取客户端和缓存。
 	handler.InstallLoonRuleSetResolver()
-	mux.Handle("/api/admin/nodes", auth.RequireAdmin(tokenStore, userRepo, handler.NewNodesHandler(repo, subscribeDir)))
-	mux.Handle("/api/admin/nodes/", auth.RequireAdmin(tokenStore, userRepo, handler.NewNodesHandler(repo, subscribeDir)))
+	nodesHandler := handler.NewConfigurableNodesHandler(repo, subscribeDir)
+	mux.Handle("/api/admin/nodes", auth.RequireAdmin(tokenStore, userRepo, nodesHandler))
+	mux.Handle("/api/admin/nodes/", auth.RequireAdmin(tokenStore, userRepo, nodesHandler))
 	mux.Handle("/api/admin/sync-external-subscriptions", auth.RequireAdmin(tokenStore, userRepo, handler.NewSyncExternalSubscriptionsHandler(repo, subscribeDir)))
 	mux.Handle("/api/admin/sync-external-subscription", auth.RequireAdmin(tokenStore, userRepo, handler.NewSyncSingleExternalSubscriptionHandler(repo, subscribeDir)))
 	mux.Handle("/api/admin/sync-external-subscriptions/confirm", auth.RequireAdmin(tokenStore, userRepo, handler.NewConfirmExternalSyncHandler(repo)))
@@ -420,6 +421,17 @@ func main() {
 		os.Exit(1)
 	}
 	subseekRuntime.Phase2 = phase2Runtime
+	subscriptionHandler.SetBillingService(subseekRuntime.BillingSvc)
+	subscriptionHandler.SetInboundEntryResolver(phase2Runtime.ForwardSvc)
+	nodesHandler.
+		WithInboundStore(subseekRuntime.InboundStore).
+		WithNodeSyncer(subseekRuntime.NodeSyncer).
+		WithConfigChanged(func(ctx context.Context, serverID int64) {
+			if err := subseekRuntime.Compiler.SyncServerFullConfig(ctx, serverID); err != nil {
+				logger.Warn("Subseek 节点变更同步 Xray 配置失败", "server_id", serverID, "error", err)
+			}
+		}).
+		WithEntryResolver(phase2Runtime.ForwardSvc.ResolveInboundEntry)
 
 	// 静默模式中间件
 	silentModeManager := handler.NewSilentModeManager(repo, tokenStore)
@@ -579,6 +591,7 @@ var reservedFrontendRoutes = map[string]bool{
 	"mesh":           true,
 	"mcp-center":     true,
 	"branding":       true,
+	"tg-bot-invites": true,
 }
 
 // isAlphanumeric checks if a string contains only alphanumeric characters

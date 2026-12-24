@@ -400,6 +400,14 @@ func (s *Service) BindUserPackage(ctx context.Context, req BindUserPackageReques
 	}
 	resetAt := NextCycleResetAt(now, pkg.ResetMode, pkg.ResetDay)
 
+	subShortCode := strings.TrimSpace(req.SubShortCode)
+	if subShortCode == "" {
+		code, cerr := generateCodeString("", 10)
+		if cerr != nil {
+			return UserPackage{}, cerr
+		}
+		subShortCode = strings.ToLower(code)
+	}
 	up := UserPackage{
 		Username:          username,
 		PackageID:         pkg.ID,
@@ -411,7 +419,7 @@ func (s *Service) BindUserPackage(ctx context.Context, req BindUserPackageReques
 		SpeedOverrideMbps: speedOverride,
 		DeviceOverride:    deviceOverride,
 		OnlineIPOverride:  onlineIPOverride,
-		SubShortCode:      strings.TrimSpace(req.SubShortCode),
+		SubShortCode:      subShortCode,
 		StartedAt:         now,
 		ExpiresAt:         expPtr,
 		CycleResetAt:      resetAt,

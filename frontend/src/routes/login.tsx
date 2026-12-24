@@ -52,10 +52,46 @@ type SetupFormValues = {
 }
 
 function LoginPage() {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const { auth } = useAuthStore()
+  const qrExchangeStartedRef = useRef(false)
+  const [qrExchanging, setQrExchanging] = useState(() => {
+    if (typeof window === 'undefined') return false
+    return Boolean(new URLSearchParams(window.location.search).get('qr_token')?.trim())
+  })
   const [unlocked, setUnlocked] = useState(() => {
     if (typeof window === 'undefined') return false
     return new URLSearchParams(window.location.search).get('unlock') === '1'
   })
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || qrExchangeStartedRef.current) return
+    const params = new URLSearchParams(window.location.search)
+    const qrToken = params.get('qr_token')?.trim()
+    if (!qrToken) return
+    qrExchangeStartedRef.current = true
+    setQrExchanging(true)
+
+    const clearQRTokenFromURL = () => {
+      const url = new URL(window.location.href)
+      url.searchParams.delete('qr_token')
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    }
+
+    api
+      .post('/api/login/qr', { qr_token: qrToken, token: qrToken })
+      .then((response) => {
+        clearQRTokenFromURL()
+        handleLoginSuccess(response.data as LoginResponse, auth, queryClient, navigate)
+      })
+      .catch((error) => {
+        clearQRTokenFromURL()
+        setQrExchanging(false)
+        handleServerError(error)
+        toast.error('扫码登录令牌无效或已过期')
+      })
+  }, [auth, navigate, queryClient])
 
   // Check if initial setup is needed
   const { data: setupStatus, isLoading: isCheckingSetup } = useQuery({
@@ -67,6 +103,19 @@ function LoginPage() {
     staleTime: Infinity,
   })
   const { data: probeMode } = useProbeModeQuery()
+
+  if (qrExchanging) {
+    return (
+      <div className='login-pixel-bg flex min-h-svh items-center justify-center'>
+        <Card className='w-full max-w-sm'>
+          <CardHeader className='space-y-2 text-center'>
+            <CardTitle>扫码登录中...</CardTitle>
+            <CardDescription>正在验证一次性登录令牌</CardDescription>
+          </CardHeader>
+        </Card>
+      </div>
+    )
+  }
 
   if (isCheckingSetup) {
     return (
