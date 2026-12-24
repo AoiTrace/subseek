@@ -1,0 +1,1162 @@
+package forward
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Store implements parameterized SQLite persistence for internal/forward.
+type Store struct {
+	db *sql.DB
+}
+
+// NewStore wraps an initialized SQLite *sql.DB.
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+func isNoSuchTable(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "no such table")
+}
+
+// --- Chains ---
+
+func scanChain(scanner interface{ Scan(dest ...any) error }) (ChainRecord, error) {
+	var (
+		c            ChainRecord
+		nodesJSON    string
+		edgesJSON    string
+		hopsJSON     string
+		dnsVerified  sql.NullString
+		uoa, sticky  int
+		allowSelf    int
+		enabled      int
+		lastSynced   sql.NullString
+		created, upd string
+	)
+	err := scanner.Scan(
+		&c.ID, &c.Name, &c.Mode, &c.Description,
+		&nodesJSON, &edgesJSON, &hopsJSON,
+		&c.EntryDomain, &c.DNSProvider, &c.DNSConfigEnc, &c.DNSRecordID, &dnsVerified,
+		&c.EnginePreference, &c.RealIPMode, &uoa, &sticky, &c.StickyTTLSec,
+		&allowSelf, &enabled, &c.Status, &c.LastSyncError, &lastSynced, &c.ConfigVersion,
+		&created, &upd,
+	)
+	if err != nil {
+		return ChainRecord{}, err
+	}
+	_ = json.Unmarshal([]byte(nodesJSON), &c.Nodes)
+	_ = json.Unmarshal([]byte(edgesJSON), &c.Edges)
+	_ = json.Unmarshal([]byte(hopsJSON), &c.CompiledHops)
+	if c.Nodes == nil {
+		c.Nodes = []CanvasNode{}
+	}
+	if c.Edges == nil {
+		c.Edges = []CanvasEdge{}
+	}
+	if c.CompiledHops == nil {
+		c.CompiledHops = []CompiledHop{}
+	}
+	c.DNSConfigured = strings.TrimSpace(c.DNSConfigEnc) != ""
+	c.DNSLastVerifiedAt = parseSQLiteTimePtr(dnsVerified)
+	c.UOAEnabled = uoa != 0
+	c.StickyIP = sticky != 0
+	c.AllowUserSelfForward = allowSelf != 0
+	c.Enabled = enabled != 0
+	c.LastSyncedAt = parseSQLiteTimePtr(lastSynced)
+	c.CreatedAt = parseSQLiteTime(created)
+	c.UpdatedAt = parseSQLiteTime(upd)
+	return c, nil
+}
+
+const chainSelectCols = `
+	id, name, mode, description,
+	nodes_json, edges_json, compiled_hops_json,
+	entry_domain, dns_provider, dns_config_enc, dns_record_id, dns_last_verified_at,
+	engine_preference, real_ip_mode, uoa_enabled, sticky_ip, sticky_ttl_sec,
+	allow_user_self_forward, enabled, status, last_sync_error, last_synced_at, config_version,
+	created_at, updated_at`
+
+func (s *Store) ListChains(ctx context.Context) ([]ChainRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains ORDER BY updated_at DESC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ChainRecord, 0)
+	for rows.Next() {
+		c, err := scanChain(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAuthorizedSelfForwardChains(ctx context.Context) ([]ChainRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE allow_user_self_forward = 1 AND enabled = 1 ORDER BY name ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ChainRecord, 0)
+	for rows.Next() {
+		c, err := scanChain(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetChain(ctx context.Context, id string) (*ChainRecord, error) {
+	c, err := scanChain(s.db.QueryRowContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *Store) DeleteChain(ctx context.Context, id string) ([]int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	serverSet := make(map[int64]struct{})
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM forward_rules WHERE chain_id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err == nil && sid > 0 {
+			serverSet[sid] = struct{}{}
+		}
+	}
+	rows.Close()
+
+	tRows, err := tx.QueryContext(ctx, `SELECT entry_server_id, landing_server_id FROM forward_tunnels WHERE chain_id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	for tRows.Next() {
+		var es, ls int64
+		if err := tRows.Scan(&es, &ls); err == nil {
+			if es > 0 {
+				serverSet[es] = struct{}{}
+			}
+			if ls > 0 {
+				serverSet[ls] = struct{}{}
+			}
+		}
+	}
+	tRows.Close()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_rules WHERE chain_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_tunnels WHERE chain_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_link_tests WHERE chain_id = ?`, id); err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM forward_chains WHERE id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	out := make([]int64, 0, len(serverSet))
+	for sid := range serverSet {
+		out = append(out, sid)
+	}
+	return out, nil
+}
+
+// SaveChainArtifacts atomically upserts a chain and replaces its compiled (non-user-owned) rules and tunnels,
+// preserving historical traffic counters on matching rule IDs.
+func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules []RuleRecord, tunnels []TunnelRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	now := formatSQLiteTime(time.Now().UTC())
+	nodesJSON, err := json.Marshal(chain.Nodes)
+	if err != nil {
+		return err
+	}
+	edgesJSON, err := json.Marshal(chain.Edges)
+	if err != nil {
+		return err
+	}
+	hopsJSON, err := json.Marshal(chain.CompiledHops)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO forward_chains (
+			id, name, mode, description,
+			nodes_json, edges_json, compiled_hops_json,
+			entry_domain, dns_provider, dns_config_enc, dns_record_id, dns_last_verified_at,
+			engine_preference, real_ip_mode, uoa_enabled, sticky_ip, sticky_ttl_sec,
+			allow_user_self_forward, enabled, status, last_sync_error, last_synced_at, config_version,
+			created_at, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			mode = excluded.mode,
+			description = excluded.description,
+			nodes_json = excluded.nodes_json,
+			edges_json = excluded.edges_json,
+			compiled_hops_json = excluded.compiled_hops_json,
+			entry_domain = excluded.entry_domain,
+			engine_preference = excluded.engine_preference,
+			real_ip_mode = excluded.real_ip_mode,
+			uoa_enabled = excluded.uoa_enabled,
+			sticky_ip = excluded.sticky_ip,
+			sticky_ttl_sec = excluded.sticky_ttl_sec,
+			allow_user_self_forward = excluded.allow_user_self_forward,
+			enabled = excluded.enabled,
+			status = excluded.status,
+			config_version = excluded.config_version,
+			updated_at = excluded.updated_at`,
+		chain.ID, chain.Name, chain.Mode, chain.Description,
+		string(nodesJSON), string(edgesJSON), string(hopsJSON),
+		chain.EntryDomain, defaultStr(chain.DNSProvider, DNSProviderManual), chain.DNSConfigEnc, chain.DNSRecordID, formatNullableSQLiteTime(chain.DNSLastVerifiedAt),
+		defaultStr(chain.EnginePreference, EngineAuto), defaultStr(chain.RealIPMode, RealIPNone), boolToInt(chain.UOAEnabled), boolToInt(chain.StickyIP), defaultInt(chain.StickyTTLSec, 300),
+		boolToInt(chain.AllowUserSelfForward), boolToInt(chain.Enabled), defaultStr(chain.Status, StatusDraft), chain.LastSyncError, formatNullableSQLiteTime(chain.LastSyncedAt), chain.ConfigVersion,
+		now, now,
+	)
+	if err != nil {
+		return err
+	}
+
+	// Preserve traffic counters for existing compiled rules belonging to this chain.
+	type trafficCarry struct {
+		up, down, billed int64
+		conns            int
+	}
+	prevTraffic := make(map[string]trafficCarry)
+	rRows, err := tx.QueryContext(ctx, `SELECT id, traffic_up, traffic_down, billed_bytes, active_conns FROM forward_rules WHERE chain_id = ? AND owner_username = ''`, chain.ID)
+	if err != nil {
+		return err
+	}
+	for rRows.Next() {
+		var rid string
+		var tc trafficCarry
+		if err := rRows.Scan(&rid, &tc.up, &tc.down, &tc.billed, &tc.conns); err == nil {
+			prevTraffic[rid] = tc
+		}
+	}
+	rRows.Close()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_rules WHERE chain_id = ? AND owner_username = ''`, chain.ID); err != nil {
+		return err
+	}
+	for _, r := range rules {
+		if tc, ok := prevTraffic[r.ID]; ok {
+			r.TrafficUp = tc.up
+			r.TrafficDown = tc.down
+			r.BilledBytes = tc.billed
+			r.ActiveConns = tc.conns
+		}
+		if err := insertRuleTx(ctx, tx, r, now); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_tunnels WHERE chain_id = ?`, chain.ID); err != nil {
+		return err
+	}
+	for _, t := range tunnels {
+		allowedJSON, _ := json.Marshal(t.AllowedTargets)
+		bindJSON, _ := json.Marshal(t.BindForwards)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO forward_tunnels (
+				id, chain_id, name, entry_server_id, landing_server_id, entry_host, listen_addr, listen_port,
+				token_hash, token_prefix, token_enc, enable_socks5_exit, local_socks5_addr,
+				allowed_targets_json, bind_forwards_json, status, enabled, last_sync_error, created_at, updated_at
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.ID, chain.ID, t.Name, t.EntryServerID, t.LandingServerID, t.EntryHost, defaultStr(t.ListenAddr, "0.0.0.0"), t.ListenPort,
+			t.TokenHash, t.TokenPrefix, t.TokenEnc, boolToInt(t.EnableSocks5Exit), defaultStr(t.LocalSocks5Addr, "127.0.0.1:1080"),
+			string(allowedJSON), string(bindJSON), defaultStr(t.Status, "pending"), boolToInt(t.Enabled), t.LastSyncError, now, now,
+		); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) UpdateChainDNS(ctx context.Context, chainID, domain, provider, cfgEnc, recordID string, verifiedAt *time.Time) error {
+	now := formatSQLiteTime(time.Now().UTC())
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE forward_chains
+		SET entry_domain = ?, dns_provider = ?, dns_config_enc = ?, dns_record_id = ?, dns_last_verified_at = ?, updated_at = ?
+		WHERE id = ?`,
+		domain, defaultStr(provider, DNSProviderManual), cfgEnc, recordID, formatNullableSQLiteTime(verifiedAt), now, chainID,
+	)
+	return err
+}
+
+func (s *Store) UpdateChainSyncStatus(ctx context.Context, chainID, status, lastErr string, version int64, syncedAt *time.Time) error {
+	now := formatSQLiteTime(time.Now().UTC())
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE forward_chains
+		SET status = ?, last_sync_error = ?, config_version = ?, last_synced_at = COALESCE(?, last_synced_at), updated_at = ?
+		WHERE id = ?`,
+		status, lastErr, version, formatNullableSQLiteTime(syncedAt), now, chainID,
+	)
+	return err
+}
+
+// --- Rules ---
+
+func insertRuleTx(ctx context.Context, tx *sql.Tx, r RuleRecord, now string) error {
+	targets := r.Targets
+	if len(targets) == 0 && r.TargetHost != "" {
+		targets = []string{r.TargetHost}
+	}
+	targetsJSON, _ := json.Marshal(targets)
+	var chainID any
+	if strings.TrimSpace(r.ChainID) != "" {
+		chainID = r.ChainID
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO forward_rules (
+			id, chain_id, hop_index, server_id, owner_username, user_package_id,
+			listen_addr, listen_port, port_end, target_host, targets_json, target_port, target_port_end,
+			protocol, speed_limit_bps, max_conns, proxy_protocol, accept_proxy_protocol,
+			real_ip_mode, uoa_enabled, sticky_ip, sticky_ttl_sec, tunnel_id,
+			traffic_up, traffic_down, billed_bytes, active_conns, enabled, status_reason, remark,
+			created_at, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, chainID, r.HopIndex, r.ServerID, r.OwnerUsername, r.UserPackageID,
+		defaultStr(r.ListenAddr, "0.0.0.0"), r.ListenPort, r.PortEnd, r.TargetHost, string(targetsJSON), r.TargetPort, r.TargetPortEnd,
+		defaultStr(r.Protocol, ProtoBoth), r.SpeedLimitBps, r.MaxConns, r.ProxyProtocol, boolToInt(r.AcceptProxyProtocol),
+		defaultStr(r.RealIPMode, RealIPNone), boolToInt(r.UOAEnabled), boolToInt(r.StickyIP), defaultInt(r.StickyTTLSec, 300), r.TunnelID,
+		r.TrafficUp, r.TrafficDown, r.BilledBytes, r.ActiveConns, boolToInt(r.Enabled), r.StatusReason, r.Remark,
+		now, now,
+	)
+	return err
+}
+
+func scanRule(scanner interface{ Scan(dest ...any) error }) (RuleRecord, error) {
+	var (
+		r                  RuleRecord
+		chainID            sql.NullString
+		targetsJSON        string
+		acceptPP, uoa, stk int
+		enabled            int
+		created, upd       string
+	)
+	err := scanner.Scan(
+		&r.ID, &chainID, &r.HopIndex, &r.ServerID, &r.OwnerUsername, &r.UserPackageID,
+		&r.ListenAddr, &r.ListenPort, &r.PortEnd, &r.TargetHost, &targetsJSON, &r.TargetPort, &r.TargetPortEnd,
+		&r.Protocol, &r.SpeedLimitBps, &r.MaxConns, &r.ProxyProtocol, &acceptPP,
+		&r.RealIPMode, &uoa, &stk, &r.StickyTTLSec, &r.TunnelID,
+		&r.TrafficUp, &r.TrafficDown, &r.BilledBytes, &r.ActiveConns, &enabled, &r.StatusReason, &r.Remark,
+		&created, &upd,
+	)
+	if err != nil {
+		return RuleRecord{}, err
+	}
+	r.ChainID = chainID.String
+	_ = json.Unmarshal([]byte(targetsJSON), &r.Targets)
+	if len(r.Targets) == 0 && r.TargetHost != "" {
+		r.Targets = []string{r.TargetHost}
+	}
+	r.AcceptProxyProtocol = acceptPP != 0
+	r.UOAEnabled = uoa != 0
+	r.StickyIP = stk != 0
+	r.Enabled = enabled != 0
+	r.CreatedAt = parseSQLiteTime(created)
+	r.UpdatedAt = parseSQLiteTime(upd)
+	return r, nil
+}
+
+const ruleSelectCols = `
+	id, chain_id, hop_index, server_id, owner_username, user_package_id,
+	listen_addr, listen_port, port_end, target_host, targets_json, target_port, target_port_end,
+	protocol, speed_limit_bps, max_conns, proxy_protocol, accept_proxy_protocol,
+	real_ip_mode, uoa_enabled, sticky_ip, sticky_ttl_sec, tunnel_id,
+	traffic_up, traffic_down, billed_bytes, active_conns, enabled, status_reason, remark,
+	created_at, updated_at`
+
+func (s *Store) GetRule(ctx context.Context, id string) (*RuleRecord, error) {
+	r, err := scanRule(s.db.QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) ListRules(ctx context.Context, chainID, ownerUsername string, serverID int64) ([]RuleRecord, error) {
+	query := `SELECT ` + ruleSelectCols + ` FROM forward_rules WHERE 1=1`
+	args := make([]any, 0, 3)
+	if strings.TrimSpace(chainID) != "" {
+		query += ` AND chain_id = ?`
+		args = append(args, chainID)
+	}
+	if strings.TrimSpace(ownerUsername) != "" {
+		query += ` AND owner_username = ?`
+		args = append(args, ownerUsername)
+	}
+	if serverID > 0 {
+		query += ` AND server_id = ?`
+		args = append(args, serverID)
+	}
+	query += ` ORDER BY chain_id ASC, hop_index ASC, listen_port ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RuleRecord, 0)
+	for rows.Next() {
+		r, err := scanRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([]RuleRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+ruleSelectCols+`
+		FROM forward_rules
+		WHERE server_id = ? AND enabled = 1
+		ORDER BY hop_index ASC, listen_port ASC, id ASC`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RuleRecord, 0)
+	for rows.Next() {
+		r, err := scanRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateRule(ctx context.Context, r RuleRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := insertRuleTx(ctx, tx, r, formatSQLiteTime(time.Now().UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdateRule(ctx context.Context, r RuleRecord) error {
+	targets := r.Targets
+	if len(targets) == 0 && r.TargetHost != "" {
+		targets = []string{r.TargetHost}
+	}
+	targetsJSON, _ := json.Marshal(targets)
+	var chainID any
+	if strings.TrimSpace(r.ChainID) != "" {
+		chainID = r.ChainID
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE forward_rules SET
+			chain_id = ?, server_id = ?, listen_addr = ?, listen_port = ?, port_end = ?,
+			target_host = ?, targets_json = ?, target_port = ?, target_port_end = ?,
+			protocol = ?, speed_limit_bps = ?, max_conns = ?,
+			proxy_protocol = ?, accept_proxy_protocol = ?, real_ip_mode = ?,
+			uoa_enabled = ?, sticky_ip = ?, sticky_ttl_sec = ?,
+			enabled = ?, status_reason = ?, remark = ?, updated_at = ?
+		WHERE id = ?`,
+		chainID, r.ServerID, defaultStr(r.ListenAddr, "0.0.0.0"), r.ListenPort, r.PortEnd,
+		r.TargetHost, string(targetsJSON), r.TargetPort, r.TargetPortEnd,
+		defaultStr(r.Protocol, ProtoBoth), r.SpeedLimitBps, r.MaxConns,
+		r.ProxyProtocol, boolToInt(r.AcceptProxyProtocol), defaultStr(r.RealIPMode, RealIPNone),
+		boolToInt(r.UOAEnabled), boolToInt(r.StickyIP), defaultInt(r.StickyTTLSec, 300),
+		boolToInt(r.Enabled), r.StatusReason, r.Remark, formatSQLiteTime(time.Now().UTC()),
+		r.ID,
+	)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteRule(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM forward_rules WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CountUserRules(ctx context.Context, username string, userPackageID int64) (int, error) {
+	var cnt int
+	var err error
+	if userPackageID > 0 {
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ?`, username, userPackageID).Scan(&cnt)
+	} else {
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ?`, username).Scan(&cnt)
+	}
+	return cnt, err
+}
+
+func (s *Store) ApplyForwardDelta(ctx context.Context, d ForwardDelta, billedBytes int64) (*RuleRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE forward_rules
+		SET traffic_up = traffic_up + ?,
+		    traffic_down = traffic_down + ?,
+		    billed_bytes = billed_bytes + ?,
+		    active_conns = ?,
+		    updated_at = ?
+		WHERE id = ?`,
+		d.UpBytes, d.DownBytes, billedBytes, d.ActiveConns, formatSQLiteTime(time.Now().UTC()), d.RuleID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	rule, err := scanRule(tx.QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, d.RuleID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &rule, nil
+}
+
+func (s *Store) DisableRulesByUserPackage(ctx context.Context, userPackageID int64, reason string) ([]int64, int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM forward_rules WHERE user_package_id = ? AND enabled = 1`, userPackageID)
+	if err != nil {
+		return nil, 0, err
+	}
+	var servers []int64
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err == nil && sid > 0 {
+			servers = append(servers, sid)
+		}
+	}
+	rows.Close()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE forward_rules
+		SET enabled = 0, status_reason = ?, updated_at = ?
+		WHERE user_package_id = ? AND enabled = 1`,
+		reason, formatSQLiteTime(time.Now().UTC()), userPackageID,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	aff, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return servers, int(aff), nil
+}
+
+// --- Tunnels ---
+
+func scanTunnel(scanner interface{ Scan(dest ...any) error }) (TunnelRecord, error) {
+	var (
+		t            TunnelRecord
+		socks5, en   int
+		allowedJSON  string
+		bindJSON     string
+		created, upd string
+	)
+	err := scanner.Scan(
+		&t.ID, &t.ChainID, &t.Name, &t.EntryServerID, &t.LandingServerID, &t.EntryHost, &t.ListenAddr, &t.ListenPort,
+		&t.TokenHash, &t.TokenPrefix, &t.TokenEnc, &socks5, &t.LocalSocks5Addr,
+		&allowedJSON, &bindJSON, &t.Status, &en, &t.LastSyncError, &created, &upd,
+	)
+	if err != nil {
+		return TunnelRecord{}, err
+	}
+	t.EnableSocks5Exit = socks5 != 0
+	t.Enabled = en != 0
+	_ = json.Unmarshal([]byte(allowedJSON), &t.AllowedTargets)
+	_ = json.Unmarshal([]byte(bindJSON), &t.BindForwards)
+	if t.AllowedTargets == nil {
+		t.AllowedTargets = []string{"*"}
+	}
+	if t.BindForwards == nil {
+		t.BindForwards = []AgentTunnelBindRule{}
+	}
+	t.CreatedAt = parseSQLiteTime(created)
+	t.UpdatedAt = parseSQLiteTime(upd)
+	return t, nil
+}
+
+const tunnelSelectCols = `
+	id, chain_id, name, entry_server_id, landing_server_id, entry_host, listen_addr, listen_port,
+	token_hash, token_prefix, token_enc, enable_socks5_exit, local_socks5_addr,
+	allowed_targets_json, bind_forwards_json, status, enabled, last_sync_error, created_at, updated_at`
+
+func (s *Store) ListTunnels(ctx context.Context, chainID string) ([]TunnelRecord, error) {
+	query := `SELECT ` + tunnelSelectCols + ` FROM forward_tunnels`
+	var args []any
+	if strings.TrimSpace(chainID) != "" {
+		query += ` WHERE chain_id = ?`
+		args = append(args, chainID)
+	}
+	query += ` ORDER BY created_at DESC, id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TunnelRecord, 0)
+	for rows.Next() {
+		t, err := scanTunnel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListTunnelsByServer(ctx context.Context, serverID int64) ([]TunnelRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+tunnelSelectCols+`
+		FROM forward_tunnels
+		WHERE (entry_server_id = ? OR landing_server_id = ?) AND enabled = 1
+		ORDER BY id ASC`, serverID, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TunnelRecord, 0)
+	for rows.Next() {
+		t, err := scanTunnel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateTunnelStatus(ctx context.Context, tunnelID, status, errMsg string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE forward_tunnels SET status = ?, last_sync_error = ?, updated_at = ? WHERE id = ?`,
+		status, errMsg, formatSQLiteTime(time.Now().UTC()), tunnelID,
+	)
+	return err
+}
+
+// --- Link tests ---
+
+func (s *Store) InsertLinkTest(ctx context.Context, rec LinkTestRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO forward_link_tests (
+			chain_id, test_type, hop_id, source_server_id, target_server_id, target_host, target_port,
+			protocol, ok, min_ms, avg_ms, p50_ms, p95_ms, jitter_ms, loss_pct,
+			mbps_up, mbps_down, bytes_transferred, retransmits, rtt_ms, engine, error_msg, summary_json, created_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rec.ChainID, rec.TestType, rec.HopID, rec.SourceServerID, rec.TargetServerID, rec.TargetHost, rec.TargetPort,
+		defaultStr(rec.Protocol, ProtoTCP), boolToInt(rec.OK), rec.MinMs, rec.AvgMs, rec.P50Ms, rec.P95Ms, rec.JitterMs, rec.LossPct,
+		rec.MbpsUp, rec.MbpsDown, rec.BytesTransferred, rec.Retransmits, rec.RTTMs, rec.Engine, rec.ErrorMsg, defaultStr(rec.SummaryJSON, "{}"), formatSQLiteTime(time.Now().UTC()),
+	)
+	return err
+}
+
+func (s *Store) ListLinkTests(ctx context.Context, chainID string, limit int) ([]LinkTestRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, chain_id, test_type, hop_id, source_server_id, target_server_id, target_host, target_port,
+		       protocol, ok, min_ms, avg_ms, p50_ms, p95_ms, jitter_ms, loss_pct,
+		       mbps_up, mbps_down, bytes_transferred, retransmits, rtt_ms, engine, error_msg, summary_json, created_at
+		FROM forward_link_tests
+		WHERE chain_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?`, chainID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]LinkTestRecord, 0)
+	for rows.Next() {
+		var r LinkTestRecord
+		var okInt int
+		var created string
+		if err := rows.Scan(
+			&r.ID, &r.ChainID, &r.TestType, &r.HopID, &r.SourceServerID, &r.TargetServerID, &r.TargetHost, &r.TargetPort,
+			&r.Protocol, &okInt, &r.MinMs, &r.AvgMs, &r.P50Ms, &r.P95Ms, &r.JitterMs, &r.LossPct,
+			&r.MbpsUp, &r.MbpsDown, &r.BytesTransferred, &r.Retransmits, &r.RTTMs, &r.Engine, &r.ErrorMsg, &r.SummaryJSON, &created,
+		); err != nil {
+			return nil, err
+		}
+		r.OK = okInt != 0
+		r.CreatedAt = parseSQLiteTime(created)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Cross-table read helpers (servers, xray_inbounds, port intervals) ---
+
+func (s *Store) ListServersMeta(ctx context.Context) ([]ServerMeta, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, host, role, status, region FROM servers ORDER BY sort_order ASC, id ASC`)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []ServerMeta{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ServerMeta, 0)
+	for rows.Next() {
+		var m ServerMeta
+		if err := rows.Scan(&m.ID, &m.Name, &m.Host, &m.Role, &m.Status, &m.Region); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListInboundsMeta(ctx context.Context, serverID int64) ([]InboundMeta, error) {
+	query := `SELECT id, server_id, tag, remark, protocol, listen, port, port_range, enabled FROM xray_inbounds`
+	var args []any
+	if serverID > 0 {
+		query += ` WHERE server_id = ?`
+		args = append(args, serverID)
+	}
+	query += ` ORDER BY server_id ASC, port ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []InboundMeta{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]InboundMeta, 0)
+	for rows.Next() {
+		var m InboundMeta
+		var en int
+		if err := rows.Scan(&m.ID, &m.ServerID, &m.Tag, &m.Remark, &m.Protocol, &m.Listen, &m.Port, &m.PortRange, &en); err != nil {
+			return nil, err
+		}
+		m.Enabled = en != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+type OccupiedPortRange struct {
+	Start    int
+	End      int
+	Protocol string
+	Source   string // rule:<id> | inbound:<tag> | tunnel:<id>
+}
+
+// ListOccupiedPorts returns all occupied listen port intervals on a server across forward_rules,
+// xray_inbounds, and forward_tunnels (excluding rules/tunnels belonging to excludeChainID or excludeRuleID).
+func (s *Store) ListOccupiedPorts(ctx context.Context, serverID int64, excludeChainID, excludeRuleID string) ([]OccupiedPortRange, error) {
+	out := make([]OccupiedPortRange, 0)
+
+	// 1. Existing forward rules on this server
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, COALESCE(chain_id,''), listen_port, port_end, protocol, owner_username
+		FROM forward_rules
+		WHERE server_id = ? AND enabled = 1`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id, cid, proto, owner string
+		var start, end int
+		if err := rows.Scan(&id, &cid, &start, &end, &proto, &owner); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if excludeRuleID != "" && id == excludeRuleID {
+			continue
+		}
+		if excludeChainID != "" && cid == excludeChainID && owner == "" {
+			continue
+		}
+		if end <= 0 {
+			end = start
+		}
+		out = append(out, OccupiedPortRange{Start: start, End: end, Protocol: proto, Source: "rule:" + id})
+	}
+	rows.Close()
+
+	// 2. Existing xray_inbounds on this server
+	inbounds, err := s.ListInboundsMeta(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	for _, inb := range inbounds {
+		if !inb.Enabled {
+			continue
+		}
+		if inb.Port > 0 {
+			out = append(out, OccupiedPortRange{Start: inb.Port, End: inb.Port, Protocol: ProtoBoth, Source: "inbound:" + inb.Tag})
+		}
+		for _, rng := range parsePortRangeList(inb.PortRange) {
+			out = append(out, OccupiedPortRange{Start: rng[0], End: rng[1], Protocol: ProtoBoth, Source: "inbound:" + inb.Tag})
+		}
+	}
+
+	// 3. Existing tunnel listener ports on this entry server
+	tRows, err := s.db.QueryContext(ctx, `
+		SELECT id, COALESCE(chain_id,''), listen_port
+		FROM forward_tunnels
+		WHERE entry_server_id = ? AND enabled = 1`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	for tRows.Next() {
+		var id, cid string
+		var port int
+		if err := tRows.Scan(&id, &cid, &port); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		if excludeChainID != "" && cid == excludeChainID {
+			continue
+		}
+		if port > 0 {
+			out = append(out, OccupiedPortRange{Start: port, End: port, Protocol: ProtoBoth, Source: "tunnel:" + id})
+		}
+	}
+	tRows.Close()
+
+	return out, nil
+}
+
+func parsePortRangeList(spec string) [][2]int {
+	if strings.TrimSpace(spec) == "" {
+		return nil
+	}
+	var out [][2]int
+	for _, part := range strings.Split(spec, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if dash := strings.IndexByte(p, '-'); dash > 0 {
+			a, err1 := strconv.Atoi(strings.TrimSpace(p[:dash]))
+			b, err2 := strconv.Atoi(strings.TrimSpace(p[dash+1:]))
+			if err1 == nil && err2 == nil && a > 0 && b >= a && b <= 65535 {
+				out = append(out, [2]int{a, b})
+			}
+		} else if a, err := strconv.Atoi(p); err == nil && a > 0 && a <= 65535 {
+			out = append(out, [2]int{a, a})
+		}
+	}
+	return out
+}
+
+// AllocateFreePort finds the first unused port block of given span on serverID.
+func (s *Store) AllocateFreePort(ctx context.Context, serverID int64, span int, proto string, startFrom, endAt int, extraOccupied []OccupiedPortRange) (int, error) {
+	if span < 1 {
+		span = 1
+	}
+	if startFrom <= 0 {
+		startFrom = DefaultAllocPortStart
+	}
+	if endAt <= 0 {
+		endAt = DefaultAllocPortEnd
+	}
+	occ, err := s.ListOccupiedPorts(ctx, serverID, "", "")
+	if err != nil {
+		return 0, err
+	}
+	occ = append(occ, extraOccupied...)
+	for candidate := startFrom; candidate+span-1 <= endAt; candidate++ {
+		candEnd := candidate + span - 1
+		conflict := false
+		for _, o := range occ {
+			if protocolsOverlap(proto, o.Protocol) && rangesOverlap(candidate, candEnd, o.Start, o.End) {
+				conflict = true
+				candidate = o.End // skip ahead past conflicting interval
+				break
+			}
+		}
+		if !conflict {
+			return candidate, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: no free port range of size %d available on server %d", ErrConflict, span, serverID)
+}
+
+// --- Built-in SQL PackageQuotaReader & BillingDeductor ---
+
+// SQLPackageQuotaReader queries user_packages joined with packages directly in SQLite.
+type SQLPackageQuotaReader struct {
+	store *Store
+	nowFn func() time.Time
+}
+
+func NewSQLPackageQuotaReader(store *Store) *SQLPackageQuotaReader {
+	return &SQLPackageQuotaReader{
+		store: store,
+		nowFn: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, username string) ([]UserForwardPackageQuota, error) {
+	rows, err := q.store.db.QueryContext(ctx, `
+		SELECT up.id, up.package_id, p.name, up.label, up.status,
+		       p.allow_self_forward, p.max_forward_rules, p.forward_multiplier,
+		       p.speed_limit_mbps, up.speed_override_mbps,
+		       up.traffic_limit_bytes, p.traffic_limit_bytes, up.traffic_billed, up.expires_at
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		WHERE up.username = ?
+		ORDER BY up.id ASC`, username)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []UserForwardPackageQuota{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+
+	now := q.nowFn().UTC()
+	out := make([]UserForwardPackageQuota, 0)
+	for rows.Next() {
+		var (
+			item              UserForwardPackageQuota
+			allowSelf         int
+			pkgSpeed, ovSpeed float64
+			upLimit, pkgLimit int64
+			expRaw            sql.NullString
+		)
+		if err := rows.Scan(
+			&item.UserPackageID, &item.PackageID, &item.PackageName, &item.Label, &item.Status,
+			&allowSelf, &item.MaxForwardRules, &item.ForwardMultiplier,
+			&pkgSpeed, &ovSpeed, &upLimit, &pkgLimit, &item.TrafficBilled, &expRaw,
+		); err != nil {
+			return nil, err
+		}
+		item.AllowSelfForward = allowSelf != 0
+		item.ForwardMultiplier = clampMultiplier(item.ForwardMultiplier)
+		if ovSpeed >= 0 {
+			item.SpeedLimitMbps = ovSpeed
+		} else {
+			item.SpeedLimitMbps = pkgSpeed
+		}
+		if upLimit > 0 {
+			item.TrafficLimitBytes = upLimit
+		} else {
+			item.TrafficLimitBytes = pkgLimit
+		}
+		item.ExpiresAt = parseSQLiteTimePtr(expRaw)
+		if item.Status == "active" && item.ExpiresAt != nil && !item.ExpiresAt.After(now) {
+			item.Status = "expired"
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		cnt, err := q.store.CountUserRules(ctx, username, out[i].UserPackageID)
+		if err == nil {
+			out[i].UsedForwardRules = cnt
+		}
+	}
+	return out, nil
+}
+
+// SQLBillingDeductor atomically updates user_packages traffic and detects quota exhaustion / expiry.
+type SQLBillingDeductor struct {
+	store *Store
+	nowFn func() time.Time
+}
+
+func NewSQLBillingDeductor(store *Store) *SQLBillingDeductor {
+	return &SQLBillingDeductor{
+		store: store,
+		nowFn: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (b *SQLBillingDeductor) GetForwardMultiplier(ctx context.Context, userPackageID int64) (float64, error) {
+	if userPackageID <= 0 {
+		return 1.0, nil
+	}
+	var mult float64
+	err := b.store.db.QueryRowContext(ctx, `
+		SELECT p.forward_multiplier
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		WHERE up.id = ?`, userPackageID).Scan(&mult)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isNoSuchTable(err) {
+			return 1.0, nil
+		}
+		return 1.0, err
+	}
+	return clampMultiplier(mult), nil
+}
+
+func (b *SQLBillingDeductor) DeductForwardTraffic(ctx context.Context, req ForwardBillingDeduction) (ForwardBillingResult, error) {
+	if req.UserPackageID <= 0 {
+		return ForwardBillingResult{}, nil
+	}
+	tx, err := b.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ForwardBillingResult{}, err
+	}
+	defer tx.Rollback()
+
+	var (
+		status            string
+		upLimit, pkgLimit int64
+		usedUp, usedDown  int64
+		billed            int64
+		expRaw            sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT up.status, up.traffic_limit_bytes, p.traffic_limit_bytes,
+		       up.traffic_used_up, up.traffic_used_down, up.traffic_billed, up.expires_at
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		WHERE up.id = ?`, req.UserPackageID).Scan(
+		&status, &upLimit, &pkgLimit, &usedUp, &usedDown, &billed, &expRaw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isNoSuchTable(err) {
+			return ForwardBillingResult{}, nil
+		}
+		return ForwardBillingResult{}, err
+	}
+
+	now := b.nowFn().UTC()
+	exp := parseSQLiteTimePtr(expRaw)
+	effLimit := upLimit
+	if effLimit <= 0 {
+		effLimit = pkgLimit
+	}
+
+	newUp := usedUp + req.UpBytes
+	newDown := usedDown + req.DownBytes
+	newBilled := billed + req.BilledBytes
+	res := ForwardBillingResult{}
+	newStatus := status
+	if exp != nil && !exp.After(now) {
+		newStatus = "expired"
+		res.Expired = true
+		res.Reason = "package_expired"
+	} else if effLimit > 0 && newBilled >= effLimit {
+		newStatus = "exhausted"
+		res.Exhausted = true
+		res.Reason = "quota_exhausted"
+	} else if status != "active" {
+		res.Reason = "package_" + status
+		if status == "expired" {
+			res.Expired = true
+		} else if status == "exhausted" {
+			res.Exhausted = true
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE user_packages
+		SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, updated_at = ?
+		WHERE id = ?`,
+		newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
+	); err != nil {
+		return ForwardBillingResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ForwardBillingResult{}, err
+	}
+	return res, nil
+}
+
+func clampMultiplier(m float64) float64 {
+	if m <= 0 {
+		return 1.0
+	}
+	if m < MinForwardMultiplier {
+		return MinForwardMultiplier
+	}
+	if m > MaxForwardMultiplier {
+		return MaxForwardMultiplier
+	}
+	return m
+}
+
+func defaultStr(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(v)
+}
+
+func defaultInt(v, fallback int) int {
+	if v <= 0 {
+		return fallback
+	}
+	return v
+}

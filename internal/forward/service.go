@@ -1,0 +1,1371 @@
+package forward
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Deps supplies external narrow-interface dependencies for the forward orchestration service.
+type Deps struct {
+	DB                  *sql.DB
+	Encryptor           Encryptor
+	Dispatcher          AgentDispatcher
+	Ledger              LedgerRecorder
+	QuotaReader         PackageQuotaReader
+	Billing             BillingDeductor
+	Resolver            DNSResolver
+	HTTPClient          *http.Client
+	CloudflareAPIBase   string
+	AllowPrivateTargets bool
+	BlockedLocalPorts   []int
+	Clock               func() time.Time
+}
+
+// Service manages forward chains (classic & canvas DAG), reverse tunnels, DNS bindings,
+// hop-by-hop probes & iperf3 tests, traffic attribution, and /my-forward user self-service.
+type Service struct {
+	store             *Store
+	enc               Encryptor
+	dispatcher        AgentDispatcher
+	ledger            LedgerRecorder
+	quotaReader       PackageQuotaReader
+	billing           BillingDeductor
+	resolver          DNSResolver
+	httpClient        *http.Client
+	cloudflareAPIBase string
+	ssrfPolicy        SSRFPolicy
+	nowFn             func() time.Time
+
+	versionCounter atomic.Int64
+
+	statusMu      sync.RWMutex
+	activeEngines map[int64]string // serverID -> nftables|iptables|relay
+}
+
+// NewService constructs a forward orchestration Service with zero background goroutines.
+func NewService(deps Deps) (*Service, error) {
+	if deps.DB == nil {
+		return nil, fmt.Errorf("%w: DB is required", ErrInvalidInput)
+	}
+	store := NewStore(deps.DB)
+	nowFn := deps.Clock
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	resolver := deps.Resolver
+	if resolver == nil {
+		resolver = stdDNSResolver{}
+	}
+	blockedPorts := make(map[int]struct{}, len(deps.BlockedLocalPorts))
+	for _, p := range deps.BlockedLocalPorts {
+		if p > 0 && p <= 65535 {
+			blockedPorts[p] = struct{}{}
+		}
+	}
+	quotaReader := deps.QuotaReader
+	if quotaReader == nil {
+		sr := NewSQLPackageQuotaReader(store)
+		sr.nowFn = nowFn
+		quotaReader = sr
+	}
+	billing := deps.Billing
+	if billing == nil {
+		sb := NewSQLBillingDeductor(store)
+		sb.nowFn = nowFn
+		billing = sb
+	}
+	httpClient := deps.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	s := &Service{
+		store:             store,
+		enc:               deps.Encryptor,
+		dispatcher:        deps.Dispatcher,
+		ledger:            deps.Ledger,
+		quotaReader:       quotaReader,
+		billing:           billing,
+		resolver:          resolver,
+		httpClient:        httpClient,
+		cloudflareAPIBase: deps.CloudflareAPIBase,
+		ssrfPolicy: SSRFPolicy{
+			AllowPrivateTargets: deps.AllowPrivateTargets,
+			BlockedLocalPorts:   blockedPorts,
+			Resolver:            resolver,
+		},
+		nowFn:         nowFn,
+		activeEngines: make(map[int64]string),
+	}
+	s.versionCounter.Store(nowFn().UnixMilli())
+	return s, nil
+}
+
+func (s *Service) now() time.Time {
+	return s.nowFn().UTC()
+}
+
+func (s *Service) nextVersion() int64 {
+	return s.versionCounter.Add(1)
+}
+
+// Store exposes the underlying SQLite store when direct inspection is needed.
+func (s *Service) Store() *Store {
+	return s.store
+}
+
+// HandleForwardStatus records the active forwarding engine reported by an agent via forward.status.
+func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
+	if serverID <= 0 || strings.TrimSpace(status.ActiveEngine) == "" {
+		return
+	}
+	s.statusMu.Lock()
+	s.activeEngines[serverID] = strings.TrimSpace(status.ActiveEngine)
+	s.statusMu.Unlock()
+}
+
+// HandleTunnelSyncResult updates persisted tunnel statuses from tunnel.sync_result frames.
+func (s *Service) HandleTunnelSyncResult(ctx context.Context, serverID int64, res AgentTunnelSyncResult) {
+	status := "connected"
+	errMsg := strings.TrimSpace(res.Error)
+	if !res.OK {
+		status = "error"
+	}
+	for _, tid := range res.ActiveServers {
+		_ = s.store.UpdateTunnelStatus(ctx, tid, "listening", "")
+	}
+	for _, tid := range res.ConnectedClients {
+		_ = s.store.UpdateTunnelStatus(ctx, tid, "connected", "")
+	}
+	if !res.OK && errMsg != "" {
+		if tunnels, err := s.store.ListTunnelsByServer(ctx, serverID); err == nil {
+			for _, t := range tunnels {
+				_ = s.store.UpdateTunnelStatus(ctx, t.ID, status, errMsg)
+			}
+		}
+	}
+}
+
+func (s *Service) getActiveEngine(serverID int64) string {
+	s.statusMu.RLock()
+	defer s.statusMu.RUnlock()
+	return s.activeEngines[serverID]
+}
+
+// GetResources returns server and xray_inbound metadata for classic & canvas UI builders.
+func (s *Service) GetResources(ctx context.Context) (*ChainResourcesResponse, error) {
+	servers, err := s.store.ListServersMeta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inbounds, err := s.store.ListInboundsMeta(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &ChainResourcesResponse{
+		Servers:  servers,
+		Inbounds: inbounds,
+	}, nil
+}
+
+func (s *Service) buildTopologyContext(ctx context.Context, chainID string) (TopologyContext, error) {
+	servers, err := s.store.ListServersMeta(ctx)
+	if err != nil {
+		return TopologyContext{}, err
+	}
+	inbounds, err := s.store.ListInboundsMeta(ctx, 0)
+	if err != nil {
+		return TopologyContext{}, err
+	}
+	srvMap := make(map[int64]ServerMeta, len(servers))
+	existingPorts := make(map[int64][]OccupiedPortRange, len(servers))
+	for _, srv := range servers {
+		srvMap[srv.ID] = srv
+		occ, oerr := s.store.ListOccupiedPorts(ctx, srv.ID, chainID, "")
+		if oerr != nil {
+			return TopologyContext{}, oerr
+		}
+		existingPorts[srv.ID] = occ
+	}
+	inbMap := make(map[int64]InboundMeta, len(inbounds))
+	for _, inb := range inbounds {
+		inbMap[inb.ID] = inb
+	}
+	existingTunnels := make(map[string]TunnelRecord)
+	if chainID != "" {
+		if ts, terr := s.store.ListTunnels(ctx, chainID); terr == nil {
+			for _, t := range ts {
+				existingTunnels[t.ID] = t
+			}
+		}
+	}
+	return TopologyContext{
+		ChainID:         chainID,
+		Servers:         srvMap,
+		Inbounds:        inbMap,
+		ExistingPorts:   existingPorts,
+		ExistingTunnels: existingTunnels,
+	}, nil
+}
+
+// ValidateChainRequest performs dry-run static topology validation without persisting changes.
+func (s *Service) ValidateChainRequest(ctx context.Context, chainID string, req ChainUpsertRequest) (TopologyValidationReport, error) {
+	tc, err := s.buildTopologyContext(ctx, chainID)
+	if err != nil {
+		return TopologyValidationReport{}, err
+	}
+	tc.ChainRealIPMode = req.RealIPMode
+	tc.ChainUOAEnabled = req.UOAEnabled
+	tc.ChainStickyIP = req.StickyIP
+	tc.ChainStickyTTL = req.StickyTTLSec
+
+	nodes, edges := req.Nodes, req.Edges
+	if strings.EqualFold(req.Mode, ModeClassic) && req.Classic != nil {
+		nodes, edges, err = BuildClassicTopology(*req.Classic, tc.Servers, tc.Inbounds)
+		if err != nil {
+			return TopologyValidationReport{
+				Valid:  false,
+				Errors: []TopologyIssue{{Severity: "error", Code: "CLASSIC_BUILD_FAILED", Message: err.Error()}},
+			}, nil
+		}
+	}
+	return ValidateCanvasTopology(nodes, edges, tc), nil
+}
+
+func (s *Service) prepareChainFromRequest(ctx context.Context, existing *ChainRecord, req ChainUpsertRequest) (
+	ChainRecord, TopologyValidationReport, []RuleRecord, []TunnelRecord, error,
+) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, fmt.Errorf("%w: name is required", ErrInvalidInput)
+	}
+	mode := strings.ToLower(strings.TrimSpace(defaultStr(req.Mode, ModeClassic)))
+	if mode != ModeClassic && mode != ModeCanvas {
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, fmt.Errorf("%w: invalid mode %q", ErrInvalidInput, mode)
+	}
+	enginePref := strings.ToLower(strings.TrimSpace(defaultStr(req.EnginePreference, EngineAuto)))
+	switch enginePref {
+	case EngineAuto, EngineNFTables, EngineIPTables, EngineRelay:
+	default:
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, fmt.Errorf("%w: invalid engine_preference %q", ErrInvalidInput, enginePref)
+	}
+	realIP := normalizeRealIPMode(req.RealIPMode)
+	if req.RealIPMode != "" && realIP == "" {
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, fmt.Errorf("%w: invalid real_ip_mode %q", ErrInvalidInput, req.RealIPMode)
+	}
+	if realIP == "" {
+		realIP = RealIPNone
+	}
+	if err := ValidateDomainSyntax(req.EntryDomain); err != nil {
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, err
+	}
+
+	chainID := "chain-" + uuid.NewString()[:8]
+	if existing != nil {
+		chainID = existing.ID
+	}
+
+	tc, err := s.buildTopologyContext(ctx, chainID)
+	if err != nil {
+		return ChainRecord{}, TopologyValidationReport{}, nil, nil, err
+	}
+
+	nodes, edges := req.Nodes, req.Edges
+	if mode == ModeClassic && req.Classic != nil {
+		nodes, edges, err = BuildClassicTopology(*req.Classic, tc.Servers, tc.Inbounds)
+		if err != nil {
+			return ChainRecord{}, TopologyValidationReport{}, nil, nil, err
+		}
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	} else if existing != nil {
+		enabled = existing.Enabled
+	}
+
+	chain := ChainRecord{
+		ID:                   chainID,
+		Name:                 name,
+		Mode:                 mode,
+		Description:          strings.TrimSpace(req.Description),
+		Nodes:                nodes,
+		Edges:                edges,
+		EntryDomain:          strings.TrimSuffix(strings.TrimSpace(req.EntryDomain), "."),
+		DNSProvider:          DNSProviderManual,
+		EnginePreference:     enginePref,
+		RealIPMode:           realIP,
+		UOAEnabled:           req.UOAEnabled,
+		StickyIP:             req.StickyIP,
+		StickyTTLSec:         defaultInt(req.StickyTTLSec, 300),
+		AllowUserSelfForward: req.AllowUserSelfForward,
+		Enabled:              enabled,
+		Status:               StatusActive,
+		ConfigVersion:        s.nextVersion(),
+	}
+	if existing != nil {
+		chain.DNSProvider = existing.DNSProvider
+		chain.DNSConfigEnc = existing.DNSConfigEnc
+		chain.DNSRecordID = existing.DNSRecordID
+		chain.DNSLastVerifiedAt = existing.DNSLastVerifiedAt
+		if req.EntryDomain == "" {
+			chain.EntryDomain = existing.EntryDomain
+		}
+	}
+	if !enabled {
+		chain.Status = StatusDisabled
+	}
+
+	report, rules, tunnels, _, _, cerr := CompileChainTopology(chain, tc, s.enc)
+	if cerr != nil {
+		return ChainRecord{}, report, nil, nil, cerr
+	}
+	chain.CompiledHops = report.CompiledHops
+	// Reflect auto-enabled UOA on chain record if compiler turned it on for cross-hop UDP.
+	for _, h := range report.CompiledHops {
+		if h.UOAEnabled {
+			chain.UOAEnabled = true
+			break
+		}
+	}
+	return chain, report, rules, tunnels, nil
+}
+
+// CreateChain validates, compiles, persists, and optionally syncs a new classic or canvas chain.
+func (s *Service) CreateChain(ctx context.Context, req ChainUpsertRequest) (*ChainRecord, TopologyValidationReport, error) {
+	chain, report, rules, tunnels, err := s.prepareChainFromRequest(ctx, nil, req)
+	if err != nil {
+		return nil, report, err
+	}
+	if err := s.store.SaveChainArtifacts(ctx, chain, rules, tunnels); err != nil {
+		return nil, report, err
+	}
+	if req.AutoSync && s.dispatcher != nil {
+		if _, syncErr := s.SyncChain(ctx, chain.ID); syncErr != nil {
+			_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, syncErr.Error(), chain.ConfigVersion, nil)
+		}
+	}
+	out, err := s.GetChain(ctx, chain.ID)
+	return out, report, err
+}
+
+// UpdateChain validates, recompiles, atomically updates, and optionally re-syncs an existing chain.
+func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpsertRequest) (*ChainRecord, TopologyValidationReport, error) {
+	existing, err := s.store.GetChain(ctx, chainID)
+	if err != nil {
+		return nil, TopologyValidationReport{}, err
+	}
+	oldServers := collectChainServerIDs(ctx, s.store, chainID)
+
+	chain, report, rules, tunnels, err := s.prepareChainFromRequest(ctx, existing, req)
+	if err != nil {
+		return nil, report, err
+	}
+	if err := s.store.SaveChainArtifacts(ctx, chain, rules, tunnels); err != nil {
+		return nil, report, err
+	}
+	if req.AutoSync && s.dispatcher != nil {
+		serverSet := make(map[int64]struct{})
+		for _, sid := range oldServers {
+			serverSet[sid] = struct{}{}
+		}
+		for _, r := range rules {
+			serverSet[r.ServerID] = struct{}{}
+		}
+		for _, t := range tunnels {
+			serverSet[t.EntryServerID] = struct{}{}
+			if t.LandingServerID > 0 {
+				serverSet[t.LandingServerID] = struct{}{}
+			}
+		}
+		var firstErr error
+		for sid := range serverSet {
+			if err := s.SyncServer(ctx, sid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		now := s.now()
+		if firstErr != nil {
+			_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, firstErr.Error(), chain.ConfigVersion, nil)
+		} else {
+			_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusSynced, "", chain.ConfigVersion, &now)
+		}
+	}
+	out, err := s.GetChain(ctx, chain.ID)
+	return out, report, err
+}
+
+// DeleteChain removes a chain, its rules, tunnels, and link tests, then re-syncs affected servers.
+func (s *Service) DeleteChain(ctx context.Context, chainID string) error {
+	affected, err := s.store.DeleteChain(ctx, chainID)
+	if err != nil {
+		return err
+	}
+	if s.dispatcher != nil {
+		for _, sid := range affected {
+			_ = s.SyncServer(ctx, sid)
+		}
+	}
+	return nil
+}
+
+func (s *Service) attachActiveEngines(c *ChainRecord) {
+	if c == nil {
+		return
+	}
+	engines := make(map[int64]string)
+	for _, n := range c.Nodes {
+		if n.ServerID > 0 {
+			if eng := s.getActiveEngine(n.ServerID); eng != "" {
+				engines[n.ServerID] = eng
+			}
+		}
+	}
+	if len(engines) > 0 {
+		c.ActiveEngines = engines
+	}
+}
+
+func (s *Service) GetChain(ctx context.Context, chainID string) (*ChainRecord, error) {
+	c, err := s.store.GetChain(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	s.attachActiveEngines(c)
+	return c, nil
+}
+
+func (s *Service) ListChains(ctx context.Context) ([]ChainRecord, error) {
+	chains, err := s.store.ListChains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range chains {
+		s.attachActiveEngines(&chains[i])
+	}
+	return chains, nil
+}
+
+func (s *Service) ListRules(ctx context.Context, chainID, ownerUsername string, serverID int64) ([]RuleRecord, error) {
+	rules, err := s.store.ListRules(ctx, chainID, ownerUsername, serverID)
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServersMeta(ctx)
+	srvMap := make(map[int64]ServerMeta, len(servers))
+	for _, srv := range servers {
+		srvMap[srv.ID] = srv
+	}
+	chains, _ := s.store.ListChains(ctx)
+	chainMap := make(map[string]string, len(chains))
+	for _, c := range chains {
+		chainMap[c.ID] = c.Name
+	}
+	for i := range rules {
+		if srv, ok := srvMap[rules[i].ServerID]; ok {
+			rules[i].ServerName = srv.Name
+			rules[i].ServerHost = srv.Host
+		}
+		if cname, ok := chainMap[rules[i].ChainID]; ok {
+			rules[i].ChainName = cname
+		}
+	}
+	return rules, nil
+}
+
+func (s *Service) ListTunnels(ctx context.Context, chainID string) ([]TunnelRecord, error) {
+	return s.store.ListTunnels(ctx, chainID)
+}
+
+// BuildServerForwardPayload assembles the complete forward.sync snapshot for serverID.
+func (s *Service) BuildServerForwardPayload(ctx context.Context, serverID int64) (AgentForwardSyncPayload, error) {
+	rules, err := s.store.ListEnabledRulesByServer(ctx, serverID)
+	if err != nil {
+		return AgentForwardSyncPayload{}, err
+	}
+	pref := EngineAuto
+	if len(rules) > 0 && rules[0].ChainID != "" {
+		if c, err := s.store.GetChain(ctx, rules[0].ChainID); err == nil && c.EnginePreference != "" {
+			pref = c.EnginePreference
+		}
+	}
+	agentRules := make([]AgentForwardRule, 0, len(rules))
+	for _, r := range rules {
+		agentRules = append(agentRules, ruleToAgentRule(r))
+	}
+	return AgentForwardSyncPayload{
+		Version:         s.nextVersion(),
+		PreferredEngine: pref,
+		Rules:           agentRules,
+	}, nil
+}
+
+// BuildServerTunnelPayload assembles the complete tunnel.sync snapshot for serverID.
+func (s *Service) BuildServerTunnelPayload(ctx context.Context, serverID int64) (AgentTunnelSyncPayload, error) {
+	tunnels, err := s.store.ListTunnelsByServer(ctx, serverID)
+	if err != nil {
+		return AgentTunnelSyncPayload{}, err
+	}
+	payload := AgentTunnelSyncPayload{
+		Version: s.nextVersion(),
+		Servers: []AgentTunnelServer{},
+		Clients: []AgentTunnelClient{},
+	}
+	for _, t := range tunnels {
+		if t.EntryServerID == serverID {
+			payload.Servers = append(payload.Servers, AgentTunnelServer{
+				TunnelID:     t.ID,
+				ListenAddr:   fmt.Sprintf("%s:%d", defaultStr(t.ListenAddr, "0.0.0.0"), t.ListenPort),
+				TokenHash:    t.TokenHash,
+				BindForwards: t.BindForwards,
+				Enabled:      t.Enabled,
+			})
+		}
+		if t.LandingServerID == serverID {
+			rawToken := ""
+			if s.enc != nil && t.TokenEnc != "" {
+				dec, err := s.enc.Decrypt(t.TokenEnc)
+				if err != nil {
+					return AgentTunnelSyncPayload{}, fmt.Errorf("forward: decrypt tunnel token %s: %w", t.ID, err)
+				}
+				rawToken = dec
+			}
+			payload.Clients = append(payload.Clients, AgentTunnelClient{
+				TunnelID:         t.ID,
+				EntryAddr:        fmt.Sprintf("%s:%d", t.EntryHost, t.ListenPort),
+				Token:            rawToken,
+				EnableSocks5Exit: t.EnableSocks5Exit,
+				LocalSocks5Addr:  defaultStr(t.LocalSocks5Addr, "127.0.0.1:1080"),
+				AllowedTargets:   t.AllowedTargets,
+				Enabled:          t.Enabled,
+			})
+		}
+	}
+	return payload, nil
+}
+
+// SyncServer pushes both forward.sync and tunnel.sync (when tunnels exist) for serverID.
+func (s *Service) SyncServer(ctx context.Context, serverID int64) error {
+	if s.dispatcher == nil {
+		return ErrDispatcherUnset
+	}
+	if serverID <= 0 {
+		return nil
+	}
+	fwdPayload, err := s.BuildServerForwardPayload(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgForwardSync, fwdPayload); err != nil {
+		return err
+	}
+	tunPayload, err := s.BuildServerTunnelPayload(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	if len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0 {
+		if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgTunnelSync, tunPayload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncChain dispatches compiled forward.sync and tunnel.sync payloads to all servers participating in chainID.
+func (s *Service) SyncChain(ctx context.Context, chainID string) (*ChainRecord, error) {
+	if s.dispatcher == nil {
+		return nil, ErrDispatcherUnset
+	}
+	chain, err := s.store.GetChain(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	serverIDs := collectChainServerIDs(ctx, s.store, chainID)
+	var firstErr error
+	for _, sid := range serverIDs {
+		if err := s.SyncServer(ctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	ver := s.nextVersion()
+	if firstErr != nil {
+		_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, firstErr.Error(), ver, nil)
+		return nil, firstErr
+	}
+	now := s.now()
+	status := StatusSynced
+	if !chain.Enabled {
+		status = StatusDisabled
+	}
+	_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, status, "", ver, &now)
+	return s.GetChain(ctx, chain.ID)
+}
+
+func collectChainServerIDs(ctx context.Context, store *Store, chainID string) []int64 {
+	set := make(map[int64]struct{})
+	if rules, err := store.ListRules(ctx, chainID, "", 0); err == nil {
+		for _, r := range rules {
+			if r.ServerID > 0 {
+				set[r.ServerID] = struct{}{}
+			}
+		}
+	}
+	if tunnels, err := store.ListTunnels(ctx, chainID); err == nil {
+		for _, t := range tunnels {
+			if t.EntryServerID > 0 {
+				set[t.EntryServerID] = struct{}{}
+			}
+			if t.LandingServerID > 0 {
+				set[t.LandingServerID] = struct{}{}
+			}
+		}
+	}
+	out := make([]int64, 0, len(set))
+	for sid := range set {
+		out = append(out, sid)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// --- Hop-by-hop latency probe & iperf3 throughput orchestration ---
+
+// ProbeChain dispatches forward.hop_probe per source server and stores metrics in forward_link_tests.
+func (s *Service) ProbeChain(ctx context.Context, chainID string, req ChainProbeRequest) (*ChainProbeReport, error) {
+	if s.dispatcher == nil {
+		return nil, ErrDispatcherUnset
+	}
+	chain, err := s.store.GetChain(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	samples := req.Samples
+	if samples <= 0 {
+		samples = 4
+	}
+	if samples > 20 {
+		samples = 20
+	}
+	timeoutMs := req.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 2000
+	}
+	if timeoutMs < 500 {
+		timeoutMs = 500
+	}
+	if timeoutMs > 15000 {
+		timeoutMs = 15000
+	}
+
+	bySource := make(map[int64][]CompiledHop)
+	hopMeta := make(map[string]CompiledHop, len(chain.CompiledHops))
+	for _, h := range chain.CompiledHops {
+		if h.SourceServerID <= 0 || h.TargetHost == "" || h.TargetPort <= 0 {
+			continue
+		}
+		bySource[h.SourceServerID] = append(bySource[h.SourceServerID], h)
+		hopMeta[h.HopID] = h
+	}
+
+	report := &ChainProbeReport{
+		ChainID:  chainID,
+		Results:  []HopProbeResult{},
+		TestedAt: s.now(),
+	}
+	serverIDs := make([]int64, 0, len(bySource))
+	for sid := range bySource {
+		serverIDs = append(serverIDs, sid)
+	}
+	sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
+
+	for _, srcID := range serverIDs {
+		hops := bySource[srcID]
+		targets := make([]HopProbeTarget, 0, len(hops))
+		for _, h := range hops {
+			proto := h.Protocol
+			if proto == ProtoBoth {
+				proto = ProtoTCP
+			}
+			targets = append(targets, HopProbeTarget{
+				HopID:    h.HopID,
+				Host:     h.TargetHost,
+				Port:     h.TargetPort,
+				Protocol: proto,
+			})
+		}
+		probeReq := HopProbeRequest{
+			TaskID:    "hp-" + uuid.NewString()[:8],
+			Targets:   targets,
+			Samples:   samples,
+			TimeoutMs: timeoutMs,
+		}
+		rpcTimeout := time.Duration(timeoutMs*samples+5000) * time.Millisecond
+		rawResp, err := s.dispatcher.RequestCommand(ctx, srcID, MsgForwardHopProbe, probeReq, rpcTimeout)
+		if err != nil {
+			for _, h := range hops {
+				r := HopProbeResult{HopID: h.HopID, Host: h.TargetHost, Port: h.TargetPort, OK: false, LossPct: 100, Error: err.Error()}
+				report.Results = append(report.Results, r)
+				_ = s.store.InsertLinkTest(ctx, LinkTestRecord{
+					ChainID: chainID, TestType: "probe", HopID: h.HopID,
+					SourceServerID: srcID, TargetServerID: h.TargetServerID,
+					TargetHost: h.TargetHost, TargetPort: h.TargetPort,
+					Protocol: h.Protocol, OK: false, LossPct: 100, ErrorMsg: err.Error(),
+				})
+			}
+			continue
+		}
+		var parsed HopProbeResponse
+		if err := json.Unmarshal(rawResp, &parsed); err != nil {
+			return nil, fmt.Errorf("forward: decode hop_probe_result: %w", err)
+		}
+		for _, res := range parsed.Results {
+			report.Results = append(report.Results, res)
+			hm := hopMeta[res.HopID]
+			summary, _ := json.Marshal(res)
+			_ = s.store.InsertLinkTest(ctx, LinkTestRecord{
+				ChainID: chainID, TestType: "probe", HopID: res.HopID,
+				SourceServerID: srcID, TargetServerID: hm.TargetServerID,
+				TargetHost: res.Host, TargetPort: res.Port,
+				Protocol: defaultStr(hm.Protocol, ProtoTCP), OK: res.OK,
+				MinMs: res.MinMs, AvgMs: res.AvgMs, P50Ms: res.P50Ms, P95Ms: res.P95Ms,
+				JitterMs: res.JitterMs, LossPct: res.LossPct,
+				ErrorMsg: res.Error, SummaryJSON: string(summary),
+			})
+		}
+	}
+	return report, nil
+}
+
+// RunChainIperf3 orchestrates downstream start_server -> upstream run_client using ephemeral one-time tokens.
+func (s *Service) RunChainIperf3(ctx context.Context, chainID string, req ChainIperf3Request) (*ChainIperf3Report, error) {
+	if s.dispatcher == nil {
+		return nil, ErrDispatcherUnset
+	}
+	chain, err := s.store.GetChain(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	duration := req.DurationSec
+	if duration <= 0 {
+		duration = 5
+	}
+	if duration > 30 {
+		duration = 30
+	}
+	streams := req.Streams
+	if streams <= 0 {
+		streams = 4
+	}
+	if streams > 16 {
+		streams = 16
+	}
+
+	hops := make([]CompiledHop, 0, len(chain.CompiledHops))
+	for _, h := range chain.CompiledHops {
+		if req.HopID != "" && h.HopID != req.HopID {
+			continue
+		}
+		hops = append(hops, h)
+	}
+	if len(hops) == 0 {
+		return nil, fmt.Errorf("%w: no matching hop found for iperf3", ErrNotFound)
+	}
+
+	report := &ChainIperf3Report{
+		ChainID:  chainID,
+		Results:  make([]ChainIperf3HopResult, 0, len(hops)),
+		TestedAt: s.now(),
+	}
+
+	for _, hop := range hops {
+		if hop.SourceServerID <= 0 || hop.TargetServerID <= 0 {
+			res := ChainIperf3HopResult{
+				HopID: hop.HopID, SourceServerID: hop.SourceServerID, TargetServerID: hop.TargetServerID,
+				TargetHost: hop.TargetHost, OK: false, Error: "iperf3 requires managed source and target servers",
+			}
+			report.Results = append(report.Results, res)
+			continue
+		}
+		tokBytes := make([]byte, 16)
+		if _, err := rand.Read(tokBytes); err != nil {
+			return nil, err
+		}
+		ephemeralToken := hex.EncodeToString(tokBytes)
+		taskID := "ipf-" + uuid.NewString()[:8]
+
+		// Step 1: start ephemeral iperf3 / builtin-tcp server on downstream hop.
+		srvReq := Iperf3Request{
+			TaskID:     taskID,
+			Action:     "start_server",
+			ListenPort: 0,
+			TTLSec:     duration + 25,
+			Token:      ephemeralToken,
+		}
+		rawSrv, err := s.dispatcher.RequestCommand(ctx, hop.TargetServerID, MsgForwardIperf3, srvReq, 15*time.Second)
+		if err != nil {
+			res := ChainIperf3HopResult{
+				HopID: hop.HopID, SourceServerID: hop.SourceServerID, TargetServerID: hop.TargetServerID,
+				TargetHost: hop.TargetHost, OK: false, Error: "start_server failed: " + err.Error(),
+			}
+			report.Results = append(report.Results, res)
+			_ = s.saveIperf3Test(ctx, chainID, res)
+			continue
+		}
+		var srvRes Iperf3Result
+		if err := json.Unmarshal(rawSrv, &srvRes); err != nil || !srvRes.OK || srvRes.ListenPort <= 0 {
+			msg := srvRes.Error
+			if err != nil {
+				msg = "decode start_server result: " + err.Error()
+			} else if msg == "" {
+				msg = "downstream server returned invalid listen_port"
+			}
+			res := ChainIperf3HopResult{
+				HopID: hop.HopID, SourceServerID: hop.SourceServerID, TargetServerID: hop.TargetServerID,
+				TargetHost: hop.TargetHost, OK: false, Engine: srvRes.Engine, Error: msg,
+			}
+			report.Results = append(report.Results, res)
+			_ = s.saveIperf3Test(ctx, chainID, res)
+			continue
+		}
+
+		// Step 2: run client on upstream hop targeting ephemeral listen_port & token.
+		cliReq := Iperf3Request{
+			TaskID:      taskID,
+			Action:      "run_client",
+			TargetHost:  hop.TargetHost,
+			TargetPort:  srvRes.ListenPort,
+			DurationSec: duration,
+			Streams:     streams,
+			Reverse:     req.Reverse,
+			Token:       ephemeralToken,
+		}
+		rawCli, err := s.dispatcher.RequestCommand(ctx, hop.SourceServerID, MsgForwardIperf3, cliReq, time.Duration(duration+15)*time.Second)
+		if err != nil {
+			res := ChainIperf3HopResult{
+				HopID: hop.HopID, SourceServerID: hop.SourceServerID, TargetServerID: hop.TargetServerID,
+				TargetHost: hop.TargetHost, OK: false, Engine: srvRes.Engine, Error: "run_client failed: " + err.Error(),
+			}
+			report.Results = append(report.Results, res)
+			_ = s.saveIperf3Test(ctx, chainID, res)
+			continue
+		}
+		var cliRes Iperf3Result
+		if err := json.Unmarshal(rawCli, &cliRes); err != nil {
+			res := ChainIperf3HopResult{
+				HopID: hop.HopID, SourceServerID: hop.SourceServerID, TargetServerID: hop.TargetServerID,
+				TargetHost: hop.TargetHost, OK: false, Engine: srvRes.Engine, Error: "decode run_client result: " + err.Error(),
+			}
+			report.Results = append(report.Results, res)
+			_ = s.saveIperf3Test(ctx, chainID, res)
+			continue
+		}
+		engine := defaultStr(cliRes.Engine, srvRes.Engine)
+		res := ChainIperf3HopResult{
+			HopID:          hop.HopID,
+			SourceServerID: hop.SourceServerID,
+			TargetServerID: hop.TargetServerID,
+			TargetHost:     hop.TargetHost,
+			OK:             cliRes.OK,
+			Engine:         engine,
+			MbpsUp:         cliRes.MbpsUp,
+			MbpsDown:       cliRes.MbpsDown,
+			Bytes:          cliRes.Bytes,
+			Retransmits:    cliRes.Retransmits,
+			RTTMs:          cliRes.RTTMs,
+			Error:          cliRes.Error,
+		}
+		report.Results = append(report.Results, res)
+		_ = s.saveIperf3Test(ctx, chainID, res)
+	}
+	return report, nil
+}
+
+func (s *Service) saveIperf3Test(ctx context.Context, chainID string, res ChainIperf3HopResult) error {
+	summary, _ := json.Marshal(res)
+	return s.store.InsertLinkTest(ctx, LinkTestRecord{
+		ChainID: chainID, TestType: "iperf3", HopID: res.HopID,
+		SourceServerID: res.SourceServerID, TargetServerID: res.TargetServerID,
+		TargetHost: res.TargetHost, Protocol: ProtoTCP, OK: res.OK,
+		MbpsUp: res.MbpsUp, MbpsDown: res.MbpsDown, BytesTransferred: res.Bytes,
+		Retransmits: res.Retransmits, RTTMs: res.RTTMs, Engine: res.Engine,
+		ErrorMsg: res.Error, SummaryJSON: string(summary),
+	})
+}
+
+func (s *Service) ListLinkTests(ctx context.Context, chainID string, limit int) ([]LinkTestRecord, error) {
+	return s.store.ListLinkTests(ctx, chainID, limit)
+}
+
+// --- Traffic delta ingestion & multiplier-based quota deduction ---
+
+// IngestForwardDeltas processes stats.report forward_deltas:
+//  1. Updates forward_rules cumulative traffic counters.
+//  2. Records 8-dimensional hop attribution via LedgerRecorder.
+//  3. Multiplies user self-forward traffic by package forward_multiplier (0.1x-100x), deducts
+//     quota via BillingDeductor, and disables + re-syncs all rules for exhausted/expired packages.
+func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, deltas []ForwardDelta) (DeltaIngestReport, error) {
+	var rep DeltaIngestReport
+	resyncSet := make(map[int64]struct{})
+	disabledPkgs := make(map[int64]struct{})
+
+	for _, d := range deltas {
+		if strings.TrimSpace(d.RuleID) == "" {
+			continue
+		}
+		if d.UpBytes < 0 {
+			d.UpBytes = 0
+		}
+		if d.DownBytes < 0 {
+			d.DownBytes = 0
+		}
+
+		// Look up authoritative rule metadata first.
+		existing, _ := s.store.GetRule(ctx, d.RuleID)
+		chainID := d.ChainID
+		hopIdx := d.HopIndex
+		userPkgID := d.UserPackageID
+		owner := ""
+		hopServerID := serverID
+		if existing != nil {
+			if chainID == "" {
+				chainID = existing.ChainID
+			}
+			hopIdx = existing.HopIndex
+			if existing.UserPackageID > 0 {
+				userPkgID = existing.UserPackageID
+			}
+			owner = existing.OwnerUsername
+			if existing.ServerID > 0 {
+				hopServerID = existing.ServerID
+			}
+		}
+
+		mult := 1.0
+		if userPkgID > 0 && s.billing != nil {
+			if m, err := s.billing.GetForwardMultiplier(ctx, userPkgID); err == nil {
+				mult = clampMultiplier(m)
+			}
+		}
+		billed := int64(math.Round(float64(d.UpBytes+d.DownBytes) * mult))
+
+		if _, err := s.store.ApplyForwardDelta(ctx, d, billed); err != nil {
+			return rep, err
+		}
+		rep.Processed++
+
+		if s.ledger != nil {
+			_ = s.ledger.RecordForwardTraffic(ctx, ForwardLedgerEntry{
+				RuleID:         d.RuleID,
+				ForwardChainID: chainID,
+				HopIndex:       hopIdx,
+				HopServerID:    hopServerID,
+				OwnerUsername:  owner,
+				UserPackageID:  userPkgID,
+				UpBytes:        d.UpBytes,
+				DownBytes:      d.DownBytes,
+				BilledBytes:    billed,
+				ClientIPs:      d.ClientIPs,
+				RecordedAt:     s.now(),
+			})
+		}
+
+		if userPkgID > 0 && s.billing != nil {
+			bres, err := s.billing.DeductForwardTraffic(ctx, ForwardBillingDeduction{
+				UserPackageID: userPkgID,
+				UpBytes:       d.UpBytes,
+				DownBytes:     d.DownBytes,
+				BilledBytes:   billed,
+			})
+			if err != nil {
+				return rep, err
+			}
+			if (bres.Exhausted || bres.Expired) {
+				if _, already := disabledPkgs[userPkgID]; !already {
+					disabledPkgs[userPkgID] = struct{}{}
+					reason := defaultStr(bres.Reason, "quota_exhausted")
+					srvs, count, derr := s.store.DisableRulesByUserPackage(ctx, userPkgID, reason)
+					if derr != nil {
+						return rep, derr
+					}
+					rep.DisabledRules += count
+					for _, sid := range srvs {
+						resyncSet[sid] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	if len(resyncSet) > 0 {
+		srvs := make([]int64, 0, len(resyncSet))
+		for sid := range resyncSet {
+			srvs = append(srvs, sid)
+		}
+		sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
+		for _, sid := range srvs {
+			if s.dispatcher != nil {
+				_ = s.SyncServer(ctx, sid)
+			}
+		}
+		rep.ResyncedSrvs = srvs
+	}
+	return rep, nil
+}
+
+// --- User self-forward (/my-forward) ---
+
+func (s *Service) resolveChainEntryHost(ctx context.Context, chain *ChainRecord) string {
+	if chain == nil {
+		return ""
+	}
+	servers, _ := s.store.ListServersMeta(ctx)
+	srvMap := make(map[int64]ServerMeta, len(servers))
+	for _, srv := range servers {
+		srvMap[srv.ID] = srv
+	}
+	for _, n := range chain.Nodes {
+		if n.Type == NodeEntryServer && n.ServerID > 0 {
+			if srv, ok := srvMap[n.ServerID]; ok {
+				return srv.Host
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Service) resolveChainEntryServerID(chain *ChainRecord) int64 {
+	if chain == nil {
+		return 0
+	}
+	for _, n := range chain.Nodes {
+		if n.Type == NodeEntryServer && n.ServerID > 0 {
+			return n.ServerID
+		}
+	}
+	return 0
+}
+
+// GetUserQuota returns eligible packages, usage counts, multiplier badges, and authorized entry chains.
+func (s *Service) GetUserQuota(ctx context.Context, username string) (*UserQuotaResponse, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, ErrForbidden
+	}
+	pkgs, err := s.quotaReader.GetUserForwardPackages(ctx, username)
+	if err != nil {
+		return nil, err
+	}
+	chains, err := s.store.ListAuthorizedSelfForwardChains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServersMeta(ctx)
+	srvMap := make(map[int64]ServerMeta, len(servers))
+	for _, srv := range servers {
+		srvMap[srv.ID] = srv
+	}
+	authChains := make([]AuthorizedEntryChain, 0, len(chains))
+	for _, c := range chains {
+		entryID := s.resolveChainEntryServerID(&c)
+		if entryID <= 0 {
+			continue
+		}
+		entryHost := srvMap[entryID].Host
+		authChains = append(authChains, AuthorizedEntryChain{
+			ID:            c.ID,
+			Name:          c.Name,
+			EntryDomain:   c.EntryDomain,
+			EntryHost:     defaultStr(c.EntryDomain, entryHost),
+			EntryServerID: entryID,
+			RealIPMode:    defaultStr(c.RealIPMode, RealIPNone),
+			UOAEnabled:    c.UOAEnabled,
+			StickyIP:      c.StickyIP,
+		})
+	}
+	return &UserQuotaResponse{
+		Packages:         pkgs,
+		AuthorizedChains: authChains,
+	}, nil
+}
+
+// ListUserRules lists only rules owned by username.
+func (s *Service) ListUserRules(ctx context.Context, username string) ([]RuleRecord, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, ErrForbidden
+	}
+	return s.ListRules(ctx, "", username, 0)
+}
+
+func (s *Service) validateUserPackageQuota(ctx context.Context, username string, userPkgID int64, checkLimit bool) (*UserForwardPackageQuota, error) {
+	pkgs, err := s.quotaReader.GetUserForwardPackages(ctx, username)
+	if err != nil {
+		return nil, err
+	}
+	var chosen *UserForwardPackageQuota
+	for i := range pkgs {
+		if pkgs[i].UserPackageID == userPkgID {
+			chosen = &pkgs[i]
+			break
+		}
+	}
+	if chosen == nil {
+		return nil, fmt.Errorf("%w: package instance not found for user", ErrForbidden)
+	}
+	if chosen.Status != "active" {
+		return nil, fmt.Errorf("%w: package status is %s", ErrPackageInactive, chosen.Status)
+	}
+	if !chosen.AllowSelfForward {
+		return nil, fmt.Errorf("%w: package does not allow self-service forwarding", ErrForbidden)
+	}
+	if checkLimit && chosen.MaxForwardRules > 0 && chosen.UsedForwardRules >= chosen.MaxForwardRules {
+		return nil, fmt.Errorf("%w: reached max_forward_rules limit (%d/%d)", ErrQuotaExceeded, chosen.UsedForwardRules, chosen.MaxForwardRules)
+	}
+	return chosen, nil
+}
+
+func (s *Service) validateUserRulePorts(ctx context.Context, serverID int64, proto string, listenPort, portEnd, targetPort, targetPortEnd int, excludeRuleID string) (int, int, int, int, error) {
+	if targetPort < 1 || targetPort > 65535 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: target_port must be 1..65535", ErrInvalidInput)
+	}
+	if targetPortEnd != 0 && (targetPortEnd < targetPort || targetPortEnd > 65535) {
+		return 0, 0, 0, 0, fmt.Errorf("%w: invalid target_port_end", ErrInvalidInput)
+	}
+	span := 1
+	if targetPortEnd > targetPort {
+		span = targetPortEnd - targetPort + 1
+	}
+
+	if listenPort == 0 {
+		allocated, err := s.store.AllocateFreePort(ctx, serverID, span, proto, DefaultAllocPortStart, DefaultAllocPortEnd, nil)
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
+		listenPort = allocated
+		if span > 1 {
+			portEnd = allocated + span - 1
+		} else {
+			portEnd = 0
+		}
+		return listenPort, portEnd, targetPort, targetPortEnd, nil
+	}
+	if listenPort < 1 || listenPort > 65535 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: listen_port must be 1..65535", ErrInvalidInput)
+	}
+	if portEnd != 0 && (portEnd < listenPort || portEnd > 65535) {
+		return 0, 0, 0, 0, fmt.Errorf("%w: invalid port_end", ErrInvalidInput)
+	}
+	lSpan := 1
+	if portEnd > listenPort {
+		lSpan = portEnd - listenPort + 1
+	}
+	if lSpan != span {
+		return 0, 0, 0, 0, fmt.Errorf("%w: listen port range length (%d) must match target port range length (%d)", ErrInvalidInput, lSpan, span)
+	}
+	occ, err := s.store.ListOccupiedPorts(ctx, serverID, "", excludeRuleID)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	lEnd := maxInt(listenPort, portEnd)
+	for _, o := range occ {
+		if protocolsOverlap(proto, o.Protocol) && rangesOverlap(listenPort, lEnd, o.Start, o.End) {
+			return 0, 0, 0, 0, fmt.Errorf("%w: port range %d-%d conflicts with %s", ErrConflict, listenPort, lEnd, o.Source)
+		}
+	}
+	return listenPort, portEnd, targetPort, targetPortEnd, nil
+}
+
+// CreateUserRule creates a self-service forward rule under strict quota, SSRF, and entry-chain authorization checks.
+func (s *Service) CreateUserRule(ctx context.Context, username string, req UserRuleUpsertRequest) (*RuleRecord, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, ErrForbidden
+	}
+	pkg, err := s.validateUserPackageQuota(ctx, username, req.UserPackageID, true)
+	if err != nil {
+		return nil, err
+	}
+	chain, err := s.store.GetChain(ctx, strings.TrimSpace(req.ChainID))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
+		}
+		return nil, err
+	}
+	if !chain.Enabled || !chain.AllowUserSelfForward {
+		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user self-forwarding", ErrForbidden)
+	}
+	entryServerID := s.resolveChainEntryServerID(chain)
+	if entryServerID <= 0 {
+		return nil, fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
+	}
+	proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, ProtoBoth)))
+	if !isValidProtocol(proto) {
+		return nil, fmt.Errorf("%w: invalid protocol %q", ErrInvalidInput, proto)
+	}
+	if err := ValidateUserTargetHost(ctx, req.TargetHost, req.TargetPort, req.TargetPortEnd, s.ssrfPolicy); err != nil {
+		return nil, err
+	}
+	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, entryServerID, proto, req.ListenPort, req.PortEnd, req.TargetPort, req.TargetPortEnd, "")
+	if err != nil {
+		return nil, err
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	var speedBps int64
+	if pkg.SpeedLimitMbps > 0 {
+		speedBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
+	}
+	proxyProto := ""
+	switch chain.RealIPMode {
+	case RealIPProxyV1:
+		proxyProto = "v1"
+	case RealIPProxyV2:
+		proxyProto = "v2"
+	}
+
+	rule := RuleRecord{
+		ID:            "urule-" + uuid.NewString()[:10],
+		ChainID:       chain.ID,
+		HopIndex:      0,
+		ServerID:      entryServerID,
+		OwnerUsername: username,
+		UserPackageID: pkg.UserPackageID,
+		ListenAddr:    "0.0.0.0",
+		ListenPort:    lPort,
+		PortEnd:       lEnd,
+		TargetHost:    strings.TrimSpace(req.TargetHost),
+		Targets:       []string{strings.TrimSpace(req.TargetHost)},
+		TargetPort:    tPort,
+		TargetPortEnd: tEnd,
+		Protocol:      proto,
+		SpeedLimitBps: speedBps,
+		ProxyProtocol: proxyProto,
+		RealIPMode:    defaultStr(chain.RealIPMode, RealIPNone),
+		UOAEnabled:    chain.UOAEnabled,
+		StickyIP:      chain.StickyIP,
+		StickyTTLSec:  defaultInt(chain.StickyTTLSec, 300),
+		Enabled:       enabled,
+		Remark:        strings.TrimSpace(req.Remark),
+	}
+	if err := s.store.CreateRule(ctx, rule); err != nil {
+		return nil, err
+	}
+	if s.dispatcher != nil {
+		_ = s.SyncServer(ctx, entryServerID)
+	}
+	return s.store.GetRule(ctx, rule.ID)
+}
+
+// UpdateUserRule enforces strict IDOR ownership validation before updating a user rule.
+func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, req UserRuleUpsertRequest) (*RuleRecord, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, ErrForbidden
+	}
+	existing, err := s.store.GetRule(ctx, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	if existing.OwnerUsername == "" || existing.OwnerUsername != username {
+		return nil, fmt.Errorf("%w: cannot modify rule owned by another user", ErrForbidden)
+	}
+	pkg, err := s.validateUserPackageQuota(ctx, username, existing.UserPackageID, false)
+	if err != nil {
+		return nil, err
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, existing.Protocol)))
+	if !isValidProtocol(proto) {
+		return nil, fmt.Errorf("%w: invalid protocol %q", ErrInvalidInput, proto)
+	}
+	targetHost := defaultStr(req.TargetHost, existing.TargetHost)
+	targetPort := req.TargetPort
+	if targetPort == 0 {
+		targetPort = existing.TargetPort
+	}
+	targetPortEnd := req.TargetPortEnd
+	if err := ValidateUserTargetHost(ctx, targetHost, targetPort, targetPortEnd, s.ssrfPolicy); err != nil {
+		return nil, err
+	}
+	listenPort := req.ListenPort
+	if listenPort == 0 {
+		listenPort = existing.ListenPort
+	}
+	portEnd := req.PortEnd
+	if portEnd == 0 && req.ListenPort == 0 {
+		portEnd = existing.PortEnd
+	}
+	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, existing.ServerID, proto, listenPort, portEnd, targetPort, targetPortEnd, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	existing.Protocol = proto
+	existing.ListenPort = lPort
+	existing.PortEnd = lEnd
+	existing.TargetHost = targetHost
+	existing.Targets = []string{targetHost}
+	existing.TargetPort = tPort
+	existing.TargetPortEnd = tEnd
+	if pkg.SpeedLimitMbps > 0 {
+		existing.SpeedLimitBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
+	} else {
+		existing.SpeedLimitBps = 0
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+		if existing.Enabled {
+			existing.StatusReason = ""
+		}
+	}
+	if req.Remark != "" {
+		existing.Remark = strings.TrimSpace(req.Remark)
+	}
+	if err := s.store.UpdateRule(ctx, *existing); err != nil {
+		return nil, err
+	}
+	if s.dispatcher != nil {
+		_ = s.SyncServer(ctx, existing.ServerID)
+	}
+	return s.store.GetRule(ctx, existing.ID)
+}
+
+// DeleteUserRule enforces strict IDOR ownership validation before removing a user rule.
+func (s *Service) DeleteUserRule(ctx context.Context, username, ruleID string) error {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return ErrForbidden
+	}
+	existing, err := s.store.GetRule(ctx, ruleID)
+	if err != nil {
+		return err
+	}
+	if existing.OwnerUsername == "" || existing.OwnerUsername != username {
+		return fmt.Errorf("%w: cannot delete rule owned by another user", ErrForbidden)
+	}
+	if err := s.store.DeleteRule(ctx, ruleID); err != nil {
+		return err
+	}
+	if s.dispatcher != nil {
+		_ = s.SyncServer(ctx, existing.ServerID)
+	}
+	return nil
+}
