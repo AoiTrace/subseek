@@ -42,6 +42,10 @@ func TestExternalSync_SharedPort_CredMatchProtectsOtherUser(t *testing.T) {
 			t.Fatalf("seed B: %v", err)
 		}
 
+		if err := repo.CreateUser(ctx, user, "admin@example.com", "Admin", "test-hash", "admin", ""); err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+
 		settings := storage.UserSettings{Username: user, MatchRule: matchRule, SyncScope: "saved_only", TemplateVersion: "v3"}
 		if err := repo.UpsertUserSettings(ctx, settings); err != nil {
 			t.Fatalf("settings: %v", err)

@@ -408,6 +408,12 @@ func main() {
 
 	allowedOrigins := getAllowedOrigins()
 
+	subseekRuntime, err := wireSubseekServices(ctx, mux, repo, tokenStore, userRepo, allowedOrigins)
+	if err != nil {
+		logger.Error("Subseek 服务装配失败", "error", err)
+		os.Exit(1)
+	}
+
 	// 静默模式中间件
 	silentModeManager := handler.NewSilentModeManager(repo, tokenStore)
 	handlerWithAudit := handler.OperationAuditMiddleware(mux, repo, tokenStore)
@@ -447,7 +453,7 @@ func main() {
 		}
 	}()
 
-	waitForShutdown(srv, stopCollector, stopProxySync, stopNotify, stopAutoUpdate, stopNodeProbe)
+	waitForShutdown(srv, subseekRuntime.Stop, stopCollector, stopProxySync, stopNotify, stopAutoUpdate, stopNodeProbe)
 }
 
 func startWALCheckpointTask(ctx context.Context, repo *storage.TrafficRepository) {
@@ -532,16 +538,25 @@ func getAddr(repo *storage.TrafficRepository) string {
 // 含连字符的路由(custom-rules / subscribe-files / system-settings / templates-v3 /
 // change-password)本身不是纯字母数字，不会命中探测逻辑，这里无需列出。
 var reservedFrontendRoutes = map[string]bool{
-	"nodes":        true,
-	"login":        true,
-	"rules":        true,
-	"generator":    true,
-	"probe":        true,
-	"settings":     true,
-	"templates":    true,
-	"users":        true,
-	"subscription": true,
-	"404":          true,
+	"nodes":          true,
+	"login":          true,
+	"rules":          true,
+	"generator":      true,
+	"probe":          true,
+	"settings":       true,
+	"templates":      true,
+	"users":          true,
+	"subscription":   true,
+	"404":            true,
+	"logs":           true,
+	"rule-providers": true,
+	"xray-servers":   true,
+	"packages":       true,
+	"redeem-codes":   true,
+	"user-exits":     true,
+	"certificates":   true,
+	"traffic-ledger": true,
+	"migrate-legacy": true,
 }
 
 // isAlphanumeric checks if a string contains only alphanumeric characters

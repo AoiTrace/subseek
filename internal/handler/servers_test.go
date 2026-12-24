@@ -136,7 +136,7 @@ func setupW3HandlerTest(t *testing.T) (*http.ServeMux, *sql.DB, string, string, 
 	return mux, db, adminTok, aliceTok, bobTok, uploadDir
 }
 
-func doJSONReq(mux *http.ServeMux, method, path, token string, body any) *httptest.ResponseRecorder {
+func doServerJSONReq(mux *http.ServeMux, method, path, token string, body any) *httptest.ResponseRecorder {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
@@ -155,18 +155,18 @@ func TestHandlerAuthSSRFAndServerLifecycle(t *testing.T) {
 	mux, _, adminTok, aliceTok, _, _ := setupW3HandlerTest(t)
 
 	// Unauthenticated & non-admin rejected on admin endpoints.
-	if r := doJSONReq(mux, "GET", "/api/servers", "", nil); r.Code != http.StatusUnauthorized {
+	if r := doServerJSONReq(mux, "GET", "/api/servers", "", nil); r.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", r.Code)
 	}
-	if r := doJSONReq(mux, "GET", "/api/servers", aliceTok, nil); r.Code != http.StatusForbidden {
+	if r := doServerJSONReq(mux, "GET", "/api/servers", aliceTok, nil); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-admin, got %d", r.Code)
 	}
-	if r := doJSONReq(mux, "GET", "/api/xray/matrix", aliceTok, nil); r.Code != http.StatusForbidden {
+	if r := doServerJSONReq(mux, "GET", "/api/xray/matrix", aliceTok, nil); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on xray matrix, got %d", r.Code)
 	}
 
 	// SSRF rejected on backup_master_urls.
-	bad := doJSONReq(mux, "POST", "/api/servers", adminTok, map[string]any{
+	bad := doServerJSONReq(mux, "POST", "/api/servers", adminTok, map[string]any{
 		"name": "s1", "host": "1.2.3.4", "backup_master_urls": []string{"http://169.254.169.254/latest"},
 	})
 	if bad.Code != http.StatusBadRequest {
@@ -174,7 +174,7 @@ func TestHandlerAuthSSRFAndServerLifecycle(t *testing.T) {
 	}
 
 	// Valid server creation returns token once and install_script.
-	ok := doJSONReq(mux, "POST", "/api/servers", adminTok, map[string]any{
+	ok := doServerJSONReq(mux, "POST", "/api/servers", adminTok, map[string]any{
 		"name": "edge-hk", "host": "203.0.113.1", "role": "monitor_only", "comm_mode": "ws",
 		"agent_domain": "agent.example.com", "backup_master_urls": []string{"https://b1.example.com"},
 	})
@@ -192,7 +192,7 @@ func TestHandlerAuthSSRFAndServerLifecycle(t *testing.T) {
 	}
 
 	// monitor_only role blocks xray.install ops.
-	forbiddenOp := doJSONReq(mux, "POST", fmt.Sprintf("/api/servers/%d/ops", created.Server.ID), adminTok, map[string]any{
+	forbiddenOp := doServerJSONReq(mux, "POST", fmt.Sprintf("/api/servers/%d/ops", created.Server.ID), adminTok, map[string]any{
 		"op": agenthub.OpXrayInstall,
 	})
 	if forbiddenOp.Code != http.StatusForbidden {
@@ -200,7 +200,7 @@ func TestHandlerAuthSSRFAndServerLifecycle(t *testing.T) {
 	}
 
 	// Matrix returns >= 31 combinations.
-	mat := doJSONReq(mux, "GET", "/api/xray/matrix", adminTok, nil)
+	mat := doServerJSONReq(mux, "GET", "/api/xray/matrix", adminTok, nil)
 	if mat.Code != http.StatusOK {
 		t.Fatalf("expected 200 on matrix, got %d", mat.Code)
 	}
@@ -215,21 +215,21 @@ func TestUserRoutedExitsIDORAndQuota(t *testing.T) {
 	mux, _, adminTok, aliceTok, bobTok, _ := setupW3HandlerTest(t)
 
 	// Bob has no package with allow_routed_exit -> 403.
-	if r := doJSONReq(mux, "POST", "/api/user/routed-exits", bobTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/user/routed-exits", bobTok, map[string]any{
 		"exit_type": "server_landing", "name": "bob-exit",
 	}); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for bob without quota, got %d", r.Code)
 	}
 
 	// Alice cannot create raw custom proxy exit (only server_landing/balancer).
-	if r := doJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
 		"exit_type": "socks5", "name": "raw",
 	}); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for user socks5 exit, got %d", r.Code)
 	}
 
 	// Alice creates 1 routed exit (within quota 1/1).
-	cr := doJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
+	cr := doServerJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
 		"exit_type": "server_landing", "name": "alice-jp", "username": "bob", // spoofed username ignored
 	})
 	if cr.Code != http.StatusCreated {
@@ -242,22 +242,22 @@ func TestUserRoutedExitsIDORAndQuota(t *testing.T) {
 	}
 
 	// Second exit exceeds max_routed_exits=1 -> 403.
-	if r := doJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{
 		"exit_type": "balancer", "name": "alice-2",
 	}); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when exceeding quota, got %d", r.Code)
 	}
 
 	// Bob tries to DELETE or PUT Alice's exit -> 403 IDOR block!
-	if r := doJSONReq(mux, "DELETE", fmt.Sprintf("/api/user/routed-exits/%d", exitRec.ID), bobTok, nil); r.Code != http.StatusForbidden {
+	if r := doServerJSONReq(mux, "DELETE", fmt.Sprintf("/api/user/routed-exits/%d", exitRec.ID), bobTok, nil); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 IDOR delete block, got %d", r.Code)
 	}
-	if r := doJSONReq(mux, "PUT", fmt.Sprintf("/api/user/routed-exits/%d", exitRec.ID), bobTok, map[string]any{"exit_type": "server_landing"}); r.Code != http.StatusForbidden {
+	if r := doServerJSONReq(mux, "PUT", fmt.Sprintf("/api/user/routed-exits/%d", exitRec.ID), bobTok, map[string]any{"exit_type": "server_landing"}); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 IDOR update block, got %d", r.Code)
 	}
 
 	// Admin batch parse & import.
-	bp := doJSONReq(mux, "POST", "/api/admin/user-exits/batch-parse", adminTok, map[string]any{
+	bp := doServerJSONReq(mux, "POST", "/api/admin/user-exits/batch-parse", adminTok, map[string]any{
 		"text": "socks5://u1:p1@198.51.100.20:1080#alice-home",
 	})
 	if bp.Code != http.StatusOK {
@@ -276,7 +276,7 @@ func TestMigrateMMWUploadMagicTraversalAndAttach(t *testing.T) {
 	mux, targetDB, adminTok, _, _, uploadDir := setupW3HandlerTest(t)
 
 	// Path traversal rejected.
-	if r := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/preview", adminTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/admin/migrate/mmw/preview", adminTok, map[string]any{
 		"db_path": "../../etc/passwd",
 	}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on traversal path, got %d", r.Code)
@@ -330,7 +330,7 @@ func TestMigrateMMWUploadMagicTraversalAndAttach(t *testing.T) {
 	}
 
 	// Execute migration and verify short code preserved.
-	execRec := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/execute", adminTok, map[string]any{
+	execRec := doServerJSONReq(mux, "POST", "/api/admin/migrate/mmw/execute", adminTok, map[string]any{
 		"file_id": preview.FileID,
 	})
 	if execRec.Code != http.StatusOK {
@@ -345,12 +345,12 @@ func TestMigrateMMWUploadMagicTraversalAndAttach(t *testing.T) {
 	if err := os.Symlink(legacyPath, linkPath); err != nil {
 		t.Fatalf("create symlink: %v", err)
 	}
-	if r := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/preview", adminTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/admin/migrate/mmw/preview", adminTok, map[string]any{
 		"file_id": "escape.db",
 	}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on symlink escape preview, got %d: %s", r.Code, r.Body.String())
 	}
-	if r := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/execute", adminTok, map[string]any{
+	if r := doServerJSONReq(mux, "POST", "/api/admin/migrate/mmw/execute", adminTok, map[string]any{
 		"db_path": linkPath,
 	}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on symlink escape execute, got %d: %s", r.Code, r.Body.String())

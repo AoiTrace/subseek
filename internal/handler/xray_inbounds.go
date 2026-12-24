@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,9 +15,10 @@ import (
 
 // XrayInboundHandler serves the 31+ protocol wizard, inbound CRUD, load balancers, and routing compiler preview.
 type XrayInboundHandler struct {
-	inbounds  xraywizard.InboundStore
-	userExits xraywizard.UserExitStore
-	hub       *agenthub.Hub
+	inbounds        xraywizard.InboundStore
+	userExits       xraywizard.UserExitStore
+	hub             *agenthub.Hub
+	onConfigChanged func(ctx context.Context, serverID int64)
 }
 
 // RegisterXrayInboundRoutes mounts all Xray wizard, inbound, load balancer, and routing preview APIs.
@@ -27,11 +29,16 @@ func RegisterXrayInboundRoutes(
 	inboundStore xraywizard.InboundStore,
 	userExitStore xraywizard.UserExitStore,
 	hub *agenthub.Hub,
+	onConfigChanged ...func(ctx context.Context, serverID int64),
 ) {
 	if inboundStore == nil || tokenStore == nil || userRepo == nil {
 		panic("RegisterXrayInboundRoutes requires non-nil inboundStore, tokenStore, and userRepo")
 	}
-	h := &XrayInboundHandler{inbounds: inboundStore, userExits: userExitStore, hub: hub}
+	var cb func(ctx context.Context, serverID int64)
+	if len(onConfigChanged) > 0 {
+		cb = onConfigChanged[0]
+	}
+	h := &XrayInboundHandler{inbounds: inboundStore, userExits: userExitStore, hub: hub, onConfigChanged: cb}
 	admin := func(fn http.HandlerFunc) http.Handler {
 		return auth.RequireAdmin(tokenStore, userRepo, fn)
 	}
@@ -220,6 +227,9 @@ func (h *XrayInboundHandler) createInbound(w http.ResponseWriter, r *http.Reques
 			nginxMsgID = id
 		}
 	}
+	if h.onConfigChanged != nil {
+		h.onConfigChanged(r.Context(), rec.ServerID)
+	}
 	respondJSON(w, http.StatusCreated, map[string]any{
 		"inbound":          rec,
 		"preview":          built,
@@ -277,6 +287,9 @@ func (h *XrayInboundHandler) updateInbound(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if h.onConfigChanged != nil {
+		h.onConfigChanged(r.Context(), existing.ServerID)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"inbound": existing, "preview": built})
 }
 
@@ -286,6 +299,7 @@ func (h *XrayInboundHandler) deleteInbound(w http.ResponseWriter, r *http.Reques
 		writeBadRequest(w, "invalid inbound id")
 		return
 	}
+	existing, _ := h.inbounds.GetInbound(r.Context(), id)
 	if err := h.inbounds.DeleteInbound(r.Context(), id); err != nil {
 		if errors.Is(err, xraywizard.ErrInboundNotFound) {
 			writeError(w, http.StatusNotFound, err)
@@ -293,6 +307,9 @@ func (h *XrayInboundHandler) deleteInbound(w http.ResponseWriter, r *http.Reques
 		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	if h.onConfigChanged != nil && existing != nil {
+		h.onConfigChanged(r.Context(), existing.ServerID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }

@@ -177,6 +177,7 @@ func (m *SilentModeManager) extractUsername(r *http.Request) string {
 func (m *SilentModeManager) isAllowedPath(path string) bool {
 	// 订阅相关接口始终可访问
 	allowedPrefixes := []string{
+		"/api/agent/",
 		"/api/clash/subscribe",
 		"/api/proxy-provider/",
 		"/t/", // 临时订阅
