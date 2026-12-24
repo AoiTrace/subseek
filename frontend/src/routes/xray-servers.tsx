@@ -140,10 +140,54 @@ const ROLE_LABELS: Record<ServerRecord['role'], string> = {
   lite_landing: '精简落地',
 }
 
-function parseMetrics(raw: string): HeartbeatPayload | null {
+function safeFinite(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+const NUMERIC_METRIC_KEYS = [
+  'uptime_sec',
+  'cpu_pct',
+  'mem_used',
+  'mem_total',
+  'disk_used',
+  'disk_total',
+  'load1',
+  'nic_rx_bytes',
+  'nic_tx_bytes',
+  'config_version',
+  'active_conns',
+  'online_users',
+] as const
+
+function parseMetrics(raw?: string | null): HeartbeatPayload | null {
   if (!raw) return null
   try {
-    return JSON.parse(raw) as HeartbeatPayload
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+    const obj = parsed as Record<string, unknown>
+    if (Object.keys(obj).length === 0) return null
+    const hasFiniteMetric = NUMERIC_METRIC_KEYS.some(
+      (key) => typeof obj[key] === 'number' && Number.isFinite(obj[key])
+    )
+    if (!hasFiniteMetric) return null
+    return {
+      uptime_sec: safeFinite(obj.uptime_sec),
+      cpu_pct: safeFinite(obj.cpu_pct),
+      mem_used: safeFinite(obj.mem_used),
+      mem_total: safeFinite(obj.mem_total),
+      disk_used: safeFinite(obj.disk_used),
+      disk_total: safeFinite(obj.disk_total),
+      load1: safeFinite(obj.load1),
+      nic_rx_bytes: safeFinite(obj.nic_rx_bytes),
+      nic_tx_bytes: safeFinite(obj.nic_tx_bytes),
+      xray_running: Boolean(obj.xray_running),
+      xray_mode: typeof obj.xray_mode === 'string' ? obj.xray_mode : '',
+      config_version: safeFinite(obj.config_version),
+      active_conns: safeFinite(obj.active_conns),
+      online_users: safeFinite(obj.online_users),
+    }
   } catch {
     return null
   }

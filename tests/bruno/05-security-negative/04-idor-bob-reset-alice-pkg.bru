@@ -1,0 +1,21 @@
+meta {
+  name: 04 IDOR Bob Reset Alice Pkg
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/user/packages/{{aliceUserPkgId}}/reset-credentials
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{bobToken}}
+}
+
+tests {
+  test("IDOR: bob denied resetting alice package credentials", function() {
+    expect([403, 404]).to.include(res.status);
+  });
+}

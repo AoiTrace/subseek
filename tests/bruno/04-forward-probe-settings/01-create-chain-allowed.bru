@@ -1,0 +1,42 @@
+meta {
+  name: 01 Create Chain Allowed
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/admin/forward/chains
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "bruno-chain-allowed",
+    "mode": "classic",
+    "allow_user_self_forward": true,
+    "enabled": true,
+    "auto_sync": false,
+    "classic": {
+      "entry_server_id": {{serverId}},
+      "target_type": "external_target",
+      "target_host": "1.1.1.1",
+      "target_port": 443,
+      "listen_port": 31001,
+      "protocol": "tcp"
+    }
+  }
+}
+
+tests {
+  test("create allowed self-forward chain", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.chain).to.be.an("object");
+    expect(res.body.chain.id).to.be.a("string").and.not.empty;
+    bru.setVar("allowedChainId", res.body.chain.id);
+  });
+}

@@ -237,12 +237,104 @@ type SubscriptionBundle struct {
 	Nodes         []SubscriptionNode `json:"nodes"`
 }
 
+// Sync states tracked in user_package_server_syncs.
+const (
+	SyncStatePending    = "pending"
+	SyncStateDispatched = "dispatched"
+	SyncStateApplied    = "applied"
+	SyncStateFailed     = "failed"
+)
+
+// ActiveInboundCredential is the canonical authorization record for an enabled inbound.
+type ActiveInboundCredential struct {
+	UserPackageID    int64  `json:"user_package_id"`
+	PackageID        int64  `json:"package_id"`
+	Username         string `json:"username"`
+	CredentialEmail  string `json:"credential_email"`
+	CredentialUUID   string `json:"credential_uuid"`
+	CredentialSecret string `json:"credential_secret"`
+	Status           string `json:"status"`
+}
+
+// SyncServerOutcome reports per-server credential sync delivery/ACK state.
+type SyncServerOutcome struct {
+	Version int64
+	Applied bool
+	Queued  bool
+	Err     error
+}
+
+// UserPackageServerSync maps to user_package_server_syncs.
+type UserPackageServerSync struct {
+	UserPackageID   int64
+	ServerID        int64
+	Action          string // upsert | remove
+	RequiredVersion int64
+	State           string // pending | dispatched | applied | failed
+	LastError       string
+	UpdatedAt       time.Time
+}
+
+// PkgInboundKey identifies a (package_id, inbound_tag) lookup pair on a server.
+type PkgInboundKey struct {
+	PackageID  int64
+	InboundTag string
+}
+
+// MultiplierInfo returns the raw override and inbound default multipliers.
+type MultiplierInfo struct {
+	Override       float64
+	InboundDefault float64
+	Found          bool
+}
+
+// UsageBatchItem aggregates usage deltas for one user_package inside a single stats report.
+type UsageBatchItem struct {
+	UserPackageID int64
+	UpDelta       int64
+	DownDelta     int64
+	BilledDelta   int64
+}
+
+// ReportUsageBatch commits all usage increments for a stats report inside one SQLite transaction.
+type ReportUsageBatch struct {
+	Items []UsageBatchItem
+	Now   time.Time
+}
+
+// BatchMetrics exposes telemetry for batched stats.report billing commits.
+type BatchMetrics struct {
+	ReportsProcessed uint64 `json:"reports_processed"`
+	BatchesCommitted uint64 `json:"batches_committed"`
+	BatchErrors      uint64 `json:"batch_errors"`
+	TotalDurationNs  int64  `json:"total_duration_ns"`
+	DBWaitCount      int64  `json:"db_wait_count"`
+	DBWaitDurationNs int64  `json:"db_wait_duration_ns"`
+}
+
 // StatsReport represents the relevant portion of an Agent stats.report message for billing.
 type StatsReport struct {
 	ServerID    int64              `json:"server_id"`
+	ServerRole  string             `json:"server_role,omitempty"`
 	WindowStart time.Time          `json:"window_start"`
 	WindowEnd   time.Time          `json:"window_end"`
 	UserDeltas  []UserTrafficDelta `json:"user_deltas"`
+}
+
+// SettledUserDelta preserves the immutable single-pass settlement computed by billing for each input delta.
+type SettledUserDelta struct {
+	Username         string  `json:"username"`
+	UserPackageID    int64   `json:"user_package_id"`
+	PackageID        int64   `json:"package_id"`
+	Email            string  `json:"email"`
+	InboundTag       string  `json:"inbound_tag,omitempty"`
+	UpBytes          int64   `json:"up_bytes"`
+	DownBytes        int64   `json:"down_bytes"`
+	Multiplier       float64 `json:"multiplier"`
+	BillingDirection string  `json:"billing_direction"`
+	BilledBytes      int64   `json:"billed_bytes"`
+	BilledKnown      bool    `json:"billed_known"`
+	Unattributed     bool    `json:"unattributed,omitempty"`
 }
 
 // UserTrafficDelta carries per-user traffic increments from stats.report.
@@ -259,10 +351,12 @@ type UserTrafficDelta struct {
 
 // ApplyResult summarizes changes made when applying a stats.report.
 type ApplyResult struct {
-	ProcessedUsers int            `json:"processed_users"`
-	SkippedEmails  []string       `json:"skipped_emails,omitempty"`
-	TotalBilled    int64          `json:"total_billed"`
-	EnforceReport  *EnforceReport `json:"enforce_report,omitempty"`
+	ProcessedUsers      int                `json:"processed_users"`
+	SkippedLandingUsers int                `json:"skipped_landing_users,omitempty"`
+	SkippedEmails       []string           `json:"skipped_emails,omitempty"`
+	TotalBilled         int64              `json:"total_billed"`
+	SettledDeltas       []SettledUserDelta `json:"settled_deltas,omitempty"`
+	EnforceReport       *EnforceReport     `json:"enforce_report,omitempty"`
 }
 
 // EnforceAction describes an automatic enforcement event (expired, exhausted, degraded, reset).
@@ -359,6 +453,13 @@ type RedeemResult struct {
 type AgentPusher interface {
 	RemoveUserFromServers(ctx context.Context, credentialEmail string, targets []InboundTarget) error
 	UpsertUserOnServers(ctx context.Context, cred UserCredential, targets []InboundTarget) error
+}
+
+// ConfirmedAgentPusher extends AgentPusher with per-server ACK/queued outcomes.
+type ConfirmedAgentPusher interface {
+	AgentPusher
+	RemoveUserFromServersConfirmed(ctx context.Context, credentialEmail string, targets []InboundTarget) (map[int64]SyncServerOutcome, error)
+	UpsertUserOnServersConfirmed(ctx context.Context, cred UserCredential, targets []InboundTarget) (map[int64]SyncServerOutcome, error)
 }
 
 // RateLimitHook is an optional callback notified when a user package limit/status/package changes.

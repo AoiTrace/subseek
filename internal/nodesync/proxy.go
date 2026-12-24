@@ -347,7 +347,10 @@ func resolveSSPassword(settings map[string]any, cred UserCredential) (cipher, pa
 	}
 	userPass := cred.Password
 	serverPass := getString(settings, "password")
-	if strings.HasPrefix(strings.ToLower(cipher), "2022-") && serverPass != "" && userPass != "" && !strings.Contains(userPass, ":") && userPass != serverPass {
+	if xraywizard.IsSS2022Method(cipher) && serverPass != "" && userPass != "" && !strings.Contains(userPass, ":") && userPass != serverPass {
+		if derived, err := xraywizard.DeriveSS2022UserKey(cipher, userPass); err == nil {
+			return cipher, serverPass + ":" + derived
+		}
 		return cipher, serverPass + ":" + userPass
 	}
 	if userPass != "" {
@@ -386,29 +389,17 @@ func extractHysteriaObfs(stream map[string]any) (obfsType, obfsPassword string) 
 }
 
 func extractSnellParams(settings map[string]any) (version int, obfsMode, obfsHost string, shadowTLS map[string]any) {
-	version = 4
-	if first := firstSettingsEntry(settings); first != nil {
-		if v := getInt(first, "version"); v >= 4 && v <= 6 {
-			version = v
-		}
-		obfsMode = getString(first, "obfs_mode")
-		obfsHost = getString(first, "obfs_host")
+	version, obfsMode, obfsHost, _ = xraywizard.ExtractSnellInboundFields(settings)
+	shadowTLS = getMap(settings, "shadowTls")
+	if len(shadowTLS) == 0 {
+		shadowTLS = getMap(settings, "shadow_tls")
 	}
-	if v := getInt(settings, "version"); v >= 4 && v <= 6 {
-		version = v
-	}
-	if obfsMode == "" {
-		obfsMode = getString(settings, "obfs_mode")
-	}
-	if obfsHost == "" {
-		obfsHost = getString(settings, "obfs_host")
-	}
-	shadowTLS = getMap(settings, "shadow_tls")
 	return version, obfsMode, obfsHost, shadowTLS
 }
 
 func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, pubKey, privKey string, mtu int, reserved []int) {
-	if addrs := getStringSlice(settings, "address"); len(addrs) > 0 {
+	addrs := getStringSlice(settings, "address")
+	if len(addrs) > 0 {
 		addr := addrs[0]
 		if idx := strings.Index(addr, "/"); idx > 0 {
 			addr = addr[:idx]
@@ -426,6 +417,20 @@ func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, p
 	privKey = cred.Password
 	if privKey == "" {
 		privKey = getString(settings, "clientPrivateKey")
+	}
+	if cred.Password != "" {
+		if _, err := xraywizard.DeriveWireGuardPublicKey(cred.Password); err != nil {
+			if derivedPriv, _, allowedIPs, derr := xraywizard.DeriveWireGuardClientIdentity(cred.Password, 0, addrs); derr == nil {
+				privKey = derivedPriv
+				if len(allowedIPs) > 0 {
+					peerAddr := allowedIPs[0]
+					if idx := strings.Index(peerAddr, "/"); idx > 0 {
+						peerAddr = peerAddr[:idx]
+					}
+					ip = peerAddr
+				}
+			}
+		}
 	}
 	mtu = getInt(settings, "mtu")
 	if mtu <= 0 {

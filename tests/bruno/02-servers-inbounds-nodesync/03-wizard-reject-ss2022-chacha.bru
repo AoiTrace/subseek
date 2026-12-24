@@ -1,0 +1,34 @@
+meta {
+  name: 03 Wizard Reject SS2022 Chacha
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/xray/preview
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "options": {
+      "method": "2022-blake3-chacha20-poly1305"
+    },
+    "port": 18389,
+    "protocol": "shadowsocks",
+    "security": "none",
+    "tag": "bruno-ss2022-bad",
+    "transport": "raw"
+  }
+}
+
+tests {
+  test("C-02: SS2022 multi-user chacha20-poly1305 is rejected", function() {
+    expect([400, 422]).to.include(res.status);
+  });
+}

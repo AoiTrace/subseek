@@ -1,0 +1,37 @@
+meta {
+  name: 07 Verify Nodesync
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/api/admin/nodes
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("R-11: managed nodes exist for both inbounds with no routed or 127.0.0.1 nodes", function() {
+    expect(res.status).to.equal(200);
+    const nodes = res.body.nodes;
+    expect(Array.isArray(nodes)).to.equal(true);
+    const vlessId = Number(bru.getVar("vlessInboundId"));
+    const ssId = Number(bru.getVar("ssInboundId"));
+    expect(nodes.some(n => Number(n.managed_inbound_id) === vlessId)).to.equal(true);
+    expect(nodes.some(n => Number(n.managed_inbound_id) === ssId)).to.equal(true);
+    const badNodes = nodes.filter(n => {
+      if (String(n.protocol || "").toLowerCase() === "routed") return true;
+      if (String(n.original_server || "") === "127.0.0.1") return true;
+      try {
+        const cfg = JSON.parse(n.clash_config || "{}");
+        if (String(cfg.server || "") === "127.0.0.1") return true;
+      } catch (e) {}
+      return false;
+    });
+    expect(badNodes.length).to.equal(0);
+  });
+}

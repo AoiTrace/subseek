@@ -1,0 +1,21 @@
+meta {
+  name: 02 Delete Chain Allowed
+  type: http
+  seq: 2
+}
+
+delete {
+  url: {{baseUrl}}/api/admin/forward/chains/{{allowedChainId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete allowed chain", function() {
+    expect(res.status).to.equal(200);
+  });
+}

@@ -1,0 +1,21 @@
+meta {
+  name: 03 RBAC Alice Admin Denied
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/api/admin/packages
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("RBAC: regular user alice denied /api/admin/packages (403)", function() {
+    expect(res.status).to.equal(403);
+  });
+}

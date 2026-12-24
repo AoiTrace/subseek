@@ -1,0 +1,17 @@
+meta {
+  name: 08 Probe Public Mode
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/api/public/probe-mode
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("public probe mode returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+}

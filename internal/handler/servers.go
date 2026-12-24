@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -517,9 +518,13 @@ func (h *ServerHandler) deleteServer(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, "invalid server id")
 		return
 	}
+	var nodeSyncErr string
 	if h.nodeSyncer != nil {
 		// Clean up managed nodes and routed exit child nodes before server cascade deletes xray_inbounds.
-		_ = h.nodeSyncer.RemoveServerNodes(r.Context(), id)
+		if syncErr := h.nodeSyncer.RemoveServerNodes(r.Context(), id); syncErr != nil {
+			log.Printf("WARN: nodesync failed removing nodes for server %d: %v", id, syncErr)
+			nodeSyncErr = syncErr.Error()
+		}
 	}
 	if err := h.store.DeleteServer(r.Context(), id); err != nil {
 		if errors.Is(err, agenthub.ErrServerNotFound) {
@@ -529,7 +534,11 @@ func (h *ServerHandler) deleteServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	resp := map[string]any{"deleted": true}
+	if nodeSyncErr != "" {
+		resp["node_sync_error"] = nodeSyncErr
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 func (h *ServerHandler) getLive(w http.ResponseWriter, r *http.Request) {
@@ -870,6 +879,8 @@ func (h *ServerHandler) claimInbounds(w http.ResponseWriter, r *http.Request) {
 
 	claimed := make([]xraywizard.InboundRecord, 0, len(req.Inbounds))
 	skipped := make([]map[string]string, 0)
+	syncErrors := make([]map[string]string, 0)
+	syncErrTexts := make([]string, 0)
 	for _, item := range req.Inbounds {
 		tag := strings.TrimSpace(item.Tag)
 		proto := strings.ToLower(strings.TrimSpace(item.Protocol))
@@ -936,7 +947,11 @@ func (h *ServerHandler) claimInbounds(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if h.nodeSyncer != nil {
-			_ = h.nodeSyncer.SyncInbound(r.Context(), rec.ID)
+			if syncErr := h.nodeSyncer.SyncInbound(r.Context(), rec.ID); syncErr != nil {
+				log.Printf("WARN: nodesync failed after claiming inbound %d (%s): %v", rec.ID, tag, syncErr)
+				syncErrors = append(syncErrors, map[string]string{"tag": tag, "error": syncErr.Error()})
+				syncErrTexts = append(syncErrTexts, tag+": "+syncErr.Error())
+			}
 		}
 		existingByTag[tag] = *rec
 		claimed = append(claimed, *rec)
@@ -944,10 +959,15 @@ func (h *ServerHandler) claimInbounds(w http.ResponseWriter, r *http.Request) {
 	if h.onConfigChanged != nil && len(claimed) > 0 {
 		h.onConfigChanged(r.Context(), id)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"claimed": claimed,
 		"skipped": skipped,
-	})
+	}
+	if len(syncErrors) > 0 {
+		resp["node_sync_errors"] = syncErrors
+		resp["node_sync_error"] = strings.Join(syncErrTexts, "; ")
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 func (h *ServerHandler) getAgentLogs(w http.ResponseWriter, r *http.Request) {

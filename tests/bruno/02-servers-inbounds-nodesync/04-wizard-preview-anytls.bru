@@ -1,0 +1,42 @@
+meta {
+  name: 04 Wizard Preview AnyTLS
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/xray/preview
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "options": {
+      "padding_scheme": [
+        "stop=8"
+      ],
+      "server_name": "example.com"
+    },
+    "port": 18443,
+    "protocol": "anytls",
+    "security": "tls",
+    "tag": "bruno-anytls-preview",
+    "transport": "raw"
+  }
+}
+
+tests {
+  test("C-03: AnyTLS preview uses users[] and paddingScheme[]", function() {
+    expect(res.status).to.equal(200);
+    const settings = JSON.parse(res.body.settings_json);
+    expect(Array.isArray(settings.users)).to.equal(true);
+    expect(settings.clients).to.equal(undefined);
+    expect(Array.isArray(settings.paddingScheme)).to.equal(true);
+    expect(settings.paddingScheme).to.include("stop=8");
+  });
+}

@@ -1,0 +1,38 @@
+meta {
+  name: 01 Create Package
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/admin/packages
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "allow_routed_exit": true,
+    "allow_self_forward": true,
+    "billing_direction": "both",
+    "bind_all_nodes": true,
+    "duration_days": 30,
+    "enabled": true,
+    "max_forward_rules": 3,
+    "max_routed_exits": 2,
+    "name": "bruno-pro-plan",
+    "traffic_limit_bytes": 107374182400
+  }
+}
+
+tests {
+  test("create bruno-pro-plan package succeeds", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.id).to.be.greaterThan(0);
+    bru.setVar("pkgId", res.body.id);
+  });
+}

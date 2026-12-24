@@ -1,0 +1,21 @@
+meta {
+  name: 05 Delete Package
+  type: http
+  seq: 5
+}
+
+delete {
+  url: {{baseUrl}}/api/admin/packages/{{pkgId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete package", function() {
+    expect(res.status).to.equal(200);
+  });
+}

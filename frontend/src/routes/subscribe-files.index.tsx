@@ -497,7 +497,7 @@ function SubscribeFilesPage() {
   const { data: templatesData } = useQuery({
     queryKey: ['template-v3-list'],
     queryFn: async () => {
-      const response = await api.get('/api/admin/template-v3')
+      const response = await api.get('/api/admin/template-v3/')
       return response.data as { templates: Array<{ name: string; filename: string }> }
     },
     enabled: Boolean(auth.accessToken),

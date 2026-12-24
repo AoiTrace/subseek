@@ -1,0 +1,33 @@
+meta {
+  name: 04 Create Alice
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/admin/users/create
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "email": "bruno_alice@example.com",
+    "nickname": "Bruno Alice",
+    "password": "{{alicePass}}",
+    "remark": "bruno automated test user",
+    "username": "{{aliceUser}}"
+  }
+}
+
+tests {
+  test("create bruno_alice user succeeds", function() {
+    expect([200, 201]).to.include(res.status);
+    expect(res.body.username).to.equal("bruno_alice");
+    expect(res.body.role).to.equal("user");
+  });
+}

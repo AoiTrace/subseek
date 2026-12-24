@@ -1,0 +1,21 @@
+meta {
+  name: 06 Delete VLESS Inbound
+  type: http
+  seq: 6
+}
+
+delete {
+  url: {{baseUrl}}/api/xray/inbounds/{{vlessInboundId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete VLESS inbound", function() {
+    expect(res.status).to.equal(200);
+  });
+}

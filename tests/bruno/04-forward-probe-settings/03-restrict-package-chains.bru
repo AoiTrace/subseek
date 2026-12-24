@@ -1,0 +1,39 @@
+meta {
+  name: 03 Restrict Package Chains
+  type: http
+  seq: 3
+}
+
+put {
+  url: {{baseUrl}}/api/admin/packages/{{pkgId}}
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "bruno-pro-plan",
+    "traffic_limit_bytes": 107374182400,
+    "billing_direction": "both",
+    "duration_days": 30,
+    "bind_all_nodes": true,
+    "allow_self_forward": true,
+    "max_forward_rules": 3,
+    "allow_routed_exit": true,
+    "max_routed_exits": 2,
+    "allowed_forward_chains": ["{{allowedChainId}}"],
+    "enabled": true
+  }
+}
+
+tests {
+  test("C-11: restrict package allowed_forward_chains", function() {
+    expect(res.status).to.equal(200);
+    const allowedId = bru.getVar("allowedChainId");
+    expect(res.body.allowed_forward_chains).to.be.an("array").and.include(allowedId);
+  });
+}

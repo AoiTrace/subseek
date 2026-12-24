@@ -1,0 +1,27 @@
+meta {
+  name: 09 Delete Alice
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{baseUrl}}/api/admin/users/delete
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "username": "{{aliceUser}}"
+  }
+}
+
+tests {
+  test("cleanup delete bruno_alice", function() {
+    expect(res.status).to.equal(200);
+  });
+}

@@ -207,12 +207,13 @@ func TestBuildClashProxyAndURILosslessProtocols(t *testing.T) {
 			t.Fatalf("unexpected ss2022 proxy: %+v err=%v", ss, err)
 		}
 
+		wantWGPriv, _, wantWGAllowed, _ := xraywizard.DeriveWireGuardClientIdentity("client-priv-key", 0, []string{"10.0.0.2/24"})
 		wg, err := BuildClashProxy(InboundProxySpec{
 			Name: "WG", Host: "wg.example.com", Port: 51820, Protocol: "wireguard",
 			SettingsJSON: `{"secretKey":"` + wgPriv + `","address":["10.0.0.2/24"],"mtu":1380,"reserved":[1,2,3]}`,
 			Credential:   UserCredential{Password: "client-priv-key"},
 		})
-		if err != nil || wg["type"] != "wireguard" || wg["public-key"] != wgPub || wg["ip"] != "10.0.0.2" || wg["mtu"] != 1380 || wg["private-key"] != "client-priv-key" {
+		if err != nil || wg["type"] != "wireguard" || wg["public-key"] != wgPub || wg["ip"] != strings.TrimSuffix(wantWGAllowed[0], "/32") || wg["mtu"] != 1380 || wg["private-key"] != wantWGPriv {
 			t.Fatalf("unexpected wireguard proxy: %+v err=%v", wg, err)
 		}
 	})
@@ -387,6 +388,22 @@ func TestSyncerLifecyclePreserveTagsCascadeAndURIs(t *testing.T) {
 		t.Fatalf("expected port updated to 8443, got %v", cfg["port"])
 	}
 
+	// Seed alice's authorized package binding so routed exit resolves a real parent inbound and credential.
+	_, err = db.Exec(`
+		INSERT INTO packages (id, name) VALUES (1, 'Starter');
+		INSERT INTO package_node_settings (package_id, inbound_id, enabled) VALUES (1, ?, 1);
+		INSERT INTO user_packages (id, username, package_id, credential_email, credential_uuid, credential_secret, status)
+		VALUES (10, 'alice', 1, 'p10-alice', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'secret-10', 'active');
+	`, inb.ID)
+	if err != nil {
+		t.Fatalf("seed package: %v", err)
+	}
+	// Re-enable inbound while testing routed exit node creation (disabled inbounds are never valid parents).
+	inb.Enabled = true
+	if err := inbStore.UpdateInbound(ctx, inb); err != nil {
+		t.Fatalf("re-enable inbound: %v", err)
+	}
+
 	// Non-silent routed exit creates virtual child node; flipping silent_bind=true removes it.
 	ex := &xraywizard.UserExitRecord{
 		Username: "alice", Name: "JP-Home", ServerID: &srv.ID, ExitType: "server_landing",
@@ -457,15 +474,7 @@ func TestSyncerLifecyclePreserveTagsCascadeAndURIs(t *testing.T) {
 		t.Fatalf("expected AddFlagsToAll idempotent, got %d err=%v", us2, err)
 	}
 
-	// Seed package & user_package and verify ListUserInboundURIs with EntryResolver.
-	_, err = db.Exec(`
-		INSERT INTO packages (id, name) VALUES (1, 'Starter');
-		INSERT INTO user_packages (id, username, package_id, credential_email, credential_uuid, credential_secret, status)
-		VALUES (10, 'alice', 1, 'p10-alice', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'secret-10', 'active');
-	`)
-	if err != nil {
-		t.Fatalf("seed package: %v", err)
-	}
+	// Verify ListUserInboundURIs with EntryResolver using the authorized package seeded above.
 	items, err := ListUserInboundURIs(ctx, db, URIFilter{Username: "alice", ServerID: srv.ID}, func(_ context.Context, _ int64, _ string, _ int) (string, int, bool) {
 		return "entry.example.com", 9443, true
 	})

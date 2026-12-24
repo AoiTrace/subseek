@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +35,14 @@ type Service struct {
 	pollInterval  time.Duration
 
 	enforceMu sync.Mutex
+
+	hookMu            sync.RWMutex
+	packageUpdateHook func(ctx context.Context, pkg Package)
+
+	reportsProcessed atomic.Uint64
+	batchesCommitted atomic.Uint64
+	batchErrors      atomic.Uint64
+	totalDurationNs  atomic.Int64
 }
 
 // Option customizes a billing Service.
@@ -61,6 +71,61 @@ func WithRateLimitHook(h RateLimitHook) Option {
 	return func(s *Service) {
 		s.rateLimitHook = h
 	}
+}
+
+// WithPackageUpdateHook registers a listener notified after a package template is updated.
+func WithPackageUpdateHook(fn func(ctx context.Context, pkg Package)) Option {
+	return func(s *Service) {
+		s.packageUpdateHook = fn
+	}
+}
+
+// SetPackageUpdateHook registers or replaces the package update listener thread-safely.
+func (s *Service) SetPackageUpdateHook(fn func(ctx context.Context, pkg Package)) {
+	s.hookMu.Lock()
+	s.packageUpdateHook = fn
+	s.hookMu.Unlock()
+}
+
+// ListActiveInboundCredentials exposes the canonical active credential query for an inbound.
+func (s *Service) ListActiveInboundCredentials(ctx context.Context, inboundID int64, now time.Time) ([]ActiveInboundCredential, error) {
+	type activeCredStore interface {
+		ListActiveInboundCredentials(ctx context.Context, inboundID int64, now time.Time) ([]ActiveInboundCredential, error)
+	}
+	if acs, ok := s.store.(activeCredStore); ok {
+		return acs.ListActiveInboundCredentials(ctx, inboundID, now)
+	}
+	return nil, errors.New("billing: store does not support ListActiveInboundCredentials")
+}
+
+// AcknowledgeServerConfigVersion marks pending/dispatched/failed credential sync rows for serverID
+// as applied when isFullSync is true or appliedVersion >= required_version, and flips
+// user_packages.credentials_synced = true when all target servers for a user_package are applied.
+func (s *Service) AcknowledgeServerConfigVersion(ctx context.Context, serverID int64, appliedVersion int64, isFullSync bool) error {
+	type ackStore interface {
+		AcknowledgeServerConfigVersion(ctx context.Context, serverID int64, appliedVersion int64, isFullSync bool, now time.Time) (int64, error)
+	}
+	if as, ok := s.store.(ackStore); ok {
+		_, err := as.AcknowledgeServerConfigVersion(ctx, serverID, appliedVersion, isFullSync, s.now())
+		return err
+	}
+	return nil
+}
+
+// StatsMetrics returns batched stats.report billing telemetry plus sql.DB wait metrics when available.
+func (s *Service) StatsMetrics() BatchMetrics {
+	m := BatchMetrics{
+		ReportsProcessed: s.reportsProcessed.Load(),
+		BatchesCommitted: s.batchesCommitted.Load(),
+		BatchErrors:      s.batchErrors.Load(),
+		TotalDurationNs:  s.totalDurationNs.Load(),
+	}
+	if p, ok := s.store.(interface{ DBStats() sql.DBStats }); ok {
+		ds := p.DBStats()
+		m.DBWaitCount = ds.WaitCount
+		m.DBWaitDurationNs = ds.WaitDuration.Nanoseconds()
+	}
+	return m
 }
 
 // NewService constructs a billing Service.
@@ -298,7 +363,17 @@ func (s *Service) UpdatePackage(ctx context.Context, p Package) (Package, error)
 			return Package{}, fmt.Errorf("%w: fallback package %d not found", ErrInvalidInput, *p.FallbackPackageID)
 		}
 	}
-	return s.store.UpdatePackage(ctx, p)
+	updated, err := s.store.UpdatePackage(ctx, p)
+	if err != nil {
+		return Package{}, err
+	}
+	s.hookMu.RLock()
+	hook := s.packageUpdateHook
+	s.hookMu.RUnlock()
+	if hook != nil {
+		hook(ctx, updated)
+	}
+	return updated, nil
 }
 
 // DeletePackage deletes a package template by ID.
@@ -430,7 +505,7 @@ func (s *Service) BindUserPackage(ctx context.Context, req BindUserPackageReques
 		return UserPackage{}, err
 	}
 
-	if err := s.syncUpsertCredentials(ctx, created, pkg.ID); err == nil {
+	if allApplied, _ := s.syncUpsertCredentialsDetailed(ctx, created, pkg.ID); allApplied {
 		created.CredentialsSynced = true
 		_ = s.store.SetUserPackageCredentialsSynced(ctx, created.ID, true)
 	}
@@ -514,7 +589,7 @@ func (s *Service) ResetUserPackageCredentials(ctx context.Context, id int64, rot
 	}
 
 	if updated.Status == StatusActive || updated.Status == StatusDegraded {
-		if err := s.syncUpsertCredentials(ctx, updated, updated.PackageID); err == nil {
+		if allApplied, _ := s.syncUpsertCredentialsDetailed(ctx, updated, updated.PackageID); allApplied {
 			updated.CredentialsSynced = true
 			_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
 		}
@@ -578,9 +653,18 @@ func (s *Service) FixAllUserPackageCycles(ctx context.Context) (int, error) {
 		if next == nil {
 			continue
 		}
-		up.CycleResetAt = next
-		if _, err := s.store.UpdateUserPackage(ctx, up); err != nil {
-			return fixed, err
+		type cycleResetStore interface {
+			UpdateUserPackageCycleReset(ctx context.Context, id int64, cycleResetAt *time.Time, now time.Time) error
+		}
+		if cs, ok := s.store.(cycleResetStore); ok {
+			if err := cs.UpdateUserPackageCycleReset(ctx, up.ID, next, now); err != nil {
+				return fixed, err
+			}
+		} else {
+			up.CycleResetAt = next
+			if _, err := s.store.UpdateUserPackage(ctx, up); err != nil {
+				return fixed, err
+			}
 		}
 		fixed++
 	}
@@ -649,21 +733,16 @@ func (s *Service) UpdateUserPackage(ctx context.Context, id int64, req UpdateUse
 	if prevStatus != updated.Status {
 		if updated.Status == StatusDisabled || updated.Status == StatusExpired || updated.Status == StatusExhausted {
 			targets, _ := s.store.GetInboundTargets(ctx, updated.PackageID)
-			if err := s.syncRemoveCredentials(ctx, updated.CredentialEmail, targets); err == nil {
-				updated.CredentialsSynced = true
-				_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
-			} else {
-				updated.CredentialsSynced = false
-				_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, false)
-			}
+			allApplied, _ := s.syncRemoveCredentialsDetailed(ctx, updated.ID, updated.CredentialEmail, targets, targets)
+			updated.CredentialsSynced = allApplied
+			_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, allApplied)
 			if s.rateLimitHook != nil {
 				_ = s.rateLimitHook.OnUserPackageRemoved(ctx, updated.CredentialEmail, uniqueServerIDs(targets))
 			}
-		} else if updated.Status == StatusActive {
-			if err := s.syncUpsertCredentials(ctx, updated, updated.PackageID); err == nil {
-				updated.CredentialsSynced = true
-				_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
-			}
+		} else if updated.Status == StatusActive || updated.Status == StatusDegraded {
+			allApplied, _ := s.syncUpsertCredentialsDetailed(ctx, updated, updated.PackageID)
+			updated.CredentialsSynced = allApplied
+			_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, allApplied)
 			if s.rateLimitHook != nil {
 				_ = s.rateLimitHook.OnUserPackageChanged(ctx, updated.ID)
 			}
@@ -679,25 +758,38 @@ func (s *Service) RenewUserPackage(ctx context.Context, id int64, req RenewUserP
 	if req.AddDays < 0 || req.AddTraffic < 0 {
 		return UserPackage{}, fmt.Errorf("%w: add_days and add_traffic_bytes must be >= 0", ErrInvalidInput)
 	}
-	up, err := s.store.GetUserPackage(ctx, id)
-	if err != nil {
-		return UserPackage{}, err
-	}
-	pkg, err := s.store.GetPackage(ctx, up.PackageID)
-	if err != nil {
-		return UserPackage{}, err
-	}
-
 	now := s.now()
-	prevStatus := up.Status
-	applyRenewFields(&up, pkg, req.AddDays, req.AddTraffic, req.ResetUsage, now)
-
-	updated, err := s.store.UpdateUserPackage(ctx, up)
-	if err != nil {
-		return UserPackage{}, err
+	var (
+		updated    UserPackage
+		prevStatus string
+		err        error
+	)
+	type atomicRenewStore interface {
+		RenewUserPackageAtomic(ctx context.Context, id int64, addDays int, addTraffic int64, resetUsage bool, now time.Time) (UserPackage, string, error)
+	}
+	if ars, ok := s.store.(atomicRenewStore); ok {
+		updated, prevStatus, err = ars.RenewUserPackageAtomic(ctx, id, req.AddDays, req.AddTraffic, req.ResetUsage, now)
+		if err != nil {
+			return UserPackage{}, err
+		}
+	} else {
+		up, gerr := s.store.GetUserPackage(ctx, id)
+		if gerr != nil {
+			return UserPackage{}, gerr
+		}
+		pkg, perr := s.store.GetPackage(ctx, up.PackageID)
+		if perr != nil {
+			return UserPackage{}, perr
+		}
+		prevStatus = up.Status
+		applyRenewFields(&up, pkg, req.AddDays, req.AddTraffic, req.ResetUsage, now)
+		updated, err = s.store.UpdateUserPackage(ctx, up)
+		if err != nil {
+			return UserPackage{}, err
+		}
 	}
 	if updated.Status == StatusActive && (prevStatus != StatusActive || !updated.CredentialsSynced) {
-		if err := s.syncUpsertCredentials(ctx, updated, updated.PackageID); err == nil {
+		if allApplied, _ := s.syncUpsertCredentialsDetailed(ctx, updated, updated.PackageID); allApplied {
 			updated.CredentialsSynced = true
 			_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
 		}
@@ -775,20 +867,195 @@ func (s *Service) DeleteUserPackage(ctx context.Context, id int64) error {
 	return s.store.DeleteUserPackage(ctx, id)
 }
 
-// ApplyStatsReport ingests traffic increments for user packages, computes billed traffic using
-// direction (down vs both) and node multiplier (override > inbound default), and immediately enforces
-// expiry/exhaustion revocation or fallback downgrade.
-func (s *Service) ApplyStatsReport(ctx context.Context, report StatsReport) (*ApplyResult, error) {
-	result := &ApplyResult{}
-	touchedIDs := make(map[int64]struct{})
-	pkgCache := make(map[int64]Package)
-	now := s.now()
+// GetUserPackageForwardPolicy returns the package's forward multiplier and whether landing hops are billed.
+func (s *Service) GetUserPackageForwardPolicy(ctx context.Context, userPackageID int64) (float64, bool, error) {
+	if userPackageID <= 0 {
+		return 1.0, false, nil
+	}
+	up, err := s.store.GetUserPackage(ctx, userPackageID)
+	if err != nil {
+		return 1.0, false, err
+	}
+	pkg, err := s.store.GetPackage(ctx, up.PackageID)
+	if err != nil {
+		return 1.0, false, err
+	}
+	mult := pkg.ForwardMultiplier
+	if mult <= 0 {
+		mult = 1.0
+	}
+	return mult, pkg.BillLandingNodes, nil
+}
 
+// DeductForwardUsage accounts forward traffic through the unified billing state machine
+// so quota exhaustion triggers fallback package downgrade or hard revocation identically to Xray traffic.
+func (s *Service) DeductForwardUsage(ctx context.Context, userPackageID, upBytes, downBytes, billedBytes int64) (bool, bool, bool, string, error) {
+	if userPackageID <= 0 {
+		return false, false, false, "", nil
+	}
+	now := s.now()
+	updated, err := s.store.AddUserPackageUsage(ctx, userPackageID, upBytes, downBytes, billedBytes, now)
+	if err != nil {
+		return false, false, false, "", err
+	}
+	pkgCache := make(map[int64]Package)
+	s.enforceMu.Lock()
+	act := s.enforceOne(ctx, updated, now, pkgCache)
+	s.enforceMu.Unlock()
+
+	if act != nil {
+		switch act.Action {
+		case "degraded":
+			fbPkg, fbErr := s.store.GetPackage(ctx, act.ToPackageID)
+			if fbErr == nil && !fbPkg.AllowSelfForward {
+				return true, false, true, "degraded_no_self_forward", nil
+			}
+			return false, false, true, "degraded", nil
+		case StatusExhausted:
+			return true, false, false, "quota_exhausted", nil
+		case StatusExpired:
+			return false, true, false, "package_expired", nil
+		}
+	}
+	switch updated.Status {
+	case StatusExpired:
+		return false, true, false, "package_expired", nil
+	case StatusExhausted:
+		return true, false, false, "quota_exhausted", nil
+	case StatusDisabled:
+		return true, false, false, "package_disabled", nil
+	}
+	return false, false, false, "", nil
+}
+
+// ApplyStatsReport ingests traffic increments for user packages using batched lookups and a single
+// SQLite transaction, computes immutable SettledUserDelta entries, honors BillLandingNodes for
+// lite_landing servers, and immediately enforces expiry/exhaustion revocation or fallback downgrade.
+func (s *Service) ApplyStatsReport(ctx context.Context, report StatsReport) (*ApplyResult, error) {
+	start := time.Now()
+	s.reportsProcessed.Add(1)
+	defer func() {
+		s.totalDurationNs.Add(time.Since(start).Nanoseconds())
+	}()
+
+	result := &ApplyResult{
+		SettledDeltas: make([]SettledUserDelta, len(report.UserDeltas)),
+	}
+	if len(report.UserDeltas) == 0 {
+		return result, nil
+	}
+
+	now := s.now()
+	isLiteLanding := strings.EqualFold(strings.TrimSpace(report.ServerRole), "lite_landing")
+
+	// 1. Collect distinct emails.
+	emailSet := make(map[string]struct{}, len(report.UserDeltas))
+	emails := make([]string, 0, len(report.UserDeltas))
 	for _, delta := range report.UserDeltas {
 		email := strings.TrimSpace(delta.Email)
 		if email == "" {
 			continue
 		}
+		if _, seen := emailSet[email]; !seen {
+			emailSet[email] = struct{}{}
+			emails = append(emails, email)
+		}
+	}
+
+	// 2. Batch lookup user packages by email.
+	upByEmail := make(map[string]UserPackage, len(emails))
+	type batchLookupStore interface {
+		LookupUserPackagesByEmails(ctx context.Context, emails []string) (map[string]UserPackage, error)
+		LookupPackagesByIDs(ctx context.Context, ids []int64) (map[int64]Package, error)
+		LookupNodeMultipliersBatch(ctx context.Context, serverID int64, pairs []PkgInboundKey) (map[PkgInboundKey]MultiplierInfo, error)
+	}
+	if bls, ok := s.store.(batchLookupStore); ok {
+		loaded, err := bls.LookupUserPackagesByEmails(ctx, emails)
+		if err != nil {
+			s.batchErrors.Add(1)
+			return result, err
+		}
+		upByEmail = loaded
+	} else {
+		for _, email := range emails {
+			up, err := s.store.GetUserPackageByEmail(ctx, email)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				s.batchErrors.Add(1)
+				return result, err
+			}
+			upByEmail[email] = up
+		}
+	}
+
+	// 3. Collect distinct package IDs and (package_id, inbound_tag) keys.
+	pkgIDSet := make(map[int64]struct{}, len(upByEmail))
+	pkgIDs := make([]int64, 0, len(upByEmail))
+	pairSet := make(map[PkgInboundKey]struct{})
+	pairs := make([]PkgInboundKey, 0)
+	for _, delta := range report.UserDeltas {
+		email := strings.TrimSpace(delta.Email)
+		up, found := upByEmail[email]
+		if !found {
+			continue
+		}
+		if _, seen := pkgIDSet[up.PackageID]; !seen {
+			pkgIDSet[up.PackageID] = struct{}{}
+			pkgIDs = append(pkgIDs, up.PackageID)
+		}
+		inbTag := strings.TrimSpace(delta.InboundTag)
+		if inbTag != "" {
+			key := PkgInboundKey{PackageID: up.PackageID, InboundTag: inbTag}
+			if _, seen := pairSet[key]; !seen {
+				pairSet[key] = struct{}{}
+				pairs = append(pairs, key)
+			}
+		}
+	}
+
+	// 4. Batch lookup packages and multipliers.
+	pkgCache := make(map[int64]Package, len(pkgIDs))
+	multMap := make(map[PkgInboundKey]MultiplierInfo, len(pairs))
+	if bls, ok := s.store.(batchLookupStore); ok {
+		loadedPkgs, err := bls.LookupPackagesByIDs(ctx, pkgIDs)
+		if err != nil {
+			s.batchErrors.Add(1)
+			return result, err
+		}
+		pkgCache = loadedPkgs
+		loadedMults, err := bls.LookupNodeMultipliersBatch(ctx, report.ServerID, pairs)
+		if err != nil {
+			s.batchErrors.Add(1)
+			return result, err
+		}
+		multMap = loadedMults
+	} else {
+		for _, pid := range pkgIDs {
+			pkg, err := s.store.GetPackage(ctx, pid)
+			if err != nil {
+				s.batchErrors.Add(1)
+				return result, err
+			}
+			pkgCache[pid] = pkg
+		}
+		for _, key := range pairs {
+			ov, def, found, err := s.store.LookupNodeMultiplier(ctx, key.PackageID, report.ServerID, key.InboundTag)
+			if err != nil {
+				s.batchErrors.Add(1)
+				return result, err
+			}
+			multMap[key] = MultiplierInfo{Override: ov, InboundDefault: def, Found: found}
+		}
+	}
+
+	// 5. Compute immutable single-pass settlement & aggregate per user_package_id.
+	batchOrder := make([]int64, 0, len(upByEmail))
+	batchByID := make(map[int64]*UsageBatchItem, len(upByEmail))
+	for i, delta := range report.UserDeltas {
+		email := strings.TrimSpace(delta.Email)
+		inbTag := strings.TrimSpace(delta.InboundTag)
 		upBytes := delta.UpBytes
 		downBytes := delta.DownBytes
 		if upBytes < 0 {
@@ -797,55 +1064,118 @@ func (s *Service) ApplyStatsReport(ctx context.Context, report StatsReport) (*Ap
 		if downBytes < 0 {
 			downBytes = 0
 		}
+		if email == "" {
+			result.SettledDeltas[i] = SettledUserDelta{
+				Email: email, InboundTag: inbTag, UpBytes: upBytes, DownBytes: downBytes,
+				Multiplier: 1.0, BilledBytes: 0, BilledKnown: true, Unattributed: true,
+			}
+			continue
+		}
 		if upBytes == 0 && downBytes == 0 {
+			if up, found := upByEmail[email]; found {
+				pkg := pkgCache[up.PackageID]
+				result.SettledDeltas[i] = SettledUserDelta{
+					Username: up.Username, UserPackageID: up.ID, PackageID: up.PackageID,
+					Email: email, InboundTag: inbTag, UpBytes: 0, DownBytes: 0,
+					Multiplier: 1.0, BillingDirection: pkg.BillingDirection, BilledBytes: 0, BilledKnown: true,
+				}
+			} else {
+				result.SettledDeltas[i] = SettledUserDelta{
+					Email: email, InboundTag: inbTag, BilledBytes: 0, BilledKnown: true, Unattributed: true,
+				}
+			}
 			continue
 		}
 
-		up, err := s.store.GetUserPackageByEmail(ctx, email)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				result.SkippedEmails = append(result.SkippedEmails, email)
-				continue
+		up, found := upByEmail[email]
+		if !found {
+			result.SkippedEmails = append(result.SkippedEmails, email)
+			result.SettledDeltas[i] = SettledUserDelta{
+				Email: email, InboundTag: inbTag, UpBytes: upBytes, DownBytes: downBytes,
+				Multiplier: 1.0, BilledBytes: 0, BilledKnown: true, Unattributed: true,
 			}
-			return result, err
+			continue
 		}
-
 		pkg, ok := pkgCache[up.PackageID]
 		if !ok {
-			pkg, err = s.store.GetPackage(ctx, up.PackageID)
-			if err != nil {
-				return result, err
-			}
-			pkgCache[up.PackageID] = pkg
+			s.batchErrors.Add(1)
+			return result, ErrNotFound
 		}
 
 		multiplier := 1.0
-		if strings.TrimSpace(delta.InboundTag) != "" {
-			override, def, found, err := s.store.LookupNodeMultiplier(ctx, up.PackageID, report.ServerID, delta.InboundTag)
-			if err != nil {
-				return result, err
+		unattributed := false
+		if inbTag != "" {
+			if info, exists := multMap[PkgInboundKey{PackageID: up.PackageID, InboundTag: inbTag}]; exists && info.Found {
+				multiplier = ResolveMultiplier(info.Override, info.InboundDefault)
 			}
-			if found {
-				multiplier = ResolveMultiplier(override, def)
-			}
+		} else {
+			unattributed = true
 		}
+
+		if isLiteLanding && !pkg.BillLandingNodes {
+			result.SkippedLandingUsers++
+			result.SettledDeltas[i] = SettledUserDelta{
+				Username: up.Username, UserPackageID: up.ID, PackageID: up.PackageID,
+				Email: email, InboundTag: inbTag, UpBytes: upBytes, DownBytes: downBytes,
+				Multiplier: multiplier, BillingDirection: pkg.BillingDirection,
+				BilledBytes: 0, BilledKnown: true, Unattributed: unattributed,
+			}
+			continue
+		}
+
 		billed := CalculateBilledBytes(pkg.BillingDirection, upBytes, downBytes, multiplier)
-		if _, err := s.store.AddUserPackageUsage(ctx, up.ID, upBytes, downBytes, billed, now); err != nil {
-			return result, err
+		result.SettledDeltas[i] = SettledUserDelta{
+			Username: up.Username, UserPackageID: up.ID, PackageID: up.PackageID,
+			Email: email, InboundTag: inbTag, UpBytes: upBytes, DownBytes: downBytes,
+			Multiplier: multiplier, BillingDirection: pkg.BillingDirection,
+			BilledBytes: billed, BilledKnown: true, Unattributed: unattributed,
 		}
+		item, exists := batchByID[up.ID]
+		if !exists {
+			item = &UsageBatchItem{UserPackageID: up.ID}
+			batchByID[up.ID] = item
+			batchOrder = append(batchOrder, up.ID)
+		}
+		item.UpDelta += upBytes
+		item.DownDelta += downBytes
+		item.BilledDelta += billed
 		result.ProcessedUsers++
 		result.TotalBilled += billed
-		touchedIDs[up.ID] = struct{}{}
 	}
 
-	if len(touchedIDs) > 0 {
+	// 6. Commit all increments in ONE single SQLite transaction.
+	if len(batchOrder) > 0 {
+		items := make([]UsageBatchItem, 0, len(batchOrder))
+		for _, id := range batchOrder {
+			items = append(items, *batchByID[id])
+		}
+		var touchedSnapshots []UserPackage
+		type usageBatchStore interface {
+			ApplyUsageBatch(ctx context.Context, batch ReportUsageBatch) ([]UserPackage, error)
+		}
+		if ubs, ok := s.store.(usageBatchStore); ok {
+			var err error
+			touchedSnapshots, err = ubs.ApplyUsageBatch(ctx, ReportUsageBatch{Items: items, Now: now})
+			if err != nil {
+				s.batchErrors.Add(1)
+				return result, err
+			}
+		} else {
+			touchedSnapshots = make([]UserPackage, 0, len(items))
+			for _, item := range items {
+				up, err := s.store.AddUserPackageUsage(ctx, item.UserPackageID, item.UpDelta, item.DownDelta, item.BilledDelta, now)
+				if err != nil {
+					s.batchErrors.Add(1)
+					return result, err
+				}
+				touchedSnapshots = append(touchedSnapshots, up)
+			}
+		}
+		s.batchesCommitted.Add(1)
+
 		enforceReport := &EnforceReport{}
 		s.enforceMu.Lock()
-		for id := range touchedIDs {
-			up, err := s.store.GetUserPackage(ctx, id)
-			if err != nil {
-				continue
-			}
+		for _, up := range touchedSnapshots {
 			enforceReport.CheckedCount++
 			if act := s.enforceOne(ctx, up, now, pkgCache); act != nil {
 				tallyEnforceAction(enforceReport, *act)
@@ -894,10 +1224,10 @@ func (s *Service) ScanAndEnforce(ctx context.Context) (*EnforceReport, error) {
 		}
 		if restoreActive {
 			targets, _ := s.store.GetInboundTargets(ctx, updated.PackageID)
-			if err := s.syncUpsertCredentials(ctx, updated, updated.PackageID); err == nil {
+			if allApplied, err := s.syncUpsertCredentialsDetailed(ctx, updated, updated.PackageID); allApplied && err == nil {
 				_ = s.store.SetUserPackageCredentialsSynced(ctx, updated.ID, true)
 				act.UpsertedCount = len(targets)
-			} else {
+			} else if err != nil {
 				act.Error = err.Error()
 			}
 			if s.rateLimitHook != nil {
@@ -921,8 +1251,8 @@ func (s *Service) ScanAndEnforce(ctx context.Context) (*EnforceReport, error) {
 }
 
 func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time, pkgCache map[int64]Package) *EnforceAction {
-	// Retry credential removal if a previous revoke attempt failed.
-	if (up.Status == StatusExpired || up.Status == StatusExhausted) && !up.CredentialsSynced {
+	// Retry credential removal if a previous revoke/disable attempt failed or was queued offline.
+	if (up.Status == StatusExpired || up.Status == StatusExhausted || up.Status == StatusDisabled) && !up.CredentialsSynced {
 		targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 		if err != nil {
 			return &EnforceAction{
@@ -930,16 +1260,22 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 				Action: up.Status, Error: err.Error(),
 			}
 		}
-		if err := s.syncRemoveCredentials(ctx, up.CredentialEmail, targets); err != nil {
+		pendingTargets := s.filterUnappliedTargets(ctx, up.ID, targets, "remove")
+		allApplied, pushErr := s.syncRemoveCredentialsDetailed(ctx, up.ID, up.CredentialEmail, targets, pendingTargets)
+		if !allApplied || pushErr != nil {
+			msg := "pending server confirmation"
+			if pushErr != nil {
+				msg = pushErr.Error()
+			}
 			return &EnforceAction{
 				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
-				Action: up.Status, Error: err.Error(),
+				Action: up.Status, Error: msg,
 			}
 		}
 		_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
 		return &EnforceAction{
 			UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
-			Action: up.Status, RemovedCount: len(targets),
+			Action: up.Status, RemovedCount: len(pendingTargets),
 		}
 	}
 
@@ -967,6 +1303,33 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		}
 	}
 	if reason == "" {
+		// Converge previously failed/queued credential upserts for active/degraded packages.
+		if !up.CredentialsSynced {
+			targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
+			if err != nil {
+				return &EnforceAction{
+					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
+					Action: "upsert_retry", Error: err.Error(),
+				}
+			}
+			pendingTargets := s.filterUnappliedTargets(ctx, up.ID, targets, "upsert")
+			allApplied, pushErr := s.syncUpsertTargetsDetailed(ctx, up, targets, pendingTargets)
+			if allApplied && pushErr == nil {
+				_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
+				return &EnforceAction{
+					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
+					Action: "upsert_retry", UpsertedCount: len(pendingTargets),
+				}
+			}
+			msg := "pending server confirmation"
+			if pushErr != nil {
+				msg = pushErr.Error()
+			}
+			return &EnforceAction{
+				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
+				Action: "upsert_retry", Error: msg,
+			}
+		}
 		return nil
 	}
 
@@ -995,15 +1358,24 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			newTargets, _ := s.store.GetInboundTargets(ctx, fbPkg.ID)
 			removeDiff := diffTargets(oldTargets, newTargets)
 			var pushErr error
+			allApplied := true
 			if len(removeDiff) > 0 {
-				pushErr = s.syncRemoveCredentials(ctx, degraded.CredentialEmail, removeDiff)
+				var ok bool
+				ok, pushErr = s.syncRemoveCredentialsDetailed(ctx, degraded.ID, degraded.CredentialEmail, removeDiff, removeDiff)
+				if !ok {
+					allApplied = false
+				}
 			}
 			if len(newTargets) > 0 {
-				if err := s.syncUpsertCredentials(ctx, degraded, fbPkg.ID); err != nil && pushErr == nil {
+				ok, err := s.syncUpsertTargetsDetailed(ctx, degraded, newTargets, newTargets)
+				if !ok {
+					allApplied = false
+				}
+				if err != nil && pushErr == nil {
 					pushErr = err
 				}
 			}
-			if pushErr == nil {
+			if allApplied && pushErr == nil {
 				_ = s.store.SetUserPackageCredentialsSynced(ctx, degraded.ID, true)
 			}
 			if s.rateLimitHook != nil {
@@ -1037,8 +1409,8 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 	if !transitioned {
 		return nil
 	}
-	pushErr := s.syncRemoveCredentials(ctx, up.CredentialEmail, oldTargets)
-	if pushErr == nil {
+	allApplied, pushErr := s.syncRemoveCredentialsDetailed(ctx, up.ID, up.CredentialEmail, oldTargets, oldTargets)
+	if allApplied && pushErr == nil {
 		_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
 	}
 	if s.rateLimitHook != nil {
@@ -1113,7 +1485,7 @@ func (s *Service) BuildUserPackageSubscriptionBundle(ctx context.Context, userPk
 	now := s.now()
 	effLimit := EffectiveTrafficLimit(up.TrafficLimitBytes, pkg.TrafficLimitBytes)
 	switch {
-	case up.Status == StatusDisabled:
+	case !pkg.Enabled || up.Status == StatusDisabled:
 		return &SubscriptionBundle{UserPackageID: up.ID, Status: StatusDisabled, Notice: "package disabled", Nodes: []SubscriptionNode{}}, nil
 	case up.Status == StatusExpired || (up.ExpiresAt != nil && !up.ExpiresAt.After(now)):
 		return &SubscriptionBundle{UserPackageID: up.ID, Status: StatusExpired, Notice: "package expired", Nodes: []SubscriptionNode{}}, nil
@@ -1397,7 +1769,7 @@ func (s *Service) RedeemCode(ctx context.Context, req RedeemRequest) (*RedeemRes
 	}
 
 	if needSync && up != nil {
-		if err := s.syncUpsertCredentials(ctx, *up, up.PackageID); err == nil {
+		if allApplied, _ := s.syncUpsertCredentialsDetailed(ctx, *up, up.PackageID); allApplied {
 			up.CredentialsSynced = true
 			_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
 		}
@@ -1413,6 +1785,82 @@ func (s *Service) RedeemCode(ctx context.Context, req RedeemRequest) (*RedeemRes
 	}, nil
 }
 
+func (s *Service) filterUnappliedTargets(ctx context.Context, userPackageID int64, allTargets []InboundTarget, action string) []InboundTarget {
+	type syncListStore interface {
+		ListUserPackageServerSyncs(ctx context.Context, userPackageID int64) ([]UserPackageServerSync, error)
+	}
+	ls, ok := s.store.(syncListStore)
+	if !ok || len(allTargets) == 0 {
+		return allTargets
+	}
+	rows, err := ls.ListUserPackageServerSyncs(ctx, userPackageID)
+	if err != nil || len(rows) == 0 {
+		return allTargets
+	}
+	applied := make(map[int64]bool, len(rows))
+	for _, r := range rows {
+		if r.Action == action && r.State == SyncStateApplied {
+			applied[r.ServerID] = true
+		}
+	}
+	if len(applied) == 0 {
+		return allTargets
+	}
+	pending := make([]InboundTarget, 0, len(allTargets))
+	for _, t := range allTargets {
+		if !applied[t.ServerID] {
+			pending = append(pending, t)
+		}
+	}
+	return pending
+}
+
+func (s *Service) recordConfirmedOutcomes(ctx context.Context, userPackageID int64, action string, allTargets, attemptedTargets []InboundTarget, outcomes map[int64]SyncServerOutcome, callErr error) bool {
+	validSrvIDs := uniqueServerIDs(allTargets)
+	attemptedSrvs := uniqueServerIDs(attemptedTargets)
+	updates := make([]UserPackageServerSync, 0, len(attemptedSrvs))
+	allAttemptedApplied := callErr == nil
+	for _, sid := range attemptedSrvs {
+		oc, hasOutcome := outcomes[sid]
+		rec := UserPackageServerSync{
+			UserPackageID:   userPackageID,
+			ServerID:        sid,
+			Action:          action,
+			RequiredVersion: oc.Version,
+		}
+		switch {
+		case hasOutcome && oc.Applied && oc.Err == nil:
+			rec.State = SyncStateApplied
+		case hasOutcome && oc.Queued:
+			rec.State = SyncStateDispatched
+			if oc.Err != nil {
+				rec.LastError = oc.Err.Error()
+			}
+			allAttemptedApplied = false
+		default:
+			rec.State = SyncStateFailed
+			if hasOutcome && oc.Err != nil {
+				rec.LastError = oc.Err.Error()
+			} else if callErr != nil {
+				rec.LastError = callErr.Error()
+			}
+			allAttemptedApplied = false
+		}
+		updates = append(updates, rec)
+	}
+	type syncRecordStore interface {
+		RecordUserPackageServerSyncs(ctx context.Context, userPackageID int64, validServerIDs []int64, updates []UserPackageServerSync) (bool, error)
+	}
+	if rs, ok := s.store.(syncRecordStore); ok {
+		allApplied, err := rs.RecordUserPackageServerSyncs(ctx, userPackageID, validSrvIDs, updates)
+		if err != nil {
+			return false
+		}
+		return allApplied && callErr == nil
+	}
+	return allAttemptedApplied
+}
+
 func (s *Service) syncRemoveCredentials(ctx context.Context, email string, targets []InboundTarget) error {
 	if s.pusher == nil || len(targets) == 0 {
 		return nil
@@ -1420,21 +1868,60 @@ func (s *Service) syncRemoveCredentials(ctx context.Context, email string, targe
 	return s.pusher.RemoveUserFromServers(ctx, email, targets)
 }
 
-func (s *Service) syncUpsertCredentials(ctx context.Context, up UserPackage, packageID int64) error {
+func (s *Service) syncRemoveCredentialsDetailed(ctx context.Context, userPackageID int64, email string, allTargets, pendingTargets []InboundTarget) (bool, error) {
+	if s.pusher == nil || len(allTargets) == 0 {
+		return true, nil
+	}
+	if cp, ok := s.pusher.(ConfirmedAgentPusher); ok {
+		if len(pendingTargets) == 0 {
+			return s.recordConfirmedOutcomes(ctx, userPackageID, "remove", allTargets, nil, nil, nil), nil
+		}
+		outcomes, err := cp.RemoveUserFromServersConfirmed(ctx, email, pendingTargets)
+		allApplied := s.recordConfirmedOutcomes(ctx, userPackageID, "remove", allTargets, pendingTargets, outcomes, err)
+		return allApplied, err
+	}
+	if len(pendingTargets) == 0 {
+		return true, nil
+	}
+	err := s.pusher.RemoveUserFromServers(ctx, email, pendingTargets)
+	return err == nil, err
+}
+
+func (s *Service) syncUpsertCredentialsDetailed(ctx context.Context, up UserPackage, packageID int64) (bool, error) {
 	if s.pusher == nil {
-		return nil
+		return true, nil
 	}
 	targets, err := s.store.GetInboundTargets(ctx, packageID)
 	if err != nil || len(targets) == 0 {
-		return err
+		return err == nil, err
 	}
-	return s.pusher.UpsertUserOnServers(ctx, UserCredential{
+	return s.syncUpsertTargetsDetailed(ctx, up, targets, targets)
+}
+
+func (s *Service) syncUpsertTargetsDetailed(ctx context.Context, up UserPackage, allTargets, pendingTargets []InboundTarget) (bool, error) {
+	if s.pusher == nil || len(allTargets) == 0 {
+		return true, nil
+	}
+	cred := UserCredential{
 		UserPackageID:    up.ID,
 		Username:         up.Username,
 		CredentialEmail:  up.CredentialEmail,
 		CredentialUUID:   up.CredentialUUID,
 		CredentialSecret: up.CredentialSecret,
-	}, targets)
+	}
+	if cp, ok := s.pusher.(ConfirmedAgentPusher); ok {
+		if len(pendingTargets) == 0 {
+			return s.recordConfirmedOutcomes(ctx, up.ID, "upsert", allTargets, nil, nil, nil), nil
+		}
+		outcomes, err := cp.UpsertUserOnServersConfirmed(ctx, cred, pendingTargets)
+		allApplied := s.recordConfirmedOutcomes(ctx, up.ID, "upsert", allTargets, pendingTargets, outcomes, err)
+		return allApplied, err
+	}
+	if len(pendingTargets) == 0 {
+		return true, nil
+	}
+	err := s.pusher.UpsertUserOnServers(ctx, cred, pendingTargets)
+	return err == nil, err
 }
 
 func diffTargets(oldTargets, newTargets []InboundTarget) []InboundTarget {

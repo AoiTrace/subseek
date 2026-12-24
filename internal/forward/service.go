@@ -971,6 +971,159 @@ func (s *Service) ListLinkTests(ctx context.Context, chainID string, limit int) 
 	return s.store.ListLinkTests(ctx, chainID, limit)
 }
 
+type billingServiceAdapter struct {
+	svc ForwardBillingService
+}
+
+// NewBillingServiceAdapter adapts billing.Service (via ForwardBillingService) into forward.BillingDeductor
+// and LandingHopBillingPolicy so quota exhaustion goes through the unified billing state machine.
+func NewBillingServiceAdapter(svc ForwardBillingService) BillingDeductor {
+	if svc == nil {
+		return nil
+	}
+	return &billingServiceAdapter{svc: svc}
+}
+
+func (a *billingServiceAdapter) GetForwardMultiplier(ctx context.Context, userPackageID int64) (float64, error) {
+	mult, _, err := a.svc.GetUserPackageForwardPolicy(ctx, userPackageID)
+	if err != nil {
+		return 1.0, err
+	}
+	return clampMultiplier(mult), nil
+}
+
+func (a *billingServiceAdapter) ShouldBillLandingHop(ctx context.Context, userPackageID int64) (bool, error) {
+	_, billLanding, err := a.svc.GetUserPackageForwardPolicy(ctx, userPackageID)
+	if err != nil {
+		return false, err
+	}
+	return billLanding, nil
+}
+
+func (a *billingServiceAdapter) DeductForwardTraffic(ctx context.Context, req ForwardBillingDeduction) (ForwardBillingResult, error) {
+	exhausted, expired, _, reason, err := a.svc.DeductForwardUsage(ctx, req.UserPackageID, req.UpBytes, req.DownBytes, req.BilledBytes)
+	if err != nil {
+		return ForwardBillingResult{}, err
+	}
+	return ForwardBillingResult{
+		Exhausted: exhausted,
+		Expired:   expired,
+		Reason:    reason,
+	}, nil
+}
+
+// IsChainAuthorizedForPackage is the canonical check determining whether a user package may use chain.
+// When pkg.AllowedForwardChains is empty, all enabled globally self-forwardable chains are allowed.
+// When non-empty, chain.ID must appear in pkg.AllowedForwardChains.
+func IsChainAuthorizedForPackage(pkg *UserForwardPackageQuota, chain *ChainRecord) bool {
+	if pkg == nil || !pkg.AllowSelfForward || chain == nil || !chain.Enabled || !chain.AllowUserSelfForward {
+		return false
+	}
+	if len(pkg.AllowedForwardChains) == 0 {
+		return true
+	}
+	for _, id := range pkg.AllowedForwardChains {
+		if strings.TrimSpace(id) == chain.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// ReconcilePackageAuthorization disables enabled user forward rules belonging to packageID
+// that are no longer authorized under allowSelfForward/allowedChains, and re-syncs affected servers.
+func (s *Service) ReconcilePackageAuthorization(ctx context.Context, packageID int64, allowSelfForward bool, allowedChains []string) (int, error) {
+	if packageID <= 0 {
+		return 0, nil
+	}
+	allowedSet := make(map[string]struct{}, len(allowedChains))
+	for _, cid := range allowedChains {
+		if trimmed := strings.TrimSpace(cid); trimmed != "" {
+			allowedSet[trimmed] = struct{}{}
+		}
+	}
+	rows, err := s.store.db.QueryContext(ctx, `
+		SELECT fr.id, COALESCE(fr.chain_id, ''), fr.server_id
+		FROM forward_rules fr
+		JOIN user_packages up ON up.id = fr.user_package_id
+		WHERE up.package_id = ? AND fr.owner_username != '' AND fr.enabled = 1`, packageID)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	type ruleTarget struct {
+		id       string
+		chainID  string
+		serverID int64
+	}
+	var toDisable []ruleTarget
+	for rows.Next() {
+		var rt ruleTarget
+		if err := rows.Scan(&rt.id, &rt.chainID, &rt.serverID); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if !allowSelfForward {
+			toDisable = append(toDisable, rt)
+			continue
+		}
+		if len(allowedSet) > 0 {
+			if _, ok := allowedSet[rt.chainID]; !ok {
+				toDisable = append(toDisable, rt)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	if len(toDisable) == 0 {
+		return 0, nil
+	}
+
+	nowStr := formatSQLiteTime(s.now())
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	serverSet := make(map[int64]struct{})
+	disabled := 0
+	for _, rt := range toDisable {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE forward_rules
+			SET enabled = 0, status_reason = 'package_policy_revoked', updated_at = ?
+			WHERE id = ? AND enabled = 1`, nowStr, rt.id)
+		if err != nil {
+			return 0, err
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			disabled++
+			if rt.serverID > 0 {
+				serverSet[rt.serverID] = struct{}{}
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.dispatcher != nil && len(serverSet) > 0 {
+		srvs := make([]int64, 0, len(serverSet))
+		for sid := range serverSet {
+			srvs = append(srvs, sid)
+		}
+		sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
+		for _, sid := range srvs {
+			_ = s.SyncServer(ctx, sid)
+		}
+	}
+	return disabled, nil
+}
+
 // --- Traffic delta ingestion & multiplier-based quota deduction ---
 
 // IngestForwardDeltas processes stats.report forward_deltas:
@@ -1045,6 +1198,17 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 		}
 
 		if userPkgID > 0 && s.billing != nil {
+			shouldBill := hopIdx == 0
+			if hopIdx > 0 {
+				if lp, ok := s.billing.(LandingHopBillingPolicy); ok {
+					if billLanding, lerr := lp.ShouldBillLandingHop(ctx, userPkgID); lerr == nil && billLanding {
+						shouldBill = true
+					}
+				}
+			}
+			if !shouldBill {
+				continue
+			}
 			bres, err := s.billing.DeductForwardTraffic(ctx, ForwardBillingDeduction{
 				UserPackageID: userPkgID,
 				UpBytes:       d.UpBytes,
@@ -1139,10 +1303,27 @@ func (s *Service) GetUserQuota(ctx context.Context, username string) (*UserQuota
 	for _, srv := range servers {
 		srvMap[srv.ID] = srv
 	}
+	activeSelfPkgs := make([]*UserForwardPackageQuota, 0, len(pkgs))
+	for i := range pkgs {
+		p := &pkgs[i]
+		if (p.Status == "active" || p.Status == "degraded") && p.AllowSelfForward {
+			activeSelfPkgs = append(activeSelfPkgs, p)
+		}
+	}
 	authChains := make([]AuthorizedEntryChain, 0, len(chains))
 	for _, c := range chains {
 		entryID := s.resolveChainEntryServerID(&c)
 		if entryID <= 0 {
+			continue
+		}
+		allowed := false
+		for _, pkg := range activeSelfPkgs {
+			if IsChainAuthorizedForPackage(pkg, &c) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
 			continue
 		}
 		entryHost := srvMap[entryID].Host
@@ -1187,7 +1368,7 @@ func (s *Service) validateUserPackageQuota(ctx context.Context, username string,
 	if chosen == nil {
 		return nil, fmt.Errorf("%w: package instance not found for user", ErrForbidden)
 	}
-	if chosen.Status != "active" {
+	if chosen.Status != "active" && chosen.Status != "degraded" {
 		return nil, fmt.Errorf("%w: package status is %s", ErrPackageInactive, chosen.Status)
 	}
 	if !chosen.AllowSelfForward {
@@ -1267,8 +1448,8 @@ func (s *Service) CreateUserRule(ctx context.Context, username string, req UserR
 		}
 		return nil, err
 	}
-	if !chain.Enabled || !chain.AllowUserSelfForward {
-		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user self-forwarding", ErrForbidden)
+	if !IsChainAuthorizedForPackage(pkg, chain) {
+		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
 	}
 	entryServerID := s.resolveChainEntryServerID(chain)
 	if entryServerID <= 0 {
@@ -1348,10 +1529,33 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 	if existing.OwnerUsername == "" || existing.OwnerUsername != username {
 		return nil, fmt.Errorf("%w: cannot modify rule owned by another user", ErrForbidden)
 	}
-	pkg, err := s.validateUserPackageQuota(ctx, username, existing.UserPackageID, false)
+	targetPkgID := existing.UserPackageID
+	if req.UserPackageID > 0 {
+		targetPkgID = req.UserPackageID
+	}
+	pkg, err := s.validateUserPackageQuota(ctx, username, targetPkgID, false)
 	if err != nil {
 		return nil, err
 	}
+	targetChainID := existing.ChainID
+	if strings.TrimSpace(req.ChainID) != "" {
+		targetChainID = strings.TrimSpace(req.ChainID)
+	}
+	chain, err := s.store.GetChain(ctx, targetChainID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
+		}
+		return nil, err
+	}
+	if !IsChainAuthorizedForPackage(pkg, chain) {
+		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
+	}
+	entryServerID := s.resolveChainEntryServerID(chain)
+	if entryServerID <= 0 {
+		return nil, fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
+	}
+	oldServerID := existing.ServerID
 
 	proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, existing.Protocol)))
 	if !isValidProtocol(proto) {
@@ -1374,11 +1578,14 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 	if portEnd == 0 && req.ListenPort == 0 {
 		portEnd = existing.PortEnd
 	}
-	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, existing.ServerID, proto, listenPort, portEnd, targetPort, targetPortEnd, existing.ID)
+	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, entryServerID, proto, listenPort, portEnd, targetPort, targetPortEnd, existing.ID)
 	if err != nil {
 		return nil, err
 	}
 
+	existing.ChainID = chain.ID
+	existing.UserPackageID = pkg.UserPackageID
+	existing.ServerID = entryServerID
 	existing.Protocol = proto
 	existing.ListenPort = lPort
 	existing.PortEnd = lEnd
@@ -1386,6 +1593,18 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 	existing.Targets = []string{targetHost}
 	existing.TargetPort = tPort
 	existing.TargetPortEnd = tEnd
+	existing.RealIPMode = defaultStr(chain.RealIPMode, RealIPNone)
+	existing.UOAEnabled = chain.UOAEnabled
+	existing.StickyIP = chain.StickyIP
+	existing.StickyTTLSec = defaultInt(chain.StickyTTLSec, 300)
+	switch chain.RealIPMode {
+	case RealIPProxyV1:
+		existing.ProxyProtocol = "v1"
+	case RealIPProxyV2:
+		existing.ProxyProtocol = "v2"
+	default:
+		existing.ProxyProtocol = ""
+	}
 	if pkg.SpeedLimitMbps > 0 {
 		existing.SpeedLimitBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
 	} else {
@@ -1404,7 +1623,10 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 		return nil, err
 	}
 	if s.dispatcher != nil {
-		_ = s.SyncServer(ctx, existing.ServerID)
+		_ = s.SyncServer(ctx, entryServerID)
+		if oldServerID > 0 && oldServerID != entryServerID {
+			_ = s.SyncServer(ctx, oldServerID)
+		}
 	}
 	return s.store.GetRule(ctx, existing.ID)
 }

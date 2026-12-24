@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,6 +69,7 @@ func (h *XrayInboundHandler) RegisterRoutes(mux *http.ServeMux, tokenStore *auth
 
 	mux.Handle("GET /api/xray/inbounds", admin(h.listInbounds))
 	mux.Handle("POST /api/xray/inbounds", admin(h.createInbound))
+	mux.Handle("POST /api/xray/inbounds/reconcile-nodes", admin(h.reconcileNodes))
 	mux.Handle("GET /api/xray/inbounds/{id}", admin(h.getInbound))
 	mux.Handle("PUT /api/xray/inbounds/{id}", admin(h.updateInbound))
 	mux.Handle("DELETE /api/xray/inbounds/{id}", admin(h.deleteInbound))
@@ -260,17 +262,25 @@ func (h *XrayInboundHandler) createInbound(w http.ResponseWriter, r *http.Reques
 			nginxMsgID = id
 		}
 	}
+	var nodeSyncErr string
 	if h.nodeSyncer != nil {
-		_ = h.nodeSyncer.SyncInbound(r.Context(), rec.ID)
+		if syncErr := h.nodeSyncer.SyncInbound(r.Context(), rec.ID); syncErr != nil {
+			log.Printf("WARN: nodesync failed after creating inbound %d: %v", rec.ID, syncErr)
+			nodeSyncErr = syncErr.Error()
+		}
 	}
 	if h.onConfigChanged != nil {
 		h.onConfigChanged(r.Context(), rec.ServerID)
 	}
-	respondJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"inbound":          rec,
 		"preview":          built,
 		"nginx_deploy_msg": nginxMsgID,
-	})
+	}
+	if nodeSyncErr != "" {
+		resp["node_sync_error"] = nodeSyncErr
+	}
+	respondJSON(w, http.StatusCreated, resp)
 }
 
 func (h *XrayInboundHandler) updateInbound(w http.ResponseWriter, r *http.Request) {
@@ -323,13 +333,21 @@ func (h *XrayInboundHandler) updateInbound(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	var nodeSyncErr string
 	if h.nodeSyncer != nil {
-		_ = h.nodeSyncer.SyncInbound(r.Context(), existing.ID)
+		if syncErr := h.nodeSyncer.SyncInbound(r.Context(), existing.ID); syncErr != nil {
+			log.Printf("WARN: nodesync failed after updating inbound %d: %v", existing.ID, syncErr)
+			nodeSyncErr = syncErr.Error()
+		}
 	}
 	if h.onConfigChanged != nil {
 		h.onConfigChanged(r.Context(), existing.ServerID)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"inbound": existing, "preview": built})
+	resp := map[string]any{"inbound": existing, "preview": built}
+	if nodeSyncErr != "" {
+		resp["node_sync_error"] = nodeSyncErr
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 func (h *XrayInboundHandler) deleteInbound(w http.ResponseWriter, r *http.Request) {
@@ -347,13 +365,39 @@ func (h *XrayInboundHandler) deleteInbound(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	var nodeSyncErr string
 	if h.nodeSyncer != nil {
-		_ = h.nodeSyncer.RemoveInboundNodes(r.Context(), id)
+		if syncErr := h.nodeSyncer.RemoveInboundNodes(r.Context(), id); syncErr != nil {
+			log.Printf("WARN: nodesync failed removing nodes for inbound %d: %v", id, syncErr)
+			nodeSyncErr = syncErr.Error()
+		}
 	}
 	if h.onConfigChanged != nil && existing != nil {
 		h.onConfigChanged(r.Context(), existing.ServerID)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	resp := map[string]any{"deleted": true}
+	if nodeSyncErr != "" {
+		resp["node_sync_error"] = nodeSyncErr
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+func (h *XrayInboundHandler) reconcileNodes(w http.ResponseWriter, r *http.Request) {
+	reconciler, ok := h.nodeSyncer.(interface{ ReconcileAll(context.Context) error })
+	if !ok || reconciler == nil {
+		writeError(w, http.StatusNotImplemented, errors.New("node sync reconciliation not configured"))
+		return
+	}
+	if err := reconciler.ReconcileAll(r.Context()); err != nil {
+		log.Printf("WARN: nodesync reconcile-nodes failed: %v", err)
+		respondJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":              false,
+			"reconciled":      false,
+			"node_sync_error": err.Error(),
+		})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "reconciled": true})
 }
 
 func (h *XrayInboundHandler) listLoadBalancers(w http.ResponseWriter, r *http.Request) {

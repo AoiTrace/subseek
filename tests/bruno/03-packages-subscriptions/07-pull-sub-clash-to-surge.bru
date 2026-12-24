@@ -1,0 +1,33 @@
+meta {
+  name: 07 Pull Sub Clash-to-Surge
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/api/clash/subscribe?token={{aliceSubToken}}&pkg={{aliceSubShortCode}}&t=clash-to-surge
+  body: none
+  auth: inherit
+}
+
+params:query {
+  token: {{aliceSubToken}}
+  pkg: {{aliceSubShortCode}}
+  t: clash-to-surge
+}
+
+headers {
+  User-Agent: Surge iOS/3300
+}
+
+tests {
+  test("C-01: Clash-to-Surge profile includes [Proxy], SS2022 composite password, and userinfo header", function() {
+    expect(res.status).to.equal(200);
+    const ui = String(res.headers["subscription-userinfo"] || "");
+    expect(ui).to.include("total=107374182400");
+    const body = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
+    expect(body).to.include("[Proxy]");
+    expect(body).to.include("bruno-ss2022-8388");
+    expect(body).to.include(bru.getVar("ssServerKey") + ":");
+  });
+}

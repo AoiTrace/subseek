@@ -331,6 +331,11 @@ func TestPhase3BidirectionalNodesSyncUserExitsAndURIs(t *testing.T) {
 		t.Fatalf("unexpected URI matrix output: %+v", uriOut.Items)
 	}
 
+	// Bind alice's package 1 to the created inbound so routed exit resolves an authorized parent inbound and real credential.
+	if _, err := repo.DB().Exec(`INSERT INTO package_node_settings (package_id, inbound_id, enabled) VALUES (1, ?, 1)`, inbID); err != nil {
+		t.Fatalf("bind package_node_settings: %v", err)
+	}
+
 	// Non-silent routed exit creates virtual node in /api/admin/nodes and fires onConfigChanged.
 	beforeChanged := len(*changed)
 	exResp := doServerJSONReq(mux, "POST", "/api/user/routed-exits", aliceTok, map[string]any{

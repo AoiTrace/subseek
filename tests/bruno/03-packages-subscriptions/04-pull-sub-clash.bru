@@ -1,0 +1,35 @@
+meta {
+  name: 04 Pull Sub Clash
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/api/clash/subscribe?token={{aliceSubToken}}&pkg={{aliceSubShortCode}}
+  body: none
+  auth: inherit
+}
+
+params:query {
+  token: {{aliceSubToken}}
+  pkg: {{aliceSubShortCode}}
+}
+
+headers {
+  User-Agent: clash-verge/v1.7.0
+}
+
+tests {
+  test("C-01/C-02: Clash subscription has userinfo header, alice UUID, and SS2022 composite password", function() {
+    expect(res.status).to.equal(200);
+    const ui = String(res.headers["subscription-userinfo"] || "");
+    expect(ui).to.include("upload=");
+    expect(ui).to.include("download=");
+    expect(ui).to.include("total=107374182400");
+    expect(ui).to.include("expire=");
+    const body = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
+    expect(body).to.include(bru.getVar("aliceCredUUID"));
+    const ssServerKey = bru.getVar("ssServerKey");
+    expect(body).to.include(ssServerKey + ":");
+  });
+}

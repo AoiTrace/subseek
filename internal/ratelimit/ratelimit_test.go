@@ -245,8 +245,10 @@ func TestSpeedMonitorSustainedAndRecoveryAndCooldown(t *testing.T) {
 		t.Fatalf("expected applied 10 Mbps audit, got %+v", audits)
 	}
 	evs := pusher.drain()
-	if len(evs) != 2 || evs[0].Payload.Users[0].SpeedLimitBPS != MbpsToBytesPerSec(10) || evs[0].Payload.Users[0].TempUntilUnix == 0 {
-		t.Fatalf("expected temp limit push on both servers, got %+v", evs)
+	if len(evs) != 2 || evs[0].Payload.Users[0].SpeedLimitBPS != MbpsToBytesPerSec(80) ||
+		evs[0].Payload.Users[0].TempSpeedLimitBPS != MbpsToBytesPerSec(10) ||
+		evs[0].Payload.Users[0].TempUntilUnix == 0 {
+		t.Fatalf("expected base=80 Mbps and temp=10 Mbps push on both servers, got %+v", evs)
 	}
 
 	// Advance past duration (120s) -> auto-expires, restores normal 80/50 Mbps, writes expired audit, enters 60s cooldown.

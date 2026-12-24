@@ -67,7 +67,6 @@ interface InboundWizardDialogProps {
 const SS_METHODS = [
   '2022-blake3-aes-128-gcm',
   '2022-blake3-aes-256-gcm',
-  '2022-blake3-chacha20-poly1305',
   'aes-256-gcm',
   'aes-128-gcm',
   'chacha20-ietf-poly1305',

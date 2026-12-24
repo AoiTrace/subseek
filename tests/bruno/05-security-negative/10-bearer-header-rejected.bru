@@ -1,0 +1,21 @@
+meta {
+  name: 10 Bearer Header Rejected
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{baseUrl}}/api/admin/packages
+  body: none
+  auth: inherit
+}
+
+headers {
+  Authorization: Bearer {{adminToken}}
+}
+
+tests {
+  test("wrong auth scheme Authorization: Bearer is rejected (401)", function() {
+    expect(res.status).to.equal(401);
+  });
+}

@@ -1,0 +1,21 @@
+meta {
+  name: 07 Delete SS2022 Inbound
+  type: http
+  seq: 7
+}
+
+delete {
+  url: {{baseUrl}}/api/xray/inbounds/{{ssInboundId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete SS2022 inbound", function() {
+    expect(res.status).to.equal(200);
+  });
+}

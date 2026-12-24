@@ -39,7 +39,7 @@ export interface NavLink {
 }
 
 /**
- * 管理员主导航 8 项（对齐 mmw.111.re 分组，避免 25 个按钮挤压顶栏）。
+ * 管理员主导航 8 项（按核心高频业务域分组，避免顶栏入口过多挤压布局）。
  */
 export const adminPrimaryNavLinks: NavLink[] = [
   { title: '流量信息', to: '/', icon: Activity },

@@ -1,0 +1,31 @@
+meta {
+  name: 07 SSRF Forward Metadata IP
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{baseUrl}}/api/user/forward/rules
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+body:json {
+  {
+    "user_package_id": {{aliceUserPkgId}},
+    "chain_id": "{{allowedChainId}}",
+    "target_host": "169.254.169.254",
+    "target_port": 80,
+    "protocol": "tcp"
+  }
+}
+
+tests {
+  test("SSRF: forward rule to metadata IP 169.254.169.254 is blocked", function() {
+    expect([400, 403, 422]).to.include(res.status);
+  });
+}

@@ -1,0 +1,23 @@
+meta {
+  name: 08 Alice Sub Token
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/api/user/token
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("alice sub token retrieved", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.token).to.be.a("string").and.not.empty;
+    bru.setVar("aliceSubToken", res.body.token);
+  });
+}

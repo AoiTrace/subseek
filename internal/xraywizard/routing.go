@@ -495,13 +495,15 @@ func (s *SQLUserExitStore) DeleteUserExit(ctx context.Context, id int64) error {
 
 // RoutingCompileInput supplies all data required to compile server Xray outbounds, balancers, and rules.
 type RoutingCompileInput struct {
-	ServerID      int64
-	Inbounds      []InboundRecord
-	LoadBalancers []LoadBalancerRecord
-	UserExits     []UserExitRecord
-	LandingTags   map[int64]string    // landing server_id -> outbound tag on this relay
-	UserEmails    map[string][]string // username -> credential_email list
-	DecryptFunc   func(enc string) (string, error)
+	ServerID             int64
+	Inbounds             []InboundRecord
+	LoadBalancers        []LoadBalancerRecord
+	UserExits            []UserExitRecord
+	LandingTags          map[int64]string    // landing server_id -> outbound tag on this relay
+	UserEmails           map[string][]string // username -> credential_email list
+	UserPackageEmails    map[int64][]string  // user_package_id -> runtime emails compiled on this server
+	CompositeByBaseEmail map[string][]string // base credential_email -> runtime composite emails on this server
+	DecryptFunc          func(enc string) (string, error)
 }
 
 // CompiledXrayRouting is ready to merge into a server's full Xray JSON config.
@@ -568,7 +570,7 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 		if ue.ServerID != nil && *ue.ServerID != in.ServerID {
 			continue
 		}
-		emails := resolveUserExitEmails(ue, in.UserEmails)
+		emails := resolveUserExitEmails(ue, in)
 		if len(emails) == 0 {
 			continue
 		}
@@ -677,17 +679,62 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 	return res, nil
 }
 
-func resolveUserExitEmails(ue UserExitRecord, userEmails map[string][]string) []string {
+func resolveUserExitEmails(ue UserExitRecord, in RoutingCompileInput) []string {
 	if ue.CredentialEmail != "" {
+		if !strings.Contains(ue.CredentialEmail, "::") && len(in.CompositeByBaseEmail[ue.CredentialEmail]) > 0 {
+			list := in.CompositeByBaseEmail[ue.CredentialEmail]
+			cp := make([]string, len(list))
+			copy(cp, list)
+			return cp
+		}
 		return []string{ue.CredentialEmail}
 	}
 	if ue.UserPackageID != nil {
-		return []string{fmt.Sprintf("p%d-%s", *ue.UserPackageID, ue.Username)}
+		if in.UserPackageEmails != nil {
+			list := in.UserPackageEmails[*ue.UserPackageID]
+			if len(list) == 0 {
+				return nil
+			}
+			cp := make([]string, len(list))
+			copy(cp, list)
+			return cp
+		}
+		base := fmt.Sprintf("p%d-%s", *ue.UserPackageID, ue.Username)
+		if list := in.CompositeByBaseEmail[base]; len(list) > 0 {
+			cp := make([]string, len(list))
+			copy(cp, list)
+			return cp
+		}
+		return []string{base}
 	}
-	if list := userEmails[ue.Username]; len(list) > 0 {
-		cp := make([]string, len(list))
-		copy(cp, list)
-		return cp
+	if list := in.UserEmails[ue.Username]; len(list) > 0 {
+		if in.CompositeByBaseEmail == nil {
+			cp := make([]string, len(list))
+			copy(cp, list)
+			return cp
+		}
+		seen := make(map[string]struct{}, len(list))
+		out := make([]string, 0, len(list))
+		add := func(s string) {
+			if s == "" {
+				return
+			}
+			if _, ok := seen[s]; ok {
+				return
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+		for _, e := range list {
+			if !strings.Contains(e, "::") && len(in.CompositeByBaseEmail[e]) > 0 {
+				for _, comp := range in.CompositeByBaseEmail[e] {
+					add(comp)
+				}
+				continue
+			}
+			add(e)
+		}
+		return out
 	}
 	return []string{ue.Username}
 }

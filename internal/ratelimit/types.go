@@ -139,24 +139,46 @@ type ActiveTempLimit struct {
 }
 
 // EffectiveLimit is the merged result after applying node > user > package and min(base, temp).
+// SpeedLimitBPS / BaseSpeedLimitBPS always holds the base speed limit (bytes/sec), while
+// TempSpeedLimitBPS holds the active temporary speed cap (bytes/sec) when TempUntilUnix is set.
 type EffectiveLimit struct {
-	CredentialEmail string  `json:"credential_email"`
-	SpeedLimitMbps  float64 `json:"speed_limit_mbps"`
-	SpeedLimitBPS   int64   `json:"speed_limit_bps"`
-	DeviceLimit     int     `json:"device_limit"`
-	OnlineIPLimit   int     `json:"online_ip_limit"`
-	IPExceedAction  string  `json:"ip_exceed_action"`
-	TempUntilUnix   int64   `json:"temp_until_unix"`
+	CredentialEmail    string  `json:"credential_email"`
+	SpeedLimitMbps     float64 `json:"speed_limit_mbps"`
+	SpeedLimitBPS      int64   `json:"speed_limit_bps"`
+	BaseSpeedLimitMbps float64 `json:"base_speed_limit_mbps,omitempty"`
+	BaseSpeedLimitBPS  int64   `json:"base_speed_limit_bps,omitempty"`
+	TempSpeedLimitMbps float64 `json:"temp_speed_limit_mbps,omitempty"`
+	TempSpeedLimitBPS  int64   `json:"temp_speed_limit_bps,omitempty"`
+	DeviceLimit        int     `json:"device_limit"`
+	OnlineIPLimit      int     `json:"online_ip_limit"`
+	IPExceedAction     string  `json:"ip_exceed_action"`
+	TempUntilUnix      int64   `json:"temp_until_unix"`
+}
+
+// EffectiveSpeedBPS returns the active speed cap (bytes/sec) at instant now.
+func (e EffectiveLimit) EffectiveSpeedBPS(now time.Time) int64 {
+	if e.TempUntilUnix > 0 && now.Unix() < e.TempUntilUnix && e.TempSpeedLimitBPS > 0 {
+		return e.TempSpeedLimitBPS
+	}
+	return e.SpeedLimitBPS
+}
+
+// ServerUserLimitContext groups a user package's overrides, package defaults, and all inbound speed overrides on a server.
+type ServerUserLimitContext struct {
+	User  UserLimitOverride
+	Pkg   PackageLimitDefaults
+	Nodes []ServerNodeLimit
 }
 
 // PushUserLimit matches the ARCHITECTURE.md section 3.3 ratelimit.push user entry.
 type PushUserLimit struct {
-	Email          string `json:"email"`
-	SpeedLimitBPS  int64  `json:"speed_limit_bps"`
-	DeviceLimit    int    `json:"device_limit"`
-	OnlineIPLimit  int    `json:"online_ip_limit"`
-	IPExceedAction string `json:"ip_exceed_action"`
-	TempUntilUnix  int64  `json:"temp_until_unix"`
+	Email             string `json:"email"`
+	SpeedLimitBPS     int64  `json:"speed_limit_bps"`
+	TempSpeedLimitBPS int64  `json:"temp_speed_limit_bps,omitempty"`
+	DeviceLimit       int    `json:"device_limit"`
+	OnlineIPLimit     int    `json:"online_ip_limit"`
+	IPExceedAction    string `json:"ip_exceed_action"`
+	TempUntilUnix     int64  `json:"temp_until_unix"`
 }
 
 // PushPayload matches the ARCHITECTURE.md section 3.3 ratelimit.push payload.

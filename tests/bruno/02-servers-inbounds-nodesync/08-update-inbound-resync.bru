@@ -1,0 +1,42 @@
+meta {
+  name: 08 Update Inbound Resync
+  type: http
+  seq: 8
+}
+
+put {
+  url: {{baseUrl}}/api/xray/inbounds/{{vlessInboundId}}
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "server_id": {{serverId}},
+    "build": {
+      "tag": "bruno-vless-443",
+      "remark": "bruno-vless-443",
+      "port": 19444,
+      "protocol": "vless",
+      "transport": "raw",
+      "security": "reality",
+      "options": {
+        "server_name": "www.cloudflare.com",
+        "flow": "xtls-rprx-vision"
+      }
+    },
+    "traffic_multiplier": 1.0,
+    "enabled": true
+  }
+}
+
+tests {
+  test("update VLESS inbound port to 19444", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.inbound.port).to.equal(19444);
+  });
+}

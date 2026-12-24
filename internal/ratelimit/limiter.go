@@ -28,11 +28,17 @@ func MergeEffectiveLimit(pkg PackageLimitDefaults, user UserLimitOverride, nodeS
 		baseSpeed = 0
 	}
 
-	speed := baseSpeed
-	var tempUntilUnix int64
+	effSpeed := baseSpeed
+	var (
+		tempSpeed     float64
+		tempUntilUnix int64
+	)
 	if temp != nil && temp.LimitMbps > 0 && now.Before(temp.ExpiresAt) {
-		if speed == 0 || temp.LimitMbps < speed {
-			speed = temp.LimitMbps
+		if baseSpeed == 0 || temp.LimitMbps < baseSpeed {
+			tempSpeed = temp.LimitMbps
+			effSpeed = temp.LimitMbps
+		} else {
+			tempSpeed = baseSpeed
 		}
 		tempUntilUnix = temp.ExpiresAt.Unix()
 	}
@@ -58,14 +64,20 @@ func MergeEffectiveLimit(pkg PackageLimitDefaults, user UserLimitOverride, nodeS
 		action = IPExceedReject
 	}
 
+	baseBPS := MbpsToBytesPerSec(baseSpeed)
+	tempBPS := MbpsToBytesPerSec(tempSpeed)
 	return EffectiveLimit{
-		CredentialEmail: user.CredentialEmail,
-		SpeedLimitMbps:  speed,
-		SpeedLimitBPS:   MbpsToBytesPerSec(speed),
-		DeviceLimit:     device,
-		OnlineIPLimit:   onlineIP,
-		IPExceedAction:  action,
-		TempUntilUnix:   tempUntilUnix,
+		CredentialEmail:    user.CredentialEmail,
+		SpeedLimitMbps:     effSpeed,
+		SpeedLimitBPS:      baseBPS,
+		BaseSpeedLimitMbps: baseSpeed,
+		BaseSpeedLimitBPS:  baseBPS,
+		TempSpeedLimitMbps: tempSpeed,
+		TempSpeedLimitBPS:  tempBPS,
+		DeviceLimit:        device,
+		OnlineIPLimit:      onlineIP,
+		IPExceedAction:     action,
+		TempUntilUnix:      tempUntilUnix,
 	}
 }
 
@@ -349,12 +361,13 @@ func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride,
 			Version: s.nextVersion(),
 			Users: []PushUserLimit{
 				{
-					Email:          eff.CredentialEmail,
-					SpeedLimitBPS:  eff.SpeedLimitBPS,
-					DeviceLimit:    eff.DeviceLimit,
-					OnlineIPLimit:  eff.OnlineIPLimit,
-					IPExceedAction: eff.IPExceedAction,
-					TempUntilUnix:  eff.TempUntilUnix,
+					Email:             eff.CredentialEmail,
+					SpeedLimitBPS:     eff.SpeedLimitBPS,
+					TempSpeedLimitBPS: eff.TempSpeedLimitBPS,
+					DeviceLimit:       eff.DeviceLimit,
+					OnlineIPLimit:     eff.OnlineIPLimit,
+					IPExceedAction:    eff.IPExceedAction,
+					TempUntilUnix:     eff.TempUntilUnix,
 				},
 			},
 		}
@@ -363,6 +376,46 @@ func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride,
 		}
 	}
 	return firstErr
+}
+
+// BuildServerSnapshot builds a deterministic Pull-mode rate-limit snapshot for serverID using the
+// exact same resolvePerServerNodeSpeed + MergeEffectiveLimit logic as PushUserPackage.
+func (s *Service) BuildServerSnapshot(ctx context.Context, serverID int64) (*PushPayload, error) {
+	type snapshotStore interface {
+		ListServerUserLimitContexts(ctx context.Context, serverID int64, now time.Time) ([]ServerUserLimitContext, error)
+	}
+	ss, ok := s.store.(snapshotStore)
+	if !ok {
+		return &PushPayload{Version: s.nextVersion(), Users: []PushUserLimit{}}, nil
+	}
+	now := s.now()
+	contexts, err := ss.ListServerUserLimitContexts(ctx, serverID, now)
+	if err != nil {
+		return nil, err
+	}
+	users := make([]PushUserLimit, 0, len(contexts))
+	for _, uc := range contexts {
+		perServer := resolvePerServerNodeSpeed(uc.Nodes)
+		nodeSpeed, ok := perServer[serverID]
+		if !ok {
+			nodeSpeed = -1
+		}
+		temp := s.monitor.getActive(uc.User.UserPackageID, now)
+		eff := MergeEffectiveLimit(uc.Pkg, uc.User, nodeSpeed, temp, now)
+		users = append(users, PushUserLimit{
+			Email:             eff.CredentialEmail,
+			SpeedLimitBPS:     eff.SpeedLimitBPS,
+			TempSpeedLimitBPS: eff.TempSpeedLimitBPS,
+			DeviceLimit:       eff.DeviceLimit,
+			OnlineIPLimit:     eff.OnlineIPLimit,
+			IPExceedAction:    eff.IPExceedAction,
+			TempUntilUnix:     eff.TempUntilUnix,
+		})
+	}
+	return &PushPayload{
+		Version: s.nextVersion(),
+		Users:   users,
+	}, nil
 }
 
 // EvaluateSpeedReport feeds an Agent stats.report window through the SpeedMonitor state machine.

@@ -59,6 +59,8 @@ type UserDelta struct {
 	UpBytes        int64      `json:"up_bytes"`
 	DownBytes      int64      `json:"down_bytes"`
 	BilledBytes    int64      `json:"billed_bytes,omitempty"`
+	BilledKnown    bool       `json:"billed_known,omitempty"`
+	Unattributed   bool       `json:"unattributed,omitempty"`
 	PeakUpBPS      int64      `json:"peak_up_bps,omitempty"`
 	PeakDownBPS    int64      `json:"peak_down_bps,omitempty"`
 	ActiveConns    int        `json:"active_conns,omitempty"`

@@ -1,14 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AxiosError } from 'axios'
 import { AlertTriangle } from 'lucide-react'
 import { toast } from 'sonner'
 import { listForwardChains } from '@/features/forward/api'
-import { handleServerError } from '@/lib/handle-server-error'
+import type { ChainRecord } from '@/features/forward/types'
 import {
   listAvailableTemplates,
   type ClientTemplateKey,
   type Phase3PackageRecord,
   type Phase3PackageUpsertPayload,
+  type TemplateOption,
 } from '@/lib/phase3-workflows-api'
 import {
   bytesToGiB,
@@ -25,10 +27,14 @@ import {
 } from '@/lib/subseek-api'
 import type {
   BillingDirection,
+  InboundNodeInfo,
+  InboundRecord,
   IPExceedAction,
   PackageNodeSetting,
   RateLimitMode,
+  RateLimitRule,
   ResetMode,
+  ServerRecord,
 } from '@/lib/subseek-types'
 import {
   AlertDialog,
@@ -79,6 +85,28 @@ const CLIENT_TEMPLATE_FIELDS: Array<{ key: ClientTemplateKey; label: string }> =
   { key: 'qx', label: 'QuantumultX' },
 ]
 
+const EMPTY_TEMPLATES: TemplateOption[] = []
+const EMPTY_FORWARD_CHAINS: ChainRecord[] = []
+const EMPTY_SERVERS: ServerRecord[] = []
+const EMPTY_INBOUNDS: InboundRecord[] = []
+const EMPTY_BOUND_NODES: InboundNodeInfo[] = []
+const EMPTY_RATE_LIMIT_RULES: RateLimitRule[] = []
+
+function extractErrMsg(error: unknown): string {
+  if (error instanceof AxiosError) {
+    const data = error.response?.data as Record<string, unknown> | string | undefined
+    if (typeof data === 'string' && data.trim()) return data.trim()
+    if (data && typeof data === 'object') {
+      for (const field of ['msg', 'message', 'error', 'title'] as const) {
+        const value = data[field]
+        if (typeof value === 'string' && value.trim()) return value.trim()
+      }
+    }
+  }
+  if (error instanceof Error && error.message.trim()) return error.message.trim()
+  return '保存失败，请稍后重试'
+}
+
 interface NodeCheckRow {
   inbound_id: number
   selected: boolean
@@ -89,6 +117,10 @@ interface NodeCheckRow {
   custom_name: string
   default_multiplier: number
   multiplier_override: string
+  sort_order: number
+  has_bound_sort: boolean
+  speed_override_mbps: number
+  enabled: boolean
 }
 
 export function PackageFormDialog({
@@ -124,8 +156,17 @@ export function PackageFormDialog({
   const [naturalDayRenew, setNaturalDayRenew] = useState(false)
   const [clientTemplates, setClientTemplates] = useState<Partial<Record<ClientTemplateKey, string>>>({})
   const [allowedChains, setAllowedChains] = useState<string[]>([])
+  const [bindAllNodes, setBindAllNodes] = useState(false)
+  const [nodesDirty, setNodesDirty] = useState(false)
+  const [persistedPkg, setPersistedPkg] = useState<Phase3PackageRecord | null>(null)
   const [nodeRows, setNodeRows] = useState<NodeCheckRow[]>([])
   const [confirmAllNodesOpen, setConfirmAllNodesOpen] = useState(false)
+
+  // Session refs prevent query refetches from clobbering user edits mid-session
+  const baseInitRef = useRef<string | null>(null)
+  const nodesInitRef = useRef<string | null>(null)
+  const rlInitRef = useRef<string | null>(null)
+  const nodesExplicitlyWrittenRef = useRef(false)
 
   // Quick package-level auto rate-limit rule
   const [rlEnabled, setRlEnabled] = useState(false)
@@ -139,41 +180,56 @@ export function PackageFormDialog({
   const [rlDurationSec, setRlDurationSec] = useState('1800')
   const [rlCooldownSec, setRlCooldownSec] = useState('600')
 
-  const { data: templates = [] } = useQuery({
+  const { data: templates = EMPTY_TEMPLATES } = useQuery({
     queryKey: ['package-template-options'],
     queryFn: listAvailableTemplates,
     enabled: open,
     staleTime: 60_000,
   })
-  const { data: forwardChains = [] } = useQuery({
+  const { data: forwardChains = EMPTY_FORWARD_CHAINS } = useQuery({
     queryKey: ['forward-chains-for-pkg'],
     queryFn: listForwardChains,
     enabled: open,
     staleTime: 30_000,
   })
-  const { data: servers = [] } = useQuery({
+  const { data: servers = EMPTY_SERVERS, isFetched: serversFetched } = useQuery({
     queryKey: ['servers'],
     queryFn: listServers,
     enabled: open,
   })
-  const { data: allInbounds = [] } = useQuery({
+  const { data: allInbounds = EMPTY_INBOUNDS, isFetched: inboundsFetched } = useQuery({
     queryKey: ['xray-inbounds', 'all'],
     queryFn: () => listInbounds(),
     enabled: open,
   })
-  const { data: boundNodes = [] } = useQuery({
+  const { data: boundNodes = EMPTY_BOUND_NODES, isFetched: boundNodesFetched } = useQuery({
     queryKey: ['package-nodes', pkg?.id],
     queryFn: () => listPackageNodes(pkg!.id),
     enabled: open && Boolean(pkg),
   })
-  const { data: existingRlRules = [] } = useQuery({
+  const { data: existingRlRules = EMPTY_RATE_LIMIT_RULES, isFetched: rlRulesFetched } = useQuery({
     queryKey: ['ratelimit-rules', 'package', pkg?.id],
     queryFn: () => listRateLimitRules('package', pkg!.id),
     enabled: open && Boolean(pkg),
   })
 
+  const sessionKey = pkg ? String(pkg.id) : 'new'
+
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      baseInitRef.current = null
+      nodesInitRef.current = null
+      rlInitRef.current = null
+      nodesExplicitlyWrittenRef.current = false
+      setPersistedPkg(null)
+      setNodesDirty(false)
+      setConfirmAllNodesOpen(false)
+      return
+    }
+    if (baseInitRef.current === sessionKey) return
+    setPersistedPkg(pkg)
+    setNodesDirty(false)
+    nodesExplicitlyWrittenRef.current = false
     if (pkg) {
       setName(pkg.name)
       setDescription(pkg.description)
@@ -198,6 +254,7 @@ export function PackageFormDialog({
       setNaturalDayRenew(Boolean(pkg.natural_day_renew))
       setClientTemplates(pkg.client_templates ?? {})
       setAllowedChains(pkg.allowed_forward_chains ?? [])
+      setBindAllNodes(Boolean(pkg.bind_all_nodes))
     } else {
       setName('')
       setDescription('')
@@ -222,18 +279,31 @@ export function PackageFormDialog({
       setNaturalDayRenew(false)
       setClientTemplates({})
       setAllowedChains([])
+      setBindAllNodes(false)
     }
-  }, [open, pkg])
+    baseInitRef.current = sessionKey
+  }, [open, pkg, sessionKey])
 
   useEffect(() => {
     if (!open) return
+    if (nodesInitRef.current === sessionKey) return
+    if (!serversFetched || !inboundsFetched) return
+    if (pkg && !boundNodesFetched) return
+
     const srvMap = new Map(servers.map((s) => [s.id, s.name]))
     const boundMap = new Map((pkg ? boundNodes : []).map((b) => [b.inbound_id, b]))
-    const merged: NodeCheckRow[] = allInbounds.map((inb) => {
+    const isPkgBindAll = Boolean(pkg?.bind_all_nodes)
+
+    const merged: NodeCheckRow[] = allInbounds.map((inb, idx) => {
       const bound = boundMap.get(inb.id)
+      const hasExplicitSetting = Boolean(bound && bound.setting_id > 0)
+      // For bind_all_nodes packages, rows with setting_id === 0 are virtual all-node entries;
+      // preserve only explicit override rows (setting_id > 0) as static selections.
+      const selected = pkg ? (isPkgBindAll ? hasExplicitSetting : Boolean(bound)) : false
+      const hasBoundSort = hasExplicitSetting || (Boolean(bound) && !isPkgBindAll)
       return {
         inbound_id: inb.id,
-        selected: Boolean(bound),
+        selected,
         server_name: bound?.server_name ?? srvMap.get(inb.server_id) ?? `#${inb.server_id}`,
         tag: inb.tag,
         protocol: `${inb.protocol}/${inb.transport}`,
@@ -242,13 +312,36 @@ export function PackageFormDialog({
         default_multiplier: inb.traffic_multiplier || 1,
         multiplier_override:
           bound && bound.multiplier_override >= 0 ? String(bound.multiplier_override) : '',
+        sort_order: bound ? bound.sort_order : idx + 1,
+        has_bound_sort: hasBoundSort,
+        speed_override_mbps: bound ? bound.speed_override_mbps : -1,
+        enabled: bound ? bound.setting_enabled : true,
       }
     })
+    merged.sort((a, b) => {
+      if (a.has_bound_sort !== b.has_bound_sort) {
+        return a.has_bound_sort ? -1 : 1
+      }
+      return a.sort_order - b.sort_order
+    })
     setNodeRows(merged)
-  }, [open, pkg, servers, allInbounds, boundNodes])
+    nodesInitRef.current = sessionKey
+  }, [
+    open,
+    pkg,
+    sessionKey,
+    servers,
+    allInbounds,
+    boundNodes,
+    serversFetched,
+    inboundsFetched,
+    boundNodesFetched,
+  ])
 
   useEffect(() => {
     if (!open) return
+    if (rlInitRef.current === sessionKey) return
+    if (pkg && !rlRulesFetched) return
     const rule = pkg ? existingRlRules[0] : undefined
     if (rule) {
       setRlId(rule.id)
@@ -273,10 +366,11 @@ export function PackageFormDialog({
       setRlDurationSec('1800')
       setRlCooldownSec('600')
     }
-  }, [open, pkg, existingRlRules])
+    rlInitRef.current = sessionKey
+  }, [open, pkg, sessionKey, existingRlRules, rlRulesFetched])
 
   const saveMutation = useMutation({
-    mutationFn: async (bindAllNodes: boolean) => {
+    mutationFn: async (effectiveBindAllNodes: boolean) => {
       const cleanedTemplates: Partial<Record<ClientTemplateKey, string>> = {}
       for (const field of CLIENT_TEMPLATE_FIELDS) {
         const val = clientTemplates[field.key]?.trim()
@@ -303,34 +397,57 @@ export function PackageFormDialog({
         enabled,
         sort_order: Number(sortOrder) || 0,
         client_templates: cleanedTemplates,
-        bind_all_nodes: bindAllNodes,
+        bind_all_nodes: effectiveBindAllNodes,
         bill_landing_nodes: billLandingNodes,
         natural_day_renew: naturalDayRenew,
         allowed_forward_chains: allowSelfForward ? allowedChains : [],
       }
 
-      const saved = pkg
-        ? await updateAdminPackage(pkg.id, payload)
+      const targetPkg = persistedPkg ?? pkg
+      const saved = targetPkg
+        ? await updateAdminPackage(targetPkg.id, payload)
         : await createAdminPackage(payload)
+      setPersistedPkg(saved)
+      void qc.invalidateQueries({ queryKey: ['admin-packages'] })
+      void qc.invalidateQueries({ queryKey: ['packages'] })
 
-      // Sync bound nodes
-      if (bindAllNodes) {
-        if (!pkg || boundNodes.length > 0) {
-          await setPackageNodes(saved.id, []).catch(() => null)
+      // Sync bound nodes only when creating or when node mode/rows were modified
+      const shouldSyncNodes =
+        !pkg || nodesDirty || effectiveBindAllNodes !== Boolean(pkg.bind_all_nodes)
+      if (shouldSyncNodes) {
+        try {
+          if (effectiveBindAllNodes) {
+            const hadExplicitSettings =
+              boundNodes.some((b) => b.setting_id > 0) || nodesExplicitlyWrittenRef.current
+            const switchingToBindAll =
+              !pkg || !pkg.bind_all_nodes || nodesExplicitlyWrittenRef.current
+            if (switchingToBindAll && hadExplicitSettings) {
+              await setPackageNodes(saved.id, [])
+              nodesExplicitlyWrittenRef.current = false
+            }
+          } else {
+            let nextSort = nodeRows.reduce(
+              (max, r) => (r.has_bound_sort && r.sort_order > max ? r.sort_order : max),
+              0
+            )
+            const selectedPayload: PackageNodeSetting[] = nodeRows
+              .filter((r) => r.selected)
+              .map((r) => ({
+                inbound_id: r.inbound_id,
+                custom_name: r.custom_name.trim(),
+                sort_order: r.has_bound_sort ? r.sort_order : ++nextSort,
+                multiplier_override:
+                  r.multiplier_override.trim() === '' ? -1 : Number(r.multiplier_override),
+                speed_override_mbps: r.speed_override_mbps,
+                enabled: r.enabled,
+              }))
+            await setPackageNodes(saved.id, selectedPayload)
+            nodesExplicitlyWrittenRef.current = selectedPayload.length > 0
+          }
+          void qc.invalidateQueries({ queryKey: ['package-nodes'] })
+        } catch (err) {
+          throw new Error(`套餐主体已保存，但关联节点同步失败: ${extractErrMsg(err)}`)
         }
-      } else {
-        const selectedPayload: PackageNodeSetting[] = nodeRows
-          .filter((r) => r.selected)
-          .map((r, idx) => ({
-            inbound_id: r.inbound_id,
-            custom_name: r.custom_name.trim(),
-            sort_order: idx + 1,
-            multiplier_override:
-              r.multiplier_override.trim() === '' ? -1 : Number(r.multiplier_override),
-            speed_override_mbps: -1,
-            enabled: true,
-          }))
-        await setPackageNodes(saved.id, selectedPayload)
       }
 
       // Sync quick package auto rate-limit rule if enabled or previously existed
@@ -349,19 +466,24 @@ export function PackageFormDialog({
           enabled: rlEnabled,
         }
         try {
-          if (rlId !== null) await updateRateLimitRule(rlId, rlPayload)
-          else if (rlEnabled) await createRateLimitRule(rlPayload)
-        } catch {
-          // Do not block package save if ratelimit sync fails
+          if (rlId !== null) {
+            await updateRateLimitRule(rlId, rlPayload)
+          } else if (rlEnabled) {
+            const createdRule = await createRateLimitRule(rlPayload)
+            setRlId(createdRule.id)
+          }
+          void qc.invalidateQueries({ queryKey: ['ratelimit-rules'] })
+        } catch (err) {
+          throw new Error(`套餐主体与节点已保存，但自动限速规则保存失败: ${extractErrMsg(err)}`)
         }
       }
       return saved
     },
-    onSuccess: (_, bindAllNodes) => {
+    onSuccess: (_, effectiveBindAllNodes) => {
       toast.success(
         pkg
-          ? `套餐模板已更新（${bindAllNodes ? '关联全部节点' : '关联指定节点'}）`
-          : `套餐模板已创建（${bindAllNodes ? '关联全部节点' : '关联指定节点'}）`
+          ? `套餐模板已更新（${effectiveBindAllNodes ? '关联全部节点' : '关联指定节点'}）`
+          : `套餐模板已创建（${effectiveBindAllNodes ? '关联全部节点' : '关联指定节点'}）`
       )
       setConfirmAllNodesOpen(false)
       onOpenChange(false)
@@ -369,7 +491,9 @@ export function PackageFormDialog({
       void qc.invalidateQueries({ queryKey: ['ratelimit-rules'] })
       onSaved()
     },
-    onError: handleServerError,
+    onError: (err) => {
+      toast.error(extractErrMsg(err))
+    },
   })
 
   const selectedNodeCount = nodeRows.filter((r) => r.selected).length
@@ -377,6 +501,10 @@ export function PackageFormDialog({
 
   const handleSaveClick = () => {
     if (!name.trim()) return
+    if (bindAllNodes) {
+      saveMutation.mutate(true)
+      return
+    }
     if (selectedNodeCount === 0) {
       setConfirmAllNodesOpen(true)
       return
@@ -550,7 +678,9 @@ export function PackageFormDialog({
                 <Label htmlFor='pkg-bill-landing' className='text-sm'>
                   落地/分流计费
                 </Label>
-                <p className='text-muted-foreground text-[11px]'>统计落地出站流量</p>
+                <p className='text-muted-foreground text-[11px]'>
+                  统计落地节点与多跳下游出站流量（关闭时仅计入口）
+                </p>
               </div>
               <Switch
                 id='pkg-bill-landing'
@@ -817,95 +947,136 @@ export function PackageFormDialog({
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <div>
                 <Label className='text-sm font-medium'>
-                  关联受管入站节点（已选 {selectedNodeCount}/{nodeRows.length}）
+                  关联受管入站节点（
+                  {bindAllNodes
+                    ? '全部节点'
+                    : `已选 ${selectedNodeCount}/${nodeRows.length}`}
+                  ）
                 </Label>
                 <p className='text-muted-foreground text-xs'>
-                  不勾选任何节点时保存将提示确认并默认关联【全部节点】（含后续新增入站）。
+                  {bindAllNodes
+                    ? '已开启关联全部节点，保存时将保留既有单节点覆写配置。'
+                    : '不勾选任何节点时保存将提示确认并默认关联【全部节点】（含后续新增入站）。'}
                 </p>
               </div>
-              {nodeRows.length > 0 && (
-                <div className='flex gap-1.5'>
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    className='h-7 text-xs'
-                    onClick={() =>
-                      setNodeRows((prev) => prev.map((r) => ({ ...r, selected: true })))
-                    }
-                  >
-                    全选
-                  </Button>
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='ghost'
-                    className='h-7 text-xs'
-                    onClick={() =>
-                      setNodeRows((prev) => prev.map((r) => ({ ...r, selected: false })))
-                    }
-                  >
-                    清空
-                  </Button>
-                </div>
-              )}
+              <div className='flex items-center gap-2'>
+                <Label htmlFor='pkg-bind-all-nodes' className='text-xs'>
+                  关联全部节点（含后续新增入站）
+                </Label>
+                <Switch
+                  id='pkg-bind-all-nodes'
+                  checked={bindAllNodes}
+                  onCheckedChange={(checked) => {
+                    setBindAllNodes(checked)
+                    setNodesDirty(true)
+                  }}
+                />
+              </div>
             </div>
-            {nodeRows.length === 0 ? (
-              <div className='text-muted-foreground rounded border border-dashed py-4 text-center text-xs'>
-                暂无受管 Xray 入站节点。保存后默认关联未来新增的全部节点。
+            {bindAllNodes ? (
+              <div className='text-muted-foreground rounded border border-dashed py-3 text-center text-xs'>
+                当前为【关联全部节点】模式（共 {nodeRows.length} 个已发现入站，含后续新增入站）。关闭开关可切换为手动勾选指定节点。
               </div>
             ) : (
-              <div className='max-h-56 space-y-1.5 overflow-y-auto pr-1'>
-                {nodeRows.map((row) => (
-                  <div
-                    key={row.inbound_id}
-                    className='flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
-                  >
-                    <Checkbox
-                      checked={row.selected}
-                      onCheckedChange={(v) =>
-                        setNodeRows((prev) =>
-                          prev.map((item) =>
-                            item.inbound_id === row.inbound_id
-                              ? { ...item, selected: Boolean(v) }
-                              : item
-                          )
-                        )
-                      }
-                    />
-                    <div className='min-w-[160px] flex-1'>
-                      <span className='font-medium'>{row.server_name}</span>
-                      <span className='text-muted-foreground mx-1.5 font-mono'>
-                        {row.tag}
-                      </span>
-                      <Badge variant='outline' className='font-mono text-[10px]'>
-                        {row.protocol}:{row.port}
-                      </Badge>
-                    </div>
-                    <div className='flex items-center gap-1.5'>
-                      <span className='text-muted-foreground'>倍率</span>
-                      <Input
-                        type='number'
-                        step='0.1'
-                        min={0}
-                        disabled={!row.selected}
-                        placeholder={`默认 ${row.default_multiplier}`}
-                        value={row.multiplier_override}
-                        onChange={(e) =>
-                          setNodeRows((prev) =>
-                            prev.map((item) =>
-                              item.inbound_id === row.inbound_id
-                                ? { ...item, multiplier_override: e.target.value }
-                                : item
-                            )
-                          )
-                        }
-                        className='h-7 w-24 text-xs'
-                      />
-                    </div>
+              <>
+                {nodeRows.length > 0 && (
+                  <div className='flex justify-end gap-1.5'>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      className='h-7 text-xs'
+                      onClick={() => {
+                        setNodeRows((prev) => prev.map((r) => ({ ...r, selected: true })))
+                        setNodesDirty(true)
+                      }}
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-7 text-xs'
+                      onClick={() => {
+                        setNodeRows((prev) => prev.map((r) => ({ ...r, selected: false })))
+                        setNodesDirty(true)
+                      }}
+                    >
+                      清空
+                    </Button>
                   </div>
-                ))}
-              </div>
+                )}
+                {nodeRows.length === 0 ? (
+                  <div className='text-muted-foreground rounded border border-dashed py-4 text-center text-xs'>
+                    暂无受管 Xray 入站节点。保存后默认关联未来新增的全部节点。
+                  </div>
+                ) : (
+                  <div className='max-h-56 space-y-1.5 overflow-y-auto pr-1'>
+                    {nodeRows.map((row) => (
+                      <div
+                        key={row.inbound_id}
+                        className='flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
+                      >
+                        <Checkbox
+                          checked={row.selected}
+                          onCheckedChange={(v) => {
+                            setNodeRows((prev) =>
+                              prev.map((item) =>
+                                item.inbound_id === row.inbound_id
+                                  ? { ...item, selected: Boolean(v) }
+                                  : item
+                              )
+                            )
+                            setNodesDirty(true)
+                          }}
+                        />
+                        <div className='min-w-[160px] flex-1'>
+                          <span className='font-medium'>{row.server_name}</span>
+                          <span className='text-muted-foreground mx-1.5 font-mono'>
+                            {row.tag}
+                          </span>
+                          <Badge variant='outline' className='font-mono text-[10px]'>
+                            {row.protocol}:{row.port}
+                          </Badge>
+                          {row.selected && !row.enabled && (
+                            <Badge variant='secondary' className='ml-1 text-[10px]'>
+                              已停用
+                            </Badge>
+                          )}
+                          {row.selected && row.speed_override_mbps >= 0 && (
+                            <Badge variant='secondary' className='ml-1 text-[10px]'>
+                              限速 {row.speed_override_mbps}Mbps
+                            </Badge>
+                          )}
+                        </div>
+                        <div className='flex items-center gap-1.5'>
+                          <span className='text-muted-foreground'>倍率</span>
+                          <Input
+                            type='number'
+                            step='0.1'
+                            min={0}
+                            disabled={!row.selected}
+                            placeholder={`默认 ${row.default_multiplier}`}
+                            value={row.multiplier_override}
+                            onChange={(e) => {
+                              setNodeRows((prev) =>
+                                prev.map((item) =>
+                                  item.inbound_id === row.inbound_id
+                                    ? { ...item, multiplier_override: e.target.value }
+                                    : item
+                                )
+                              )
+                              setNodesDirty(true)
+                            }}
+                            className='h-7 w-24 text-xs'
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -939,7 +1110,12 @@ export function PackageFormDialog({
             <AlertDialogCancel>返回勾选</AlertDialogCancel>
             <AlertDialogAction
               disabled={saveMutation.isPending}
-              onClick={() => saveMutation.mutate(true)}
+              onClick={() => {
+                setBindAllNodes(true)
+                setNodesDirty(true)
+                setConfirmAllNodesOpen(false)
+                saveMutation.mutate(true)
+              }}
             >
               确认继续（全部节点）
             </AlertDialogAction>

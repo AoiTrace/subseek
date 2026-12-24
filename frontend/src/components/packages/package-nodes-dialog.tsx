@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Save } from 'lucide-react'
 import { toast } from 'sonner'
@@ -9,7 +9,13 @@ import {
   listServers,
   setPackageNodes,
 } from '@/lib/subseek-api'
-import type { PackageNodeSetting, PackageRecord } from '@/lib/subseek-types'
+import type {
+  InboundNodeInfo,
+  InboundRecord,
+  PackageNodeSetting,
+  PackageRecord,
+  ServerRecord,
+} from '@/lib/subseek-types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -53,6 +59,10 @@ interface EditableNodeRow {
   enabled: boolean
 }
 
+const EMPTY_SERVERS: ServerRecord[] = []
+const EMPTY_INBOUNDS: InboundRecord[] = []
+const EMPTY_BOUND_NODES: InboundNodeInfo[] = []
+
 export function PackageNodesDialog({
   open,
   onOpenChange,
@@ -60,27 +70,35 @@ export function PackageNodesDialog({
   onSaved,
 }: PackageNodesDialogProps) {
   const [rows, setRows] = useState<EditableNodeRow[]>([])
+  const initializedSessionRef = useRef<string | null>(null)
 
-  const { data: servers = [] } = useQuery({
+  const { data: servers = EMPTY_SERVERS, isFetched: serversFetched } = useQuery({
     queryKey: ['servers'],
     queryFn: listServers,
     enabled: open,
   })
 
-  const { data: allInbounds = [] } = useQuery({
+  const { data: allInbounds = EMPTY_INBOUNDS, isFetched: inboundsFetched } = useQuery({
     queryKey: ['xray-inbounds', 'all'],
     queryFn: () => listInbounds(),
     enabled: open,
   })
 
-  const { data: boundNodes = [] } = useQuery({
+  const { data: boundNodes = EMPTY_BOUND_NODES, isFetched: boundNodesFetched } = useQuery({
     queryKey: ['package-nodes', pkg?.id],
     queryFn: () => listPackageNodes(pkg!.id),
     enabled: open && Boolean(pkg),
   })
 
   useEffect(() => {
-    if (!open || !pkg) return
+    if (!open || !pkg) {
+      initializedSessionRef.current = null
+      return
+    }
+    const sessionKey = String(pkg.id)
+    if (initializedSessionRef.current === sessionKey) return
+    if (!serversFetched || !inboundsFetched || !boundNodesFetched) return
+
     const srvMap = new Map(servers.map((s) => [s.id, s.name]))
     const boundMap = new Map(boundNodes.map((b) => [b.inbound_id, b]))
 
@@ -109,7 +127,17 @@ export function PackageNodesDialog({
     })
     merged.sort((a, b) => a.sort_order - b.sort_order)
     setRows(merged)
-  }, [open, pkg, servers, allInbounds, boundNodes])
+    initializedSessionRef.current = sessionKey
+  }, [
+    open,
+    pkg,
+    servers,
+    allInbounds,
+    boundNodes,
+    serversFetched,
+    inboundsFetched,
+    boundNodesFetched,
+  ])
 
   const moveRow = (index: number, delta: -1 | 1) => {
     setRows((prev) => {

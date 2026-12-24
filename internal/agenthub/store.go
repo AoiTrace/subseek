@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const statsReportRetentionSec = 7 * 24 * 3600
 
 var (
 	ErrServerNotFound      = errors.New("server not found")
@@ -33,11 +38,78 @@ type ServerStore interface {
 	UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode, capsJSON string, configVersion int64, lastSeen time.Time) error
 	AddServerTraffic(ctx context.Context, id int64, upDelta, downDelta int64) error
 	IncrementConfigVersion(ctx context.Context, id int64) (int64, error)
+	EnsureFullConfigVersion(ctx context.Context, serverID int64, configHash string) (version int64, changed bool, err error)
+	NextDeltaConfigVersion(ctx context.Context, serverID int64) (baseVersion int64, nextVersion int64, err error)
+}
+
+// StatsReportDeduper persists processed (server_id, report_id) pairs for idempotent stats.report ingestion.
+type StatsReportDeduper interface {
+	ClaimStatsReport(ctx context.Context, serverID int64, reportID string, nowUnix int64) (duplicate bool, err error)
+}
+
+// StatsReportChecker performs a read-only check for an already-committed (server_id, report_id).
+type StatsReportChecker interface {
+	HasProcessedStatsReport(ctx context.Context, serverID int64, reportID string) (bool, error)
+}
+
+// EnsureSchema idempotently adds servers.last_config_hash and creates processed_stats_reports.
+func EnsureSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return errors.New("agenthub: db is nil")
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS processed_stats_reports (
+			server_id    INTEGER NOT NULL,
+			report_id    TEXT NOT NULL,
+			processed_at INTEGER NOT NULL,
+			PRIMARY KEY (server_id, report_id)
+		)`); err != nil {
+		return fmt.Errorf("agenthub: create processed_stats_reports: %w", err)
+	}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(servers)`)
+	if err != nil {
+		return err
+	}
+	hasTable := false
+	hasLastHash := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		hasTable = true
+		if strings.EqualFold(strings.TrimSpace(name), "last_config_hash") {
+			hasLastHash = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if hasTable && !hasLastHash {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE servers ADD COLUMN last_config_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("agenthub: migrate servers.last_config_hash: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // SQLServerStore implements ServerStore against the exact schema in docs/ARCHITECTURE.md section 2.2.
 type SQLServerStore struct {
-	db *sql.DB
+	db         *sql.DB
+	schemaMu   sync.Mutex
+	schemaOK   bool
+	claimCount atomic.Uint64
 }
 
 // NewSQLServerStore creates a parameterized SQLite adapter using an existing *sql.DB handle.
@@ -45,10 +117,23 @@ func NewSQLServerStore(db *sql.DB) *SQLServerStore {
 	return &SQLServerStore{db: db}
 }
 
+func (s *SQLServerStore) ensureSchema(ctx context.Context) error {
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.schemaOK {
+		return nil
+	}
+	if err := EnsureSchema(ctx, s.db); err != nil {
+		return err
+	}
+	s.schemaOK = true
+	return nil
+}
+
 const serverSelectCols = `id, name, host, agent_domain, backup_master_urls, group_id, role, comm_mode, xray_mode,
 	token_hash, token_prefix, hmac_secret_enc, status, agent_version, xray_version, region,
 	traffic_source, traffic_unit, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down,
-	reset_cycle, reset_day, last_reset_at, last_seen_at, config_version, capabilities_json, metrics_json,
+	reset_cycle, reset_day, last_reset_at, last_seen_at, config_version, last_config_hash, capabilities_json, metrics_json,
 	sort_order, remark,
 	ddns_enabled, ipv6_enabled, self_steal_enabled, hide_ip,
 	expires_at, renewal_price, renewal_currency, renewal_cycle, traffic_calibrated_bytes,
@@ -169,7 +254,7 @@ func scanServer(row interface{ Scan(...any) error }) (*ServerRecord, error) {
 		&rec.TrafficSource, &rec.TrafficUnit, &rec.TrafficDirection,
 		&rec.TrafficLimitBytes, &rec.TrafficUsedUp, &rec.TrafficUsedDown,
 		&rec.ResetCycle, &rec.ResetDay, &lastReset, &lastSeen,
-		&rec.ConfigVersion, &rec.CapabilitiesJSON, &rec.MetricsJSON,
+		&rec.ConfigVersion, &rec.LastConfigHash, &rec.CapabilitiesJSON, &rec.MetricsJSON,
 		&rec.SortOrder, &rec.Remark,
 		&ddnsEnabled, &ipv6Enabled, &selfStealEnabled, &hideIP,
 		&expiresAt, &rec.RenewalPrice, &rec.RenewalCurrency, &rec.RenewalCycle, &rec.TrafficCalibratedBytes,
@@ -198,6 +283,9 @@ func scanServer(row interface{ Scan(...any) error }) (*ServerRecord, error) {
 }
 
 func (s *SQLServerStore) ListServers(ctx context.Context) ([]ServerRecord, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+serverSelectCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -215,6 +303,9 @@ func (s *SQLServerStore) ListServers(ctx context.Context) ([]ServerRecord, error
 }
 
 func (s *SQLServerStore) GetServerByID(ctx context.Context, id int64) (*ServerRecord, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
 	row := s.db.QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE id = ?`, id)
 	rec, err := scanServer(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -224,6 +315,9 @@ func (s *SQLServerStore) GetServerByID(ctx context.Context, id int64) (*ServerRe
 }
 
 func (s *SQLServerStore) GetServerByTokenHash(ctx context.Context, tokenHash string) (*ServerRecord, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
 	row := s.db.QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE token_hash = ?`, tokenHash)
 	rec, err := scanServer(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -456,4 +550,132 @@ func (s *SQLServerStore) IncrementConfigVersion(ctx context.Context, id int64) (
 		return 0, err
 	}
 	return ver, nil
+}
+
+// EnsureFullConfigVersion returns the persistent per-server revision for a full config hash.
+// If configHash matches servers.last_config_hash and config_version > 0, it returns (current, false, nil).
+// Otherwise it atomically increments config_version and persists last_config_hash.
+func (s *SQLServerStore) EnsureFullConfigVersion(ctx context.Context, serverID int64, configHash string) (int64, bool, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return 0, false, err
+	}
+	hash := strings.TrimSpace(configHash)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	var (
+		ver      int64
+		lastHash string
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT config_version, last_config_hash FROM servers WHERE id = ?`, serverID).Scan(&ver, &lastHash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, ErrServerNotFound
+		}
+		return 0, false, err
+	}
+	if hash != "" && hash == lastHash && ver > 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return ver, false, nil
+	}
+	next := ver + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE servers SET config_version = ?, last_config_hash = ?, updated_at = ? WHERE id = ?`,
+		next, hash, time.Now().UTC(), serverID); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return next, true, nil
+}
+
+// NextDeltaConfigVersion atomically allocates the next delta revision in the same persistent
+// per-server monotonic sequence as EnsureFullConfigVersion, clearing last_config_hash so a
+// subsequent full compile cannot be suppressed by a stale pre-delta hash.
+func (s *SQLServerStore) NextDeltaConfigVersion(ctx context.Context, serverID int64) (int64, int64, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return 0, 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var base int64
+	if err := tx.QueryRowContext(ctx, `SELECT config_version FROM servers WHERE id = ?`, serverID).Scan(&base); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, ErrServerNotFound
+		}
+		return 0, 0, err
+	}
+	next := base + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE servers SET config_version = ?, last_config_hash = '', updated_at = ? WHERE id = ?`,
+		next, time.Now().UTC(), serverID); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return base, next, nil
+}
+
+// HasProcessedStatsReport checks read-only whether (server_id, report_id) was already committed.
+func (s *SQLServerStore) HasProcessedStatsReport(ctx context.Context, serverID int64, reportID string) (bool, error) {
+	id := strings.TrimSpace(reportID)
+	if id == "" {
+		return false, nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return false, err
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM processed_stats_reports WHERE server_id = ? AND report_id = ? LIMIT 1`,
+		serverID, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ClaimStatsReport atomically claims (server_id, report_id) for idempotent ingestion.
+// Returns duplicate=true if the report_id was already processed for serverID.
+func (s *SQLServerStore) ClaimStatsReport(ctx context.Context, serverID int64, reportID string, nowUnix int64) (bool, error) {
+	id := strings.TrimSpace(reportID)
+	if id == "" {
+		return false, nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return false, err
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().UTC().Unix()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO processed_stats_reports (server_id, report_id, processed_at) VALUES (?, ?, ?)`,
+		serverID, id, nowUnix)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if aff == 0 {
+		return true, nil
+	}
+	if s.claimCount.Add(1)%100 == 0 {
+		_, _ = s.db.ExecContext(ctx,
+			`DELETE FROM processed_stats_reports WHERE processed_at < ?`,
+			nowUnix-statsReportRetentionSec)
+	}
+	return false, nil
 }

@@ -1,0 +1,27 @@
+meta {
+  name: 07 Bob Login
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{baseUrl}}/api/login
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "password": "{{bobPass}}",
+    "username": "{{bobUser}}"
+  }
+}
+
+tests {
+  test("bob login succeeds", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.token).to.be.a("string").and.not.empty;
+    expect(res.body.is_admin).to.equal(false);
+    bru.setVar("bobToken", res.body.token);
+  });
+}

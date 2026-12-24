@@ -1,0 +1,28 @@
+meta {
+  name: 03 Update User Package Label
+  type: http
+  seq: 3
+}
+
+put {
+  url: {{baseUrl}}/api/admin/user-packages/{{aliceUserPkgId}}
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "label": "Alice Edited"
+  }
+}
+
+tests {
+  test("C-08: update user package label succeeds", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.label).to.equal("Alice Edited");
+  });
+}

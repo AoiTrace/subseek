@@ -1,0 +1,27 @@
+meta {
+  name: 06 Alice Login
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/login
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "password": "{{alicePass}}",
+    "username": "{{aliceUser}}"
+  }
+}
+
+tests {
+  test("alice login succeeds", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.token).to.be.a("string").and.not.empty;
+    expect(res.body.is_admin).to.equal(false);
+    bru.setVar("aliceToken", res.body.token);
+  });
+}

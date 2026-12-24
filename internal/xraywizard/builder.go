@@ -249,6 +249,9 @@ func PreviewInboundJSON(req BuildRequest) (*BuildResult, error) {
 		if opts.SnellVersion < 4 || opts.SnellVersion > 6 {
 			return nil, fmt.Errorf("%w: snell version must be 4, 5, or 6", ErrValidationFailed)
 		}
+		if hasShadowTLS && opts.SnellVersion == 6 {
+			return nil, fmt.Errorf("%w: snell shadowTls only supports snell v4/v5", ErrValidationFailed)
+		}
 		if hasShadowTLS && strings.TrimSpace(opts.ShadowTLSPassword) == "" {
 			return nil, fmt.Errorf("%w: shadow_tls password is required for snell+shadowtls", ErrValidationFailed)
 		}
@@ -480,15 +483,37 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 		if netMode == "" {
 			netMode = "tcp,udp"
 		}
-		is2022 := strings.HasPrefix(method, "2022-")
+		is2022 := IsSS2022Method(method)
+		if is2022 {
+			if err := ValidateShadowsocksMethod(method, len(users) > 0); err != nil {
+				return nil, "", nil, err
+			}
+		} else {
+			if err := ValidateShadowsocksMethod(method, len(users) > 1); err != nil {
+				return nil, "", nil, err
+			}
+		}
 		clients := make([]map[string]any, 0, len(users))
 		for _, u := range users {
 			pw := u.Password
 			if is2022 {
 				if pw == "" {
 					pw, _ = GenerateSS2022Key(method)
+				} else {
+					var err error
+					pw, err = DeriveSS2022UserKey(method, pw)
+					if err != nil {
+						return nil, "", nil, err
+					}
 				}
-			} else if pw == "" {
+				clients = append(clients, map[string]any{
+					"password": pw,
+					"email":    u.Email,
+					"level":    u.Level,
+				})
+				continue
+			}
+			if pw == "" {
 				pw, _ = GeneratePassword(16)
 			}
 			clients = append(clients, map[string]any{
@@ -501,7 +526,9 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 		s := map[string]any{
 			"method":  method,
 			"network": netMode,
-			"clients": clients,
+		}
+		if len(clients) > 0 {
+			s["clients"] = clients
 		}
 		if is2022 {
 			srvKey, _ := GenerateSS2022Key(method)
@@ -524,7 +551,7 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 		}
 		s := map[string]any{"users": us}
 		if len(opts.PaddingScheme) > 0 {
-			s["padding_scheme"] = opts.PaddingScheme
+			s["paddingScheme"] = opts.PaddingScheme
 		}
 		return s, "", warnings, nil
 
@@ -548,24 +575,23 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 			// the FIRST user must carry all inbound-level fields so subsequent users inherit accurately.
 			if i == 0 || opts.ObfsMode != "" {
 				if opts.ObfsMode != "" {
-					entry["obfs_mode"] = opts.ObfsMode
+					entry["obfsMode"] = opts.ObfsMode
 					if opts.ObfsHost != "" {
-						entry["obfs_host"] = opts.ObfsHost
+						entry["obfsHost"] = opts.ObfsHost
 					}
 				}
 				if opts.V6Mode != "" {
-					entry["v6_mode"] = opts.V6Mode
+					entry["v6Mode"] = opts.V6Mode
 				}
 			}
 			us = append(us, entry)
 		}
 		s := map[string]any{"users": us}
 		if spec.Security == "shadowtls" || opts.ShadowTLSPassword != "" {
-			s["shadow_tls"] = map[string]any{
+			s["shadowTls"] = map[string]any{
 				"password":  opts.ShadowTLSPassword,
 				"handshake": opts.ShadowTLSHandshake,
 				"strict":    opts.ShadowTLSStrict,
-				"version":   3,
 			}
 		}
 		return s, "", warnings, nil
@@ -614,10 +640,10 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 		s := map[string]any{"users": us}
 		if strings.TrimSpace(opts.FallbackURL) != "" {
 			s["fallback"] = map[string]any{
-				"url":          opts.FallbackURL,
-				"rewrite_host": opts.FallbackRewriteHost,
-				"x_forwarded":  opts.FallbackXForwarded,
-				"insecure":     opts.FallbackInsecure,
+				"url":         opts.FallbackURL,
+				"rewriteHost": opts.FallbackRewriteHost,
+				"xForwarded":  opts.FallbackXForwarded,
+				"insecure":    opts.FallbackInsecure,
 			}
 		}
 		return s, "", warnings, nil
@@ -659,18 +685,18 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 				entry["password"] = u.Password
 			}
 			if len(u.AuthorizedKeys) > 0 {
-				entry["authorized_keys"] = u.AuthorizedKeys
+				entry["authorizedKeys"] = u.AuthorizedKeys
 			}
 			us = append(us, entry)
 		}
 		s := map[string]any{"users": us}
 		if opts.HostKey != "" {
-			s["host_key"] = opts.HostKey
+			s["hostKey"] = opts.HostKey
 		} else {
-			warnings = append(warnings, "ssh host_key omitted; Xray will generate an ephemeral Ed25519 key on each restart")
+			warnings = append(warnings, "ssh hostKey omitted; Xray will generate an ephemeral Ed25519 key on each restart")
 		}
 		if opts.ServerVersion != "" {
-			s["server_version"] = opts.ServerVersion
+			s["serverVersion"] = opts.ServerVersion
 		}
 		return s, "", warnings, nil
 
@@ -726,9 +752,9 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 				pw, _ = GeneratePassword(16)
 			}
 			us = append(us, map[string]any{
-				"password": pw,
-				"email":    u.Email,
-				"level":    u.Level,
+				"pass":  pw,
+				"email": sanitizeNoColon(u.Email),
+				"level": u.Level,
 			})
 		}
 		addrs := opts.MasqueAddresses

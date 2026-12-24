@@ -1,0 +1,32 @@
+meta {
+  name: 05 Pull Sub Singbox
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/api/clash/subscribe?token={{aliceSubToken}}&pkg={{aliceSubShortCode}}&t=singbox
+  body: none
+  auth: inherit
+}
+
+params:query {
+  token: {{aliceSubToken}}
+  pkg: {{aliceSubShortCode}}
+  t: singbox
+}
+
+headers {
+  User-Agent: sing-box/1.10.0
+}
+
+tests {
+  test("C-01: Sing-box subscription is valid JSON with alice UUID and userinfo header", function() {
+    expect(res.status).to.equal(200);
+    const ui = String(res.headers["subscription-userinfo"] || "");
+    expect(ui).to.include("total=107374182400");
+    const parsed = typeof res.body === "object" && res.body !== null ? res.body : JSON.parse(res.body);
+    expect(parsed).to.be.an("object");
+    expect(JSON.stringify(parsed)).to.include(bru.getVar("aliceCredUUID"));
+  });
+}

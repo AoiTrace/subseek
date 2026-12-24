@@ -1,0 +1,39 @@
+meta {
+  name: 02 Wizard Preview SS2022
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/xray/preview
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "options": {
+      "method": "2022-blake3-aes-128-gcm"
+    },
+    "port": 18388,
+    "protocol": "shadowsocks",
+    "security": "none",
+    "tag": "bruno-ss2022-preview",
+    "transport": "raw"
+  }
+}
+
+tests {
+  test("C-02: SS2022 preview sets top-level method and omits clients[0].method", function() {
+    expect(res.status).to.equal(200);
+    const settings = JSON.parse(res.body.settings_json);
+    expect(settings.method).to.equal("2022-blake3-aes-128-gcm");
+    expect(settings.password).to.be.a("string").and.not.empty;
+    expect(settings.clients).to.be.an("array").with.length.greaterThan(0);
+    expect(settings.clients[0].method).to.satisfy(function(v) { return v === undefined || v === ""; });
+  });
+}

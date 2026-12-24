@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -143,16 +144,41 @@ func (h *UserExitHandler) notifyExitServer(ctx context.Context, serverID *int64)
 	}
 }
 
-func (h *UserExitHandler) syncExitNode(ctx context.Context, exitID int64) {
-	if h.nodeSyncer != nil {
-		_ = h.nodeSyncer.SyncRoutedExitNode(ctx, exitID)
+type userExitResponse struct {
+	*xraywizard.UserExitRecord
+	NodeSyncError string `json:"node_sync_error,omitempty"`
+}
+
+func wrapUserExitResp(rec *xraywizard.UserExitRecord, syncErr error) any {
+	if syncErr == nil {
+		return rec
+	}
+	return userExitResponse{
+		UserExitRecord: rec,
+		NodeSyncError:  syncErr.Error(),
 	}
 }
 
-func (h *UserExitHandler) removeExitNode(ctx context.Context, exitID int64) {
-	if h.nodeSyncer != nil {
-		_ = h.nodeSyncer.RemoveRoutedExitNode(ctx, exitID)
+func (h *UserExitHandler) syncExitNode(ctx context.Context, exitID int64) error {
+	if h.nodeSyncer == nil {
+		return nil
 	}
+	if err := h.nodeSyncer.SyncRoutedExitNode(ctx, exitID); err != nil {
+		log.Printf("WARN: nodesync failed for routed exit %d: %v", exitID, err)
+		return err
+	}
+	return nil
+}
+
+func (h *UserExitHandler) removeExitNode(ctx context.Context, exitID int64) error {
+	if h.nodeSyncer == nil {
+		return nil
+	}
+	if err := h.nodeSyncer.RemoveRoutedExitNode(ctx, exitID); err != nil {
+		log.Printf("WARN: nodesync failed removing routed exit %d: %v", exitID, err)
+		return err
+	}
+	return nil
 }
 
 // RegisterRoutes mounts admin /api/admin/user-exits/* and user /api/user/routed-exits/* endpoints.
@@ -308,9 +334,9 @@ func (h *UserExitHandler) adminCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.syncExitNode(r.Context(), rec.ID)
+	syncErr := h.syncExitNode(r.Context(), rec.ID)
 	h.notifyExitServer(r.Context(), rec.ServerID)
-	respondJSON(w, http.StatusCreated, rec)
+	respondJSON(w, http.StatusCreated, wrapUserExitResp(rec, syncErr))
 }
 
 func (h *UserExitHandler) adminUpdate(w http.ResponseWriter, r *http.Request) {
@@ -368,12 +394,12 @@ func (h *UserExitHandler) adminUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.syncExitNode(r.Context(), existing.ID)
+	syncErr := h.syncExitNode(r.Context(), existing.ID)
 	h.notifyExitServer(r.Context(), existing.ServerID)
 	if oldServerID != nil && (existing.ServerID == nil || *oldServerID != *existing.ServerID) {
 		h.notifyExitServer(r.Context(), oldServerID)
 	}
-	respondJSON(w, http.StatusOK, existing)
+	respondJSON(w, http.StatusOK, wrapUserExitResp(existing, syncErr))
 }
 
 func (h *UserExitHandler) adminDelete(w http.ResponseWriter, r *http.Request) {
@@ -391,11 +417,15 @@ func (h *UserExitHandler) adminDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.removeExitNode(r.Context(), id)
+	syncErr := h.removeExitNode(r.Context(), id)
 	if existing != nil {
 		h.notifyExitServer(r.Context(), existing.ServerID)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	resp := map[string]any{"deleted": true}
+	if syncErr != nil {
+		resp["node_sync_error"] = syncErr.Error()
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 func (h *UserExitHandler) adminBatchParse(w http.ResponseWriter, r *http.Request) {
@@ -433,6 +463,8 @@ func (h *UserExitHandler) adminBatchImport(w http.ResponseWriter, r *http.Reques
 	}
 	imported := make([]xraywizard.UserExitRecord, 0, len(req.Items))
 	skipped := make([]string, 0)
+	syncErrors := make([]map[string]any, 0)
+	syncErrTexts := make([]string, 0)
 	for _, it := range req.Items {
 		if it.Error != "" || it.MatchedUser == "" || !validateExitType(it.ExitType) {
 			skipped = append(skipped, fmt.Sprintf("line %d: incomplete or invalid entry", it.LineNo))
@@ -457,13 +489,21 @@ func (h *UserExitHandler) adminBatchImport(w http.ResponseWriter, r *http.Reques
 			skipped = append(skipped, fmt.Sprintf("line %d: %v", it.LineNo, err))
 			continue
 		}
-		h.syncExitNode(r.Context(), rec.ID)
+		if syncErr := h.syncExitNode(r.Context(), rec.ID); syncErr != nil {
+			syncErrors = append(syncErrors, map[string]any{"exit_id": rec.ID, "username": rec.Username, "error": syncErr.Error()})
+			syncErrTexts = append(syncErrTexts, fmt.Sprintf("exit %d: %v", rec.ID, syncErr))
+		}
 		imported = append(imported, *rec)
 	}
 	if len(imported) > 0 {
 		h.notifyExitServer(r.Context(), req.ServerID)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"imported": imported, "skipped": skipped})
+	resp := map[string]any{"imported": imported, "skipped": skipped}
+	if len(syncErrors) > 0 {
+		resp["node_sync_errors"] = syncErrors
+		resp["node_sync_error"] = strings.Join(syncErrTexts, "; ")
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // --- User self-service routed exits (strict IDOR & package quota checks) ---
@@ -543,9 +583,9 @@ func (h *UserExitHandler) userCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.syncExitNode(r.Context(), rec.ID)
+	syncErr := h.syncExitNode(r.Context(), rec.ID)
 	h.notifyExitServer(r.Context(), rec.ServerID)
-	respondJSON(w, http.StatusCreated, rec)
+	respondJSON(w, http.StatusCreated, wrapUserExitResp(rec, syncErr))
 }
 
 func (h *UserExitHandler) userUpdate(w http.ResponseWriter, r *http.Request) {
@@ -592,12 +632,12 @@ func (h *UserExitHandler) userUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.syncExitNode(r.Context(), existing.ID)
+	syncErr := h.syncExitNode(r.Context(), existing.ID)
 	h.notifyExitServer(r.Context(), existing.ServerID)
 	if oldServerID != nil && (existing.ServerID == nil || *oldServerID != *existing.ServerID) {
 		h.notifyExitServer(r.Context(), oldServerID)
 	}
-	respondJSON(w, http.StatusOK, existing)
+	respondJSON(w, http.StatusOK, wrapUserExitResp(existing, syncErr))
 }
 
 func (h *UserExitHandler) userDelete(w http.ResponseWriter, r *http.Request) {
@@ -625,7 +665,11 @@ func (h *UserExitHandler) userDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	h.removeExitNode(r.Context(), id)
+	syncErr := h.removeExitNode(r.Context(), id)
 	h.notifyExitServer(r.Context(), existing.ServerID)
-	respondJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	resp := map[string]any{"deleted": true}
+	if syncErr != nil {
+		resp["node_sync_error"] = syncErr.Error()
+	}
+	respondJSON(w, http.StatusOK, resp)
 }

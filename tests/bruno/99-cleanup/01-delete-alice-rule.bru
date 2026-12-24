@@ -1,0 +1,21 @@
+meta {
+  name: 01 Delete Alice Rule
+  type: http
+  seq: 1
+}
+
+delete {
+  url: {{baseUrl}}/api/user/forward/rules/{{aliceRuleId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("cleanup delete alice rule", function() {
+    expect(res.status).to.equal(200);
+  });
+}

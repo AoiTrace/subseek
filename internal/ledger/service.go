@@ -139,12 +139,17 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 			}
 		}
 
-		billed := d.BilledBytes
-		if billed <= 0 {
-			if s.billingResolver != nil {
-				billed = s.billingResolver(ctx, report.ServerID, d)
-			} else {
-				billed = up + down
+		var billed int64
+		if d.BilledKnown {
+			billed = maxInt64(0, d.BilledBytes)
+		} else {
+			billed = d.BilledBytes
+			if billed <= 0 {
+				if s.billingResolver != nil {
+					billed = s.billingResolver(ctx, report.ServerID, d)
+				} else {
+					billed = up + down
+				}
 			}
 		}
 

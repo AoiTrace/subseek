@@ -1,0 +1,24 @@
+meta {
+  name: 02 Setup Reinit Blocked
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/setup/init
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "password": "EvilPassword123!",
+    "username": "evil_admin"
+  }
+}
+
+tests {
+  test("reinit blocked when already initialized", function() {
+    expect([400, 403, 409]).to.include(res.status);
+  });
+}

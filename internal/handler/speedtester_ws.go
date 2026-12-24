@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +16,11 @@ import (
 
 	"github.com/AoiTrace/subseek/internal/speedtest"
 	"github.com/AoiTrace/subseek/internal/storage"
+)
+
+const (
+	speedTesterWriteTimeout    = 10 * time.Second
+	speedTesterDispatchTimeout = 120 * time.Second
 )
 
 type stWSMsg struct {
@@ -32,17 +39,79 @@ type stWSMsg struct {
 }
 
 type testerConn struct {
-	id      int64
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	pending sync.Map
+	id        int64
+	conn      *websocket.Conn
+	writeLock chan struct{} // capacity 1 so lock waits can honor done/ctx
+	pending   sync.Map
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (tc *testerConn) send(m stWSMsg) error {
-	data, _ := json.Marshal(m)
-	tc.writeMu.Lock()
-	defer tc.writeMu.Unlock()
-	return tc.conn.WriteMessage(websocket.TextMessage, data)
+func newTesterConn(id int64, conn *websocket.Conn) *testerConn {
+	return &testerConn{
+		id:        id,
+		conn:      conn,
+		writeLock: make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+}
+
+func (tc *testerConn) close() {
+	tc.closeOnce.Do(func() {
+		close(tc.done)
+		_ = tc.conn.Close()
+	})
+}
+
+func (tc *testerConn) send(ctx context.Context, m stWSMsg) error {
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-tc.done:
+		return errors.New("测速端连接已断开")
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	select {
+	case tc.writeLock <- struct{}{}:
+	case <-tc.done:
+		return errors.New("测速端连接已断开")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-tc.writeLock }()
+
+	select {
+	case <-tc.done:
+		return errors.New("测速端连接已断开")
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	clampedToCtx := false
+	deadline := time.Now().Add(speedTesterWriteTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+		clampedToCtx = true
+	}
+	if err := tc.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	if err := tc.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if clampedToCtx && errors.Is(err, os.ErrDeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	return nil
 }
 
 // SpeedTesterWSHandler 管理家用测速端连接。
@@ -79,19 +148,16 @@ func (h *SpeedTesterWSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return
 	}
-	tc := &testerConn{id: tester.ID, conn: conn}
-	if old, ok := h.conns.Load(tester.ID); ok {
-		old.(*testerConn).conn.Close()
+	tc := newTesterConn(tester.ID, conn)
+	if prev, loaded := h.conns.Swap(tester.ID, tc); loaded {
+		prev.(*testerConn).close()
 	}
-	h.conns.Store(tester.ID, tc)
 	log.Printf("[SpeedTester] tester %d (%s) connected", tester.ID, tester.Name)
 	h.repo.TouchSpeedTester(context.Background(), tester.ID)
 
 	defer func() {
-		conn.Close()
-		if cur, ok := h.conns.Load(tester.ID); ok && cur.(*testerConn) == tc {
-			h.conns.Delete(tester.ID)
-		}
+		tc.close()
+		h.conns.CompareAndDelete(tester.ID, tc)
 		log.Printf("[SpeedTester] tester %d disconnected", tester.ID)
 	}()
 
@@ -115,7 +181,7 @@ func (h *SpeedTesterWSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 		case "hello", "ping":
 			h.repo.TouchSpeedTester(context.Background(), tester.ID)
-			_ = tc.send(stWSMsg{Type: "pong"})
+			_ = tc.send(context.Background(), stWSMsg{Type: "pong"})
 		}
 	}
 }
@@ -133,11 +199,20 @@ func (h *SpeedTesterWSHandler) Dispatch(ctx context.Context, testerID int64, cla
 	tc.pending.Store(jobID, ch)
 	defer tc.pending.Delete(jobID)
 
-	if err := tc.send(stWSMsg{
+	callerCtx := ctx
+	ctx, cancel := context.WithTimeout(callerCtx, speedTesterDispatchTimeout)
+	defer cancel()
+
+	if err := tc.send(ctx, stWSMsg{
 		Type: "run", JobID: jobID, ClashConfig: clashConfig,
 		Bytes: bytes, URL: url, Threads: threads, LatencyOnly: latencyOnly,
 	}); err != nil {
-		return speedtest.Result{}, errors.New("下发任务失败: " + err.Error())
+		select {
+		case <-tc.done:
+			return speedtest.Result{}, errors.New("测速端连接已断开")
+		default:
+		}
+		return speedtest.Result{}, fmt.Errorf("下发任务失败: %w", err)
 	}
 
 	select {
@@ -146,9 +221,12 @@ func (h *SpeedTesterWSHandler) Dispatch(ctx context.Context, testerID int64, cla
 			return speedtest.Result{LatencyMs: res.LatencyMs, EgressIP: res.EgressIP}, errors.New(res.Error)
 		}
 		return speedtest.Result{DownMbps: res.DownMbps, LatencyMs: res.LatencyMs, Bytes: bytes, EgressIP: res.EgressIP}, nil
-	case <-time.After(120 * time.Second):
-		return speedtest.Result{}, errors.New("测速端响应超时")
+	case <-tc.done:
+		return speedtest.Result{}, errors.New("测速端连接已断开")
 	case <-ctx.Done():
-		return speedtest.Result{}, ctx.Err()
+		if callerCtx.Err() != nil {
+			return speedtest.Result{}, callerCtx.Err()
+		}
+		return speedtest.Result{}, errors.New("测速端响应超时")
 	}
 }

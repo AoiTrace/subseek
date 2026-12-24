@@ -1,0 +1,21 @@
+meta {
+  name: 03 Delete Chain Restricted
+  type: http
+  seq: 3
+}
+
+delete {
+  url: {{baseUrl}}/api/admin/forward/chains/{{restrictedChainId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete restricted chain", function() {
+    expect(res.status).to.equal(200);
+  });
+}

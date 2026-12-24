@@ -36,12 +36,18 @@ const (
 )
 
 var (
-	ErrUnknownTask   = errors.New("ops task not found")
-	ErrRequestClosed = errors.New("hub closed")
+	ErrUnknownTask       = errors.New("ops task not found")
+	ErrRequestClosed     = errors.New("hub closed")
+	ErrSyncQueuedOffline    = errors.New("agenthub: command queued for offline or non-ws agent")
+	ErrAgentSyncRejected    = errors.New("agenthub: agent rejected xray config sync")
+	errInvalidReportPayload = errors.New("agenthub: invalid report payload")
 )
 
 // StatsCallback receives aggregated telemetry reported by any agent.
 type StatsCallback func(serverID int64, report StatsReportPayload)
+
+// StatsCallbackE receives aggregated telemetry with transactional error signaling before stats.report_ack.
+type StatsCallbackE func(ctx context.Context, serverID int64, report StatsReportPayload) error
 
 // HeartbeatCallback receives periodic metrics from any agent.
 type HeartbeatCallback func(serverID int64, hb HeartbeatPayload)
@@ -51,6 +57,9 @@ type ForwardStatusCallback func(serverID int64, status ForwardStatusPayload)
 
 // TunnelSyncResultCallback receives tunnel.sync_result frames reported by any agent.
 type TunnelSyncResultCallback func(serverID int64, raw json.RawMessage)
+
+// ConfigSyncResultCallback receives xray.config.sync_result frames (and confirmed heartbeats).
+type ConfigSyncResultCallback func(serverID int64, res ConfigSyncResultPayload)
 
 // PullConfigProvider supplies full configuration and rate limit snapshots to Pull-mode agents.
 type PullConfigProvider func(ctx context.Context, serverID int64, clientVersion int64) (*PullConfigResponse, error)
@@ -85,24 +94,28 @@ type Hub struct {
 	queues         map[int64]*commandQueue
 	pendingReplies map[string]chan Envelope
 	snapshots      map[int64]*ServerSnapshot
-	opsTasks       map[string]*opsStreamHub
-	statsCallbacks         []StatsCallback
-	hbCallbacks            []HeartbeatCallback
-	forwardStatusCallbacks []ForwardStatusCallback
-	tunnelSyncCallbacks    []TunnelSyncResultCallback
-	pullProvider           PullConfigProvider
+	opsTasks                  map[string]*opsStreamHub
+	statsCallbacksE           []StatsCallbackE
+	statsLocks                map[int64]*sync.Mutex
+	hbCallbacks               []HeartbeatCallback
+	forwardStatusCallbacks    []ForwardStatusCallback
+	tunnelSyncCallbacks       []TunnelSyncResultCallback
+	configSyncResultCallbacks []ConfigSyncResultCallback
+	seenReports               map[int64]map[string]int64
+	pullProvider              PullConfigProvider
 	seqCounter     atomic.Uint64
 	closed         atomic.Bool
 }
 
 type wsSession struct {
-	serverID int64
-	role     string
-	conn     *websocket.Conn
-	send     chan []byte
-	done     chan struct{}
-	once     sync.Once
-	seq      atomic.Uint64
+	serverID    int64
+	role        string
+	conn        *websocket.Conn
+	send        chan []byte
+	inboundWork chan Envelope
+	done        chan struct{}
+	once        sync.Once
+	seq         atomic.Uint64
 }
 
 func (s *wsSession) close() {
@@ -296,6 +309,7 @@ func NewHub(opts HubOptions) (*Hub, error) {
 		pendingReplies: make(map[string]chan Envelope),
 		snapshots:      make(map[int64]*ServerSnapshot),
 		opsTasks:       make(map[string]*opsStreamHub),
+		statsLocks:     make(map[int64]*sync.Mutex),
 	}, nil
 }
 
@@ -325,9 +339,35 @@ func (h *Hub) OnStatsReport(fn StatsCallback) {
 	if fn == nil {
 		return
 	}
+	h.OnStatsReportE(func(_ context.Context, serverID int64, report StatsReportPayload) error {
+		fn(serverID, report)
+		return nil
+	})
+}
+
+// OnStatsReportE registers a synchronous downstream consumer whose error prevents
+// claiming ReportID and suppresses stats.report_ack (HTTP 5xx) so the agent retries safely.
+func (h *Hub) OnStatsReportE(fn StatsCallbackE) {
+	if fn == nil {
+		return
+	}
 	h.mu.Lock()
-	h.statsCallbacks = append(h.statsCallbacks, fn)
+	h.statsCallbacksE = append(h.statsCallbacksE, fn)
 	h.mu.Unlock()
+}
+
+func (h *Hub) getServerStatsLock(serverID int64) *sync.Mutex {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.statsLocks == nil {
+		h.statsLocks = make(map[int64]*sync.Mutex)
+	}
+	mu, ok := h.statsLocks[serverID]
+	if !ok {
+		mu = &sync.Mutex{}
+		h.statsLocks[serverID] = mu
+	}
+	return mu
 }
 
 // OnHeartbeat registers a downstream consumer for agent heartbeat metrics.
@@ -358,6 +398,116 @@ func (h *Hub) OnTunnelSyncResult(fn TunnelSyncResultCallback) {
 	h.mu.Lock()
 	h.tunnelSyncCallbacks = append(h.tunnelSyncCallbacks, fn)
 	h.mu.Unlock()
+}
+
+// OnConfigSyncResult registers a downstream consumer for xray.config.sync_result and heartbeat confirmations.
+func (h *Hub) OnConfigSyncResult(cb ConfigSyncResultCallback) {
+	if cb == nil {
+		return
+	}
+	h.mu.Lock()
+	h.configSyncResultCallbacks = append(h.configSyncResultCallbacks, cb)
+	h.mu.Unlock()
+}
+
+func (h *Hub) fireConfigSyncResultCallbacks(serverID int64, res ConfigSyncResultPayload) {
+	h.mu.RLock()
+	cbs := append([]ConfigSyncResultCallback(nil), h.configSyncResultCallbacks...)
+	h.mu.RUnlock()
+	for _, cb := range cbs {
+		cb(serverID, res)
+	}
+}
+
+func (h *Hub) hasStatsReport(ctx context.Context, serverID int64, reportID string) (bool, error) {
+	id := strings.TrimSpace(reportID)
+	if id == "" {
+		return false, nil
+	}
+	if checker, ok := h.store.(StatsReportChecker); ok {
+		return checker.HasProcessedStatsReport(ctx, serverID, id)
+	}
+	if _, ok := h.store.(StatsReportDeduper); ok {
+		return false, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.seenReports == nil {
+		return false, nil
+	}
+	_, exists := h.seenReports[serverID][id]
+	return exists, nil
+}
+
+func (h *Hub) processStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, replyTo string, now time.Time) (*Envelope, error) {
+	mu := h.getServerStatsLock(srv.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dup, err := h.hasStatsReport(ctx, srv.ID, rep.ReportID)
+	if err != nil {
+		return nil, err
+	}
+	if dup {
+		return h.buildStatsReportAck(srv.ID, replyTo, rep.ReportID, now), nil
+	}
+	if err := h.ingestStatsReport(ctx, srv, rep, now); err != nil {
+		return nil, err
+	}
+	if _, err := h.claimStatsReport(ctx, srv.ID, rep.ReportID, now.Unix()); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(rep.ReportID) != "" {
+		return h.buildStatsReportAck(srv.ID, replyTo, rep.ReportID, now), nil
+	}
+	return nil, nil
+}
+
+func (h *Hub) claimStatsReport(ctx context.Context, serverID int64, reportID string, nowUnix int64) (bool, error) {
+	id := strings.TrimSpace(reportID)
+	if id == "" {
+		return false, nil
+	}
+	if deduper, ok := h.store.(StatsReportDeduper); ok {
+		return deduper.ClaimStatsReport(ctx, serverID, id, nowUnix)
+	}
+	if nowUnix <= 0 {
+		nowUnix = h.now().Unix()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.seenReports == nil {
+		h.seenReports = make(map[int64]map[string]int64)
+	}
+	bySrv := h.seenReports[serverID]
+	if bySrv == nil {
+		bySrv = make(map[string]int64)
+		h.seenReports[serverID] = bySrv
+	}
+	if _, exists := bySrv[id]; exists {
+		return true, nil
+	}
+	bySrv[id] = nowUnix
+	cutoff := nowUnix - statsReportRetentionSec
+	for k, ts := range bySrv {
+		if ts < cutoff {
+			delete(bySrv, k)
+		}
+	}
+	return false, nil
+}
+
+func (h *Hub) buildStatsReportAck(srvID int64, replyTo, reportID string, now time.Time) *Envelope {
+	payload, _ := json.Marshal(StatsReportAckPayload{ReportID: reportID, OK: true})
+	return &Envelope{
+		ID:        uuid.NewString(),
+		Type:      MsgStatsReportAck,
+		Seq:       h.seqCounter.Add(1),
+		Timestamp: now.Unix(),
+		ServerID:  srvID,
+		ReplyTo:   replyTo,
+		Payload:   payload,
+	}
 }
 
 // SetPullConfigProvider sets the generator for Pull-mode config responses.
@@ -471,11 +621,12 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := &wsSession{
-		serverID: srv.ID,
-		role:     srv.Role,
-		conn:     conn,
-		send:     make(chan []byte, 128),
-		done:     make(chan struct{}),
+		serverID:    srv.ID,
+		role:        srv.Role,
+		conn:        conn,
+		send:        make(chan []byte, 128),
+		inboundWork: make(chan Envelope, 64),
+		done:        make(chan struct{}),
 	}
 
 	h.mu.Lock()
@@ -505,6 +656,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go h.wsWritePump(sess)
+	go h.wsInboundWorker(r.Context(), srv, sess)
 	h.wsReadPump(r.Context(), srv, sess)
 
 	// Cleanup on disconnect (only if this session is still the active one).
@@ -547,6 +699,30 @@ func (h *Hub) wsWritePump(sess *wsSession) {
 	}
 }
 
+func (h *Hub) wsInboundWorker(ctx context.Context, srv *ServerRecord, sess *wsSession) {
+	for {
+		select {
+		case <-sess.done:
+			return
+		case env := <-sess.inboundWork:
+			ack, err := h.processIncomingEnvelope(ctx, srv, env)
+			if err != nil || ack == nil {
+				continue
+			}
+			raw, merr := json.Marshal(ack)
+			if merr != nil {
+				continue
+			}
+			// Never drop MsgStatsReportAck via default:; wait for write pump or session close.
+			select {
+			case sess.send <- raw:
+			case <-sess.done:
+				return
+			}
+		}
+	}
+}
+
 func (h *Hub) wsReadPump(ctx context.Context, srv *ServerRecord, sess *wsSession) {
 	sess.conn.SetReadLimit(maxAgentBodyBytes)
 	_ = sess.conn.SetReadDeadline(time.Now().Add(h.wsPongTimeout))
@@ -564,6 +740,16 @@ func (h *Hub) wsReadPump(ctx context.Context, srv *ServerRecord, sess *wsSession
 			continue
 		}
 		env.ServerID = srv.ID
+		// Offload stats reports and heartbeats so wsReadPump can immediately deliver
+		// xray.config.sync_result replies while billing enforcement waits for RPC ACKs.
+		if env.Type == MsgStatsReport || env.Type == MsgAgentHeartbeat {
+			select {
+			case sess.inboundWork <- env:
+			case <-sess.done:
+				return
+			}
+			continue
+		}
 		if ack, err := h.processIncomingEnvelope(ctx, srv, env); err == nil && ack != nil {
 			if raw, merr := json.Marshal(ack); merr == nil {
 				select {
@@ -662,10 +848,19 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 		var rep StatsReportPayload
 		if len(env.Payload) > 0 {
 			if err := json.Unmarshal(env.Payload, &rep); err != nil {
+				return nil, fmt.Errorf("%w: %v", errInvalidReportPayload, err)
+			}
+		}
+		return h.processStatsReport(ctx, srv, rep, env.ID, now)
+
+	case MsgXrayConfigSyncResult:
+		var res ConfigSyncResultPayload
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &res); err != nil {
 				return nil, err
 			}
 		}
-		h.ingestStatsReport(ctx, srv, rep, now)
+		h.fireConfigSyncResultCallbacks(srv.ID, res)
 		return nil, nil
 
 	case MsgOpsStream:
@@ -720,6 +915,13 @@ func (h *Hub) ingestHeartbeat(ctx context.Context, srv *ServerRecord, hb Heartbe
 	for _, cb := range cbs {
 		cb(srv.ID, hb)
 	}
+	if hb.XrayRunning && hb.ConfigVersion > 0 {
+		h.fireConfigSyncResultCallbacks(srv.ID, ConfigSyncResultPayload{
+			OK:         true,
+			Version:    hb.ConfigVersion,
+			ConfigHash: hb.ConfigHash,
+		})
+	}
 }
 
 func splitCompositeEmail(raw string) (inboundTag, baseEmail string) {
@@ -729,7 +931,17 @@ func splitCompositeEmail(raw string) (inboundTag, baseEmail string) {
 	return "", strings.TrimSpace(raw)
 }
 
-func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, now time.Time) {
+func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, now time.Time) error {
+	h.mu.RLock()
+	cbs := append([]StatsCallbackE(nil), h.statsCallbacksE...)
+	h.mu.RUnlock()
+
+	for _, cb := range cbs {
+		if err := cb(ctx, srv.ID, rep); err != nil {
+			return err
+		}
+	}
+
 	var totalUp, totalDown int64
 	if srv.TrafficSource == "nic" {
 		totalUp = rep.NICDelta.Rx
@@ -747,7 +959,9 @@ func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep Stat
 		}
 	}
 	if totalUp > 0 || totalDown > 0 {
-		_ = h.store.AddServerTraffic(ctx, srv.ID, totalUp, totalDown)
+		if err := h.store.AddServerTraffic(ctx, srv.ID, totalUp, totalDown); err != nil {
+			return err
+		}
 	}
 	h.mu.Lock()
 	snap := h.ensureSnapshotLocked(srv)
@@ -788,12 +1002,8 @@ func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep Stat
 		updated[baseEmail] = cur
 	}
 	snap.OnlineUsers = updated
-	cbs := append([]StatsCallback(nil), h.statsCallbacks...)
 	h.mu.Unlock()
-
-	for _, cb := range cbs {
-		cb(srv.ID, rep)
-	}
+	return nil
 }
 
 func (h *Hub) publishOpsEvent(serverID int64, ev OpsStreamPayload) {
@@ -915,8 +1125,17 @@ func (h *Hub) handleReportBody(w http.ResponseWriter, r *http.Request, srv *Serv
 				writeAgentJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid report payload"})
 				return
 			}
-			h.ingestStatsReport(r.Context(), srv, rep, h.now())
-			writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": 1})
+			now := h.now()
+			ack, derr := h.processStatsReport(r.Context(), srv, rep, "", now)
+			if derr != nil {
+				writeAgentJSON(w, http.StatusInternalServerError, map[string]string{"error": derr.Error()})
+				return
+			}
+			acks := make([]Envelope, 0, 1)
+			if ack != nil {
+				acks = append(acks, *ack)
+			}
+			writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": 1, "acks": acks})
 			return
 		}
 	}
@@ -925,7 +1144,11 @@ func (h *Hub) handleReportBody(w http.ResponseWriter, r *http.Request, srv *Serv
 		env.ServerID = srv.ID
 		ack, err := h.processIncomingEnvelope(r.Context(), srv, env)
 		if err != nil {
-			writeAgentJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			status := http.StatusBadRequest
+			if env.Type == MsgStatsReport && !errors.Is(err, errInvalidReportPayload) {
+				status = http.StatusInternalServerError
+			}
+			writeAgentJSON(w, status, map[string]string{"error": err.Error()})
 			return
 		}
 		if ack != nil {
@@ -1225,13 +1448,93 @@ func (h *Hub) SyncXrayConfig(ctx context.Context, serverID int64, req ConfigSync
 		return "", fmt.Errorf("invalid sync mode %q: expected full or delta", req.Mode)
 	}
 	if req.Version <= 0 {
-		ver, err := h.store.IncrementConfigVersion(ctx, serverID)
-		if err != nil {
-			return "", err
+		if req.Mode == "delta" {
+			base, next, err := h.store.NextDeltaConfigVersion(ctx, serverID)
+			if err != nil {
+				return "", err
+			}
+			if req.BaseVersion == 0 {
+				req.BaseVersion = base
+			}
+			req.Version = next
+		} else if req.ConfigHash != "" {
+			ver, _, err := h.store.EnsureFullConfigVersion(ctx, serverID, req.ConfigHash)
+			if err != nil {
+				return "", err
+			}
+			req.Version = ver
+		} else {
+			ver, err := h.store.IncrementConfigVersion(ctx, serverID)
+			if err != nil {
+				return "", err
+			}
+			req.Version = ver
 		}
-		req.Version = ver
 	}
 	return h.DispatchCommand(ctx, serverID, MsgXrayConfigSync, req)
+}
+
+// HasActiveWSSession reports whether serverID currently has an active WebSocket control session.
+func (h *Hub) HasActiveWSSession(serverID int64) bool {
+	return h.IsServerConnected(serverID)
+}
+
+// SyncXrayConfigConfirmed sends xray.config.sync and waits for the agent's business ACK when connected via WS.
+// For offline or HTTP/Pull servers, it queues the command and returns (nil, ErrSyncQueuedOffline).
+func (h *Hub) SyncXrayConfigConfirmed(ctx context.Context, serverID int64, req ConfigSyncPayload, timeout time.Duration) (*ConfigSyncResultPayload, error) {
+	if req.Mode != "full" && req.Mode != "delta" {
+		return nil, fmt.Errorf("invalid sync mode %q: expected full or delta", req.Mode)
+	}
+	if req.Version <= 0 {
+		if req.Mode == "delta" {
+			base, next, err := h.store.NextDeltaConfigVersion(ctx, serverID)
+			if err != nil {
+				return nil, err
+			}
+			if req.BaseVersion == 0 {
+				req.BaseVersion = base
+			}
+			req.Version = next
+		} else if req.ConfigHash != "" {
+			ver, _, err := h.store.EnsureFullConfigVersion(ctx, serverID, req.ConfigHash)
+			if err != nil {
+				return nil, err
+			}
+			req.Version = ver
+		} else {
+			ver, err := h.store.IncrementConfigVersion(ctx, serverID)
+			if err != nil {
+				return nil, err
+			}
+			req.Version = ver
+		}
+	}
+	if !h.HasActiveWSSession(serverID) {
+		if _, err := h.DispatchCommand(ctx, serverID, MsgXrayConfigSync, req); err != nil {
+			return nil, err
+		}
+		return nil, ErrSyncQueuedOffline
+	}
+	resp, err := h.RequestCommand(ctx, serverID, MsgXrayConfigSync, req, timeout)
+	if err != nil {
+		return nil, err
+	}
+	var res ConfigSyncResultPayload
+	if len(resp.Payload) > 0 {
+		if err := json.Unmarshal(resp.Payload, &res); err != nil {
+			return nil, fmt.Errorf("decode xray.config.sync_result: %w", err)
+		}
+	}
+	if res.Version <= 0 {
+		res.Version = req.Version
+	}
+	if !res.OK {
+		return &res, fmt.Errorf("%w: %s", ErrAgentSyncRejected, res.Error)
+	}
+	if resp.Type != MsgXrayConfigSyncResult {
+		h.fireConfigSyncResultCallbacks(serverID, res)
+	}
+	return &res, nil
 }
 
 // ScanXrayInbounds asks an agent to scan currently running Xray inbounds for claiming.

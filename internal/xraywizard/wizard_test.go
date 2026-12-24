@@ -133,7 +133,7 @@ func TestInvalidCombinationsAndProtocolRules(t *testing.T) {
 	}
 	settings := snellRes.Inbound["settings"].(map[string]any)
 	users := settings["users"].([]map[string]any)
-	if users[0]["obfs_mode"] != "tls" || users[0]["v6_mode"] != "dual" || users[0]["version"] != 6 {
+	if users[0]["obfsMode"] != "tls" || users[0]["v6Mode"] != "dual" || users[0]["version"] != 6 {
 		t.Fatalf("first snell user missing inbound fields: %+v", users[0])
 	}
 

@@ -42,8 +42,10 @@ const (
 	MsgAgentLogs            = "agent.logs"
 	MsgAgentLogsResp        = "agent.logs_result"
 	MsgStatsReport          = "stats.report"
+	MsgStatsReportAck       = "stats.report_ack"
 	MsgXrayModeSwitch       = "xray.mode.switch"
 	MsgXrayConfigSync       = "xray.config.sync"
+	MsgXrayConfigSyncResult = "xray.config.sync_result"
 	MsgXrayInboundsScan     = "xray.inbounds.scan"
 	MsgXrayInboundsScanResp = "xray.inbounds.scan_result"
 	MsgRateLimitPush        = "ratelimit.push"
@@ -144,6 +146,7 @@ type ServerRecord struct {
 	LastResetAt       *time.Time `json:"last_reset_at"`
 	LastSeenAt        *time.Time `json:"last_seen_at"`
 	ConfigVersion     int64      `json:"config_version"`
+	LastConfigHash    string     `json:"last_config_hash,omitempty"`
 	CapabilitiesJSON       string     `json:"capabilities_json"`
 	MetricsJSON            string     `json:"metrics_json"`
 	SortOrder              int        `json:"sort_order"`
@@ -172,6 +175,7 @@ type RegisterPayload struct {
 	Hostname      string   `json:"hostname"`
 	Capabilities  []string `json:"capabilities"`
 	ConfigVersion int64    `json:"config_version"`
+	ConfigHash    string   `json:"config_hash,omitempty"`
 }
 
 // RegisterAckPayload is returned by Master upon valid registration.
@@ -204,6 +208,7 @@ type HeartbeatPayload struct {
 	XrayRunning   bool    `json:"xray_running"`
 	XrayMode      string  `json:"xray_mode"`
 	ConfigVersion int64   `json:"config_version"`
+	ConfigHash    string  `json:"config_hash,omitempty"`
 	ActiveConns   int     `json:"active_conns"`
 	OnlineUsers   int     `json:"online_users"`
 }
@@ -270,6 +275,7 @@ type ForwardTrafficDelta struct {
 
 // StatsReportPayload is sent periodically by agents for billing, ledgers, and rate limiting.
 type StatsReportPayload struct {
+	ReportID       string                `json:"report_id,omitempty"`
 	WindowStart    int64                 `json:"window_start"`
 	WindowEnd      int64                 `json:"window_end"`
 	UserDeltas     []UserTrafficDelta    `json:"user_deltas"`
@@ -277,6 +283,12 @@ type StatsReportPayload struct {
 	ForwardDeltas  []ForwardTrafficDelta `json:"forward_deltas,omitempty"`
 	NICDelta       NICDelta              `json:"nic_delta"`
 	ForwardChainID string                `json:"forward_chain_id,omitempty"`
+}
+
+// StatsReportAckPayload acknowledges idempotent processing of a stats.report frame.
+type StatsReportAckPayload struct {
+	ReportID string `json:"report_id"`
+	OK       bool   `json:"ok"`
 }
 
 // ModeSwitchPayload commands an agent to hot-switch between embedded and external Xray.
@@ -314,10 +326,22 @@ type ConfigDelta struct {
 
 // ConfigSyncPayload pushes full or incremental Xray config.
 type ConfigSyncPayload struct {
-	Mode       string          `json:"mode"` // "full" or "delta"
-	Version    int64           `json:"version"`
-	FullConfig json.RawMessage `json:"full_config,omitempty"`
-	Delta      *ConfigDelta    `json:"delta,omitempty"`
+	Mode        string          `json:"mode"` // "full" or "delta"
+	Version     int64           `json:"version"`
+	BaseVersion int64           `json:"base_version,omitempty"`
+	ConfigHash  string          `json:"config_hash,omitempty"`
+	FullConfig  json.RawMessage `json:"full_config,omitempty"`
+	Delta       *ConfigDelta    `json:"delta,omitempty"`
+}
+
+// ConfigSyncResultPayload reports the agent's business ACK for xray.config.sync.
+type ConfigSyncResultPayload struct {
+	OK           bool   `json:"ok"`
+	Version      int64  `json:"version"`
+	Applied      int    `json:"applied"`
+	NeedFullSync bool   `json:"need_full_sync,omitempty"`
+	ConfigHash   string `json:"config_hash,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // ScanInboundsPayload triggers remote inbound discovery.
@@ -351,12 +375,13 @@ type ScanResultPayload struct {
 
 // UserRateLimit describes merged two-tier rate limit settings for one credential email.
 type UserRateLimit struct {
-	Email          string `json:"email"`
-	SpeedLimitBps  int64  `json:"speed_limit_bps"`
-	DeviceLimit    int    `json:"device_limit"`
-	OnlineIPLimit  int    `json:"online_ip_limit"`
-	IPExceedAction string `json:"ip_exceed_action"`
-	TempUntilUnix  int64  `json:"temp_until_unix,omitempty"`
+	Email             string `json:"email"`
+	SpeedLimitBps     int64  `json:"speed_limit_bps"`
+	TempSpeedLimitBps int64  `json:"temp_speed_limit_bps,omitempty"`
+	DeviceLimit       int    `json:"device_limit"`
+	OnlineIPLimit     int    `json:"online_ip_limit"`
+	IPExceedAction    string `json:"ip_exceed_action"`
+	TempUntilUnix     int64  `json:"temp_until_unix,omitempty"`
 }
 
 // RateLimitPushPayload pushes real-time rate limit updates to an agent.

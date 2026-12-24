@@ -1,0 +1,22 @@
+meta {
+  name: 09 System Settings PWA
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/api/admin/system-settings/pwa
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("system settings PWA returns 200", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body).to.have.property("enabled");
+  });
+}

@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 
 const CURRENT_VERSION = '0.10.1'
-const GITHUB_API_URL = 'https://api.github.com/repos/AoiTrace/subseek/releases/latest'
+const RELEASES_PAGE_URL = 'https://github.com/AoiTrace/subseek/releases'
+const GITHUB_API_URL = 'https://api.github.com/repos/AoiTrace/subseek/releases?per_page=1'
 
 interface GitHubRelease {
   tag_name: string
@@ -29,28 +30,33 @@ function compareVersions(current: string, latest: string): boolean {
 }
 
 async function fetchLatestVersion(): Promise<{ version: string; hasUpdate: boolean; url: string }> {
+  const fallback = {
+    version: CURRENT_VERSION,
+    hasUpdate: false,
+    url: RELEASES_PAGE_URL,
+  }
   try {
     const response = await fetch(GITHUB_API_URL)
     if (!response.ok) {
-      throw new Error('Failed to fetch latest version')
+      return fallback
     }
 
-    const data: GitHubRelease = await response.json()
-    const latestVersion = data.tag_name.replace(/^v/, '')
+    const data: GitHubRelease[] | GitHubRelease = await response.json()
+    const release = Array.isArray(data) ? data[0] : data
+    if (!release?.tag_name) {
+      return fallback
+    }
+
+    const latestVersion = release.tag_name.replace(/^v/, '')
     const hasUpdate = compareVersions(CURRENT_VERSION, latestVersion)
 
     return {
       version: latestVersion,
       hasUpdate,
-      url: data.html_url
+      url: release.html_url || RELEASES_PAGE_URL,
     }
-  } catch (error) {
-    console.error('Error fetching latest version:', error)
-    return {
-      version: CURRENT_VERSION,
-      hasUpdate: false,
-      url: 'https://github.com/AoiTrace/subseek/releases'
-    }
+  } catch {
+    return fallback
   }
 }
 
@@ -68,6 +74,6 @@ export function useVersionCheck() {
     currentVersion: CURRENT_VERSION,
     latestVersion: data?.version || CURRENT_VERSION,
     hasUpdate: data?.hasUpdate || false,
-    releaseUrl: data?.url || 'https://github.com/AoiTrace/subseek/releases'
+    releaseUrl: data?.url || RELEASES_PAGE_URL,
   }
 }

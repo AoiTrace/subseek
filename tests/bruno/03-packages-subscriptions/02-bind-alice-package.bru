@@ -1,0 +1,37 @@
+meta {
+  name: 02 Bind Alice Package
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/admin/user-packages
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "username": "{{aliceUser}}",
+    "package_id": {{pkgId}},
+    "label": "Alice Primary"
+  }
+}
+
+tests {
+  test("bind package to bruno_alice succeeds", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.id).to.be.greaterThan(0);
+    expect(res.body.credential_uuid).to.be.a("string").and.not.empty;
+    expect(res.body.credential_secret).to.be.a("string").and.not.empty;
+    expect(res.body.sub_short_code).to.be.a("string").and.not.empty;
+    bru.setVar("aliceUserPkgId", res.body.id);
+    bru.setVar("aliceCredUUID", res.body.credential_uuid);
+    bru.setVar("aliceCredSecret", res.body.credential_secret);
+    bru.setVar("aliceSubShortCode", res.body.sub_short_code);
+  });
+}

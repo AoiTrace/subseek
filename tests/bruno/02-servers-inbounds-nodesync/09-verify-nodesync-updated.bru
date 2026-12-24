@@ -1,0 +1,26 @@
+meta {
+  name: 09 Verify Nodesync Updated
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/api/admin/nodes
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("R-11: synced node reflects updated port 19444", function() {
+    expect(res.status).to.equal(200);
+    const vlessId = Number(bru.getVar("vlessInboundId"));
+    const vlessNode = res.body.nodes.find(n => Number(n.managed_inbound_id) === vlessId);
+    expect(vlessNode).to.be.an("object");
+    const cfg = JSON.parse(vlessNode.clash_config);
+    expect(Number(cfg.port)).to.equal(19444);
+  });
+}

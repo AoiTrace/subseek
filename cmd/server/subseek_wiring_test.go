@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -208,6 +209,12 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 	}
 	defer conn.Close()
 
+	var writeMu sync.Mutex
+	writeWS := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteJSON(v)
+	}
 	received := make(chan agenthub.Envelope, 32)
 	go func() {
 		for {
@@ -217,6 +224,23 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 			}
 			var env agenthub.Envelope
 			if json.Unmarshal(data, &env) == nil {
+				if env.Type == agenthub.MsgXrayConfigSync {
+					var p agenthub.ConfigSyncPayload
+					_ = json.Unmarshal(env.Payload, &p)
+					ackRaw, _ := json.Marshal(agenthub.ConfigSyncResultPayload{
+						OK:         true,
+						Version:    p.Version,
+						ConfigHash: p.ConfigHash,
+					})
+					_ = writeWS(agenthub.Envelope{
+						ID:        fmt.Sprintf("ack-%d", time.Now().UnixNano()),
+						Type:      agenthub.MsgXrayConfigSyncResult,
+						Timestamp: time.Now().UTC().Unix(),
+						ServerID:  srvResp.Server.ID,
+						ReplyTo:   env.ID,
+						Payload:   ackRaw,
+					})
+				}
 				received <- env
 			}
 		}
@@ -232,7 +256,7 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 		Hostname:     "wsl-test",
 		Capabilities: []string{"xray.embedded", "ratelimit"},
 	})
-	if err := conn.WriteJSON(agenthub.Envelope{
+	if err := writeWS(agenthub.Envelope{
 		ID:        "reg-1",
 		Type:      agenthub.MsgAgentRegister,
 		Timestamp: time.Now().UTC().Unix(),
@@ -266,7 +290,7 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 		MemTotal:  1000,
 		XrayMode:  agenthub.XrayEmbedded,
 	})
-	_ = conn.WriteJSON(agenthub.Envelope{
+	_ = writeWS(agenthub.Envelope{
 		ID:        "hb-1",
 		Type:      agenthub.MsgAgentHeartbeat,
 		Timestamp: time.Now().UTC().Unix(),
@@ -408,7 +432,7 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 		},
 		NICDelta: agenthub.NICDelta{Rx: 1500, Tx: 2500},
 	})
-	_ = conn.WriteJSON(agenthub.Envelope{
+	_ = writeWS(agenthub.Envelope{
 		ID:        "stats-1",
 		Type:      agenthub.MsgStatsReport,
 		Timestamp: t1,

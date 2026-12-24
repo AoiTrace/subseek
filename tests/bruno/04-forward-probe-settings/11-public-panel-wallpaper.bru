@@ -1,0 +1,17 @@
+meta {
+  name: 11 Public Panel Wallpaper
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/api/public/panel-wallpaper
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("public panel wallpaper returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+}

@@ -303,13 +303,63 @@ func (s *SQLStore) ListAudits(ctx context.Context, filter AuditFilter) ([]Audit,
 	return out, total, rows.Err()
 }
 
+func (s *SQLStore) tableColumns(ctx context.Context, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			break
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	return cols
+}
+
 func (s *SQLStore) queryServerNodeLimits(ctx context.Context, packageID int64) ([]ServerNodeLimit, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT xi.server_id, pns.speed_override_mbps
-		FROM package_node_settings pns
-		JOIN xray_inbounds xi ON xi.id = pns.inbound_id
-		WHERE pns.package_id = ? AND pns.enabled = 1 AND xi.enabled = 1
-		ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	pkgCols := s.tableColumns(ctx, "packages")
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if pkgCols["bind_all_nodes"] && pkgCols["enabled"] {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT xi.server_id, COALESCE(pns.speed_override_mbps, -1)
+			FROM packages p
+			JOIN xray_inbounds xi ON xi.enabled = 1
+			LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+			WHERE p.id = ? AND p.enabled = 1
+			  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+			  AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	} else if pkgCols["bind_all_nodes"] {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT xi.server_id, COALESCE(pns.speed_override_mbps, -1)
+			FROM packages p
+			JOIN xray_inbounds xi ON xi.enabled = 1
+			LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+			WHERE p.id = ?
+			  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+			  AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT xi.server_id, pns.speed_override_mbps
+			FROM package_node_settings pns
+			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
+			WHERE pns.package_id = ? AND pns.enabled = 1 AND xi.enabled = 1
+			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -323,6 +373,81 @@ func (s *SQLStore) queryServerNodeLimits(ctx context.Context, packageID int64) (
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// ListServerUserLimitContexts returns all active/degraded (and non-expired) user package limit contexts
+// bound to serverID, including all inbound speed overrides on serverID so Pull snapshots match Push.
+func (s *SQLStore) ListServerUserLimitContexts(ctx context.Context, serverID int64, now time.Time) ([]ServerUserLimitContext, error) {
+	pkgCols := s.tableColumns(ctx, "packages")
+	upCols := s.tableColumns(ctx, "user_packages")
+
+	args := []any{serverID}
+	wherePkgEnabled := ""
+	if pkgCols["enabled"] {
+		wherePkgEnabled = " AND p.enabled = 1"
+	}
+	whereBind := " AND pns.id IS NOT NULL"
+	if pkgCols["bind_all_nodes"] {
+		whereBind = " AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)"
+	}
+	whereExp := ""
+	if upCols["expires_at"] {
+		whereExp = " AND (up.expires_at IS NULL OR up.expires_at = '' OR up.expires_at > ?)"
+		args = append(args, formatTime(now))
+	}
+
+	query := fmt.Sprintf(`
+		SELECT
+			up.id, up.package_id, up.username, up.credential_email, up.status,
+			up.speed_override_mbps, up.device_override, up.online_ip_override,
+			p.id, p.speed_limit_mbps, p.device_limit, p.online_ip_limit, p.ip_exceed_action,
+			xi.server_id, COALESCE(pns.speed_override_mbps, -1)
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		JOIN xray_inbounds xi ON xi.server_id = ? AND xi.enabled = 1
+		LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+		WHERE up.status IN ('active', 'degraded')%s%s
+		  AND (pns.id IS NULL OR pns.enabled = 1)%s
+		ORDER BY up.id ASC, xi.id ASC`, wherePkgEnabled, whereBind, whereExp)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	order := make([]int64, 0)
+	byID := make(map[int64]*ServerUserLimitContext)
+	for rows.Next() {
+		var (
+			u UserLimitOverride
+			p PackageLimitDefaults
+			n ServerNodeLimit
+		)
+		if err := rows.Scan(
+			&u.UserPackageID, &u.PackageID, &u.Username, &u.CredentialEmail, &u.Status,
+			&u.SpeedOverrideMbps, &u.DeviceOverride, &u.OnlineIPOverride,
+			&p.PackageID, &p.SpeedLimitMbps, &p.DeviceLimit, &p.OnlineIPLimit, &p.IPExceedAction,
+			&n.ServerID, &n.SpeedOverrideMbps,
+		); err != nil {
+			return nil, err
+		}
+		entry, ok := byID[u.UserPackageID]
+		if !ok {
+			entry = &ServerUserLimitContext{User: u, Pkg: p}
+			byID[u.UserPackageID] = entry
+			order = append(order, u.UserPackageID)
+		}
+		entry.Nodes = append(entry.Nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]ServerUserLimitContext, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out, nil
 }
 
 func (s *SQLStore) scanUserLimitContext(ctx context.Context, where string, arg any) (UserLimitOverride, PackageLimitDefaults, []ServerNodeLimit, error) {

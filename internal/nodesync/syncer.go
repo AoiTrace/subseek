@@ -7,11 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/AoiTrace/subseek/internal/agenthub"
 	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/AoiTrace/subseek/internal/xraywizard"
 )
+
+// ErrRoutedExitNoAuthorizedInbound is returned when a non-silent routed exit has no authorized
+// enabled inbound (or valid credential) to project into a client node.
+var ErrRoutedExitNoAuthorizedInbound = errors.New("no authorized enabled inbound found for routed exit")
 
 // Syncer maintains bidirectional consistency between xray_inbounds/user_exits and storage.nodes.
 type Syncer struct {
@@ -54,14 +59,106 @@ func (s *Syncer) resolveAdminUsername(ctx context.Context) string {
 	return "admin"
 }
 
-func (s *Syncer) lookupAdminCredential(ctx context.Context, username string) UserCredential {
-	var uuidVal, secretVal, emailVal string
-	err := s.repo.DB().QueryRowContext(ctx,
-		`SELECT credential_email, credential_uuid, credential_secret FROM user_packages WHERE username = ? AND status = 'active' ORDER BY id ASC LIMIT 1`,
-		username,
-	).Scan(&emailVal, &uuidVal, &secretVal)
+func (s *Syncer) hasTable(ctx context.Context, table string) bool {
+	var name string
+	err := s.repo.DB().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
+	return err == nil && name != ""
+}
+
+func (s *Syncer) hasTableColumn(ctx context.Context, table, col string) bool {
+	var query string
+	switch table {
+	case "packages":
+		query = `PRAGMA table_info(packages)`
+	case "user_packages":
+		query = `PRAGMA table_info(user_packages)`
+	case "package_node_settings":
+		query = `PRAGMA table_info(package_node_settings)`
+	default:
+		return false
+	}
+	rows, err := s.repo.DB().QueryContext(ctx, query)
 	if err != nil {
-		return UserCredential{}
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &def, &pk); err == nil {
+			if strings.EqualFold(name, col) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Syncer) hasAnyUserPackages(ctx context.Context, username string) bool {
+	if !s.hasTable(ctx, "user_packages") {
+		return false
+	}
+	var count int
+	err := s.repo.DB().QueryRowContext(ctx, `SELECT COUNT(1) FROM user_packages WHERE username = ?`, username).Scan(&count)
+	return err == nil && count > 0
+}
+
+func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string, inboundID int64, userPkgID *int64) (UserCredential, bool) {
+	if !s.hasTable(ctx, "user_packages") || !s.hasTable(ctx, "packages") {
+		return UserCredential{}, false
+	}
+	hasPNS := s.hasTable(ctx, "package_node_settings")
+	hasBindAll := s.hasTableColumn(ctx, "packages", "bind_all_nodes")
+	hasPkgEnabled := s.hasTableColumn(ctx, "packages", "enabled")
+	hasExpires := s.hasTableColumn(ctx, "user_packages", "expires_at")
+
+	var conditions []string
+	var args []any
+
+	joinPNS := ""
+	authClause := "0 = 1"
+	if hasPNS {
+		joinPNS = `LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = ?`
+		args = append(args, inboundID)
+		if hasBindAll {
+			authClause = `(COALESCE(p.bind_all_nodes, 0) = 1 OR pns.id IS NOT NULL) AND (pns.id IS NULL OR pns.enabled = 1)`
+		} else {
+			authClause = `pns.id IS NOT NULL AND pns.enabled = 1`
+		}
+	} else if hasBindAll {
+		authClause = `COALESCE(p.bind_all_nodes, 0) = 1`
+	}
+
+	conditions = append(conditions, `up.username = ?`)
+	args = append(args, username)
+	if userPkgID != nil && *userPkgID > 0 {
+		conditions = append(conditions, `up.id = ?`)
+		args = append(args, *userPkgID)
+	}
+	conditions = append(conditions, `up.status IN ('active', 'degraded')`)
+	if hasPkgEnabled {
+		conditions = append(conditions, `p.enabled = 1`)
+	}
+	if hasExpires {
+		nowUTC := time.Now().UTC().Format("2006-01-02 15:04:05")
+		conditions = append(conditions, `(up.expires_at IS NULL OR up.expires_at = '' OR datetime(up.expires_at) > datetime(?))`)
+		args = append(args, nowUTC)
+	}
+	conditions = append(conditions, authClause)
+
+	query := `
+		SELECT up.credential_email, up.credential_uuid, up.credential_secret
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		` + joinPNS + `
+		WHERE ` + strings.Join(conditions, " AND ") + `
+		ORDER BY CASE WHEN up.status = 'active' THEN 0 ELSE 1 END, up.id ASC
+		LIMIT 1`
+
+	var emailVal, uuidVal, secretVal string
+	if err := s.repo.DB().QueryRowContext(ctx, query, args...).Scan(&emailVal, &uuidVal, &secretVal); err != nil {
+		return UserCredential{}, false
 	}
 	return UserCredential{
 		Email:    emailVal,
@@ -69,7 +166,7 @@ func (s *Syncer) lookupAdminCredential(ctx context.Context, username string) Use
 		Password: secretVal,
 		PSK:      secretVal,
 		Username: emailVal,
-	}
+	}, true
 }
 
 func (s *Syncer) findNodeByManagedInbound(ctx context.Context, inboundID int64) (*storage.Node, error) {
@@ -223,7 +320,7 @@ func (s *Syncer) SyncInbound(ctx context.Context, inboundID int64) error {
 		}
 	}
 
-	cred := s.lookupAdminCredential(ctx, adminUser)
+	cred, _ := s.lookupCredentialForInbound(ctx, adminUser, inb.ID, nil)
 	spec := InboundProxySpec{
 		InboundID:       inb.ID,
 		ServerID:        inb.ServerID,
@@ -350,6 +447,7 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 	adminUser := s.resolveAdminUsername(ctx)
 	var parentInb *xraywizard.InboundRecord
 	var parentSrv *agenthub.ServerRecord
+	var selectedCred UserCredential
 	if s.inbounds != nil {
 		var querySrvID int64
 		if exit.ServerID != nil && *exit.ServerID > 0 {
@@ -357,25 +455,37 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 		}
 		if list, lerr := s.inbounds.ListInbounds(ctx, querySrvID); lerr == nil && len(list) > 0 {
 			for i := range list {
-				if list[i].Enabled {
-					parentInb = &list[i]
+				cand := &list[i]
+				if !cand.Enabled {
+					continue
+				}
+				if cred, ok := s.lookupCredentialForInbound(ctx, exit.Username, cand.ID, exit.UserPackageID); ok {
+					parentInb = cand
+					selectedCred = cred
 					break
 				}
 			}
-			if parentInb == nil {
-				parentInb = &list[0]
+			// Fallback ONLY for pure admin exits without any user_packages rows.
+			if parentInb == nil && exit.UserPackageID == nil && exit.Username == adminUser && !s.hasAnyUserPackages(ctx, exit.Username) {
+				for i := range list {
+					cand := &list[i]
+					if !cand.Enabled {
+						continue
+					}
+					parentInb = cand
+					break
+				}
 			}
 		}
 	}
-	srvIDPtr := exit.ServerID
-	if parentInb != nil {
-		sid := parentInb.ServerID
-		srvIDPtr = &sid
-	}
-	if s.servers != nil && srvIDPtr != nil && *srvIDPtr > 0 {
-		if srv, serr := s.servers.GetServerByID(ctx, *srvIDPtr); serr == nil {
+	if parentInb != nil && s.servers != nil {
+		if srv, serr := s.servers.GetServerByID(ctx, parentInb.ServerID); serr == nil {
 			parentSrv = srv
 		}
+	}
+	if parentInb == nil || parentSrv == nil {
+		_ = s.RemoveRoutedExitNode(ctx, exit.ID)
+		return fmt.Errorf("%w: exit %d (%s)", ErrRoutedExitNoAuthorizedInbound, exit.ID, exit.Username)
 	}
 
 	existing, err := s.findNodeByRoutedExit(ctx, exit.ID)
@@ -394,75 +504,57 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 		baseName = s.ensureUniqueNodeName(ctx, adminUser, baseName, 0)
 	}
 
-	var clashJSON, shareURI, protocol string
-	if parentInb != nil && parentSrv != nil {
-		host := parentSrv.Host
-		port := parentInb.Port
-		if s.entryResolver != nil {
-			if eHost, ePort, rewritten := s.entryResolver(ctx, parentInb.ID, host, port); rewritten {
-				if strings.TrimSpace(eHost) != "" {
-					host = strings.TrimSpace(eHost)
-				}
-				if ePort > 0 {
-					port = ePort
-				}
+	host := parentSrv.Host
+	port := parentInb.Port
+	if s.entryResolver != nil {
+		if eHost, ePort, rewritten := s.entryResolver(ctx, parentInb.ID, host, port); rewritten {
+			if strings.TrimSpace(eHost) != "" {
+				host = strings.TrimSpace(eHost)
+			}
+			if ePort > 0 {
+				port = ePort
 			}
 		}
-		spec := InboundProxySpec{
-			InboundID:       parentInb.ID,
-			ServerID:        parentInb.ServerID,
-			Tag:             parentInb.Tag,
-			Name:            baseName,
-			Host:            host,
-			Port:            port,
-			PortRange:       parentInb.PortRange,
-			Protocol:        parentInb.Protocol,
-			Transport:       parentInb.Transport,
-			Security:        parentInb.Security,
-			SettingsJSON:    parentInb.SettingsJSON,
-			StreamJSON:      parentInb.StreamJSON,
-			SelfStealDomain: parentInb.SelfStealDomain,
-		}
-		if proxyMap, perr := BuildClashProxy(spec); perr == nil {
-			proxyMap["routed-exit-tag"] = exit.OutboundTag
-			proxyMap["routed-exit-type"] = exit.ExitType
-			proxyMap["routed-exit-user"] = exit.Username
-			if b, merr := json.Marshal(proxyMap); merr == nil {
-				clashJSON = string(b)
-			}
-			protocol, _ = proxyMap["type"].(string)
-			shareURI = BuildShareURI(spec)
-		}
 	}
-	if clashJSON == "" {
-		fallbackHost := "127.0.0.1"
-		if parentSrv != nil && parentSrv.Host != "" {
-			fallbackHost = parentSrv.Host
-		}
-		virtualMap := map[string]any{
-			"name":             baseName,
-			"type":             "routed",
-			"server":           fallbackHost,
-			"port":             443,
-			"routed-exit-tag":  exit.OutboundTag,
-			"routed-exit-type": exit.ExitType,
-			"routed-exit-user": exit.Username,
-		}
-		b, _ := json.Marshal(virtualMap)
-		clashJSON = string(b)
-		protocol = "routed"
+	spec := InboundProxySpec{
+		InboundID:       parentInb.ID,
+		ServerID:        parentInb.ServerID,
+		Tag:             parentInb.Tag,
+		Name:            baseName,
+		Host:            host,
+		Port:            port,
+		PortRange:       parentInb.PortRange,
+		Protocol:        parentInb.Protocol,
+		Transport:       parentInb.Transport,
+		Security:        parentInb.Security,
+		SettingsJSON:    parentInb.SettingsJSON,
+		StreamJSON:      parentInb.StreamJSON,
+		SelfStealDomain: parentInb.SelfStealDomain,
+		Credential:      selectedCred,
 	}
+	proxyMap, perr := BuildClashProxy(spec)
+	if perr != nil {
+		_ = s.RemoveRoutedExitNode(ctx, exit.ID)
+		return fmt.Errorf("build routed exit proxy for exit %d: %w", exit.ID, perr)
+	}
+	proxyMap["routed-exit-tag"] = exit.OutboundTag
+	proxyMap["routed-exit-type"] = exit.ExitType
+	proxyMap["routed-exit-user"] = exit.Username
+	clashJSONBytes, merr := json.Marshal(proxyMap)
+	if merr != nil {
+		_ = s.RemoveRoutedExitNode(ctx, exit.ID)
+		return fmt.Errorf("marshal routed exit proxy for exit %d: %w", exit.ID, merr)
+	}
+	clashJSON := string(clashJSONBytes)
+	protocol, _ := proxyMap["type"].(string)
+	shareURI := BuildShareURI(spec)
 
-	var parentInbID *int64
-	if parentInb != nil {
-		pid := parentInb.ID
-		parentInbID = &pid
-	}
+	srvIDVal := parentInb.ServerID
+	srvIDPtr := &srvIDVal
+	parentInbIDVal := parentInb.ID
+	parentInbID := &parentInbIDVal
 	exitIDVal := exit.ID
-	srvName := ""
-	if parentSrv != nil {
-		srvName = parentSrv.Name
-	}
+	srvName := parentSrv.Name
 
 	if existing != nil {
 		existing.RawURL = shareURI
@@ -592,6 +684,7 @@ func (s *Syncer) ReconcileAll(ctx context.Context) error {
 	}
 
 	// Reconcile non-silent routed user exits.
+	var exitErrs []error
 	if s.userExits != nil {
 		exits, err := s.userExits.ListUserExits(ctx, "")
 		if err != nil {
@@ -604,7 +697,7 @@ func (s *Syncer) ReconcileAll(ctx context.Context) error {
 			}
 			validExits[ex.ID] = true
 			if err := s.SyncRoutedExitNode(ctx, ex.ID); err != nil {
-				return fmt.Errorf("reconcile user exit %d: %w", ex.ID, err)
+				exitErrs = append(exitErrs, fmt.Errorf("reconcile user exit %d: %w", ex.ID, err))
 			}
 		}
 
@@ -632,7 +725,7 @@ func (s *Syncer) ReconcileAll(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return errors.Join(exitErrs...)
 }
 
 // AddFlagsToAll detects and idempotently prepends country flag emojis to servers and managed/admin nodes.

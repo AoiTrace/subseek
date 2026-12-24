@@ -1,0 +1,27 @@
+meta {
+  name: 03 Admin Login
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/login
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "password": "{{adminPass}}",
+    "username": "{{adminUser}}"
+  }
+}
+
+tests {
+  test("admin login succeeds and returns token", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.token).to.be.a("string").and.not.empty;
+    expect(res.body.is_admin).to.equal(true);
+    bru.setVar("adminToken", res.body.token);
+  });
+}

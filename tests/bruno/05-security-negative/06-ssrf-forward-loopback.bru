@@ -1,0 +1,31 @@
+meta {
+  name: 06 SSRF Forward Loopback
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/user/forward/rules
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+body:json {
+  {
+    "user_package_id": {{aliceUserPkgId}},
+    "chain_id": "{{allowedChainId}}",
+    "target_host": "127.0.0.1",
+    "target_port": 18080,
+    "protocol": "tcp"
+  }
+}
+
+tests {
+  test("SSRF: forward rule to 127.0.0.1 is blocked", function() {
+    expect([400, 403, 422]).to.include(res.status);
+  });
+}

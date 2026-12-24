@@ -166,7 +166,7 @@ func ListProtocolMatrix() ProtocolMatrixResponse {
 			Securities: []string{"none", "tls"},
 			Fields: []WizardField{
 				{Key: "method", Label: "Cipher Method", Type: "select", Required: true, Default: "2022-blake3-aes-128-gcm", Options: []string{
-					"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+					"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
 					"aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305",
 				}},
 				{Key: "network", Label: "L4 Network", Type: "select", Default: "tcp,udp", Options: []string{"tcp,udp", "tcp", "udp"}},

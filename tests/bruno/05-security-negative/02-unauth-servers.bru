@@ -1,0 +1,17 @@
+meta {
+  name: 02 Unauth Servers
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/api/servers
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("unauth GET /api/servers returns 401", function() {
+    expect(res.status).to.equal(401);
+  });
+}

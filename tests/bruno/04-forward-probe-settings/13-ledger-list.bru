@@ -1,0 +1,21 @@
+meta {
+  name: 13 Ledger List
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{baseUrl}}/api/traffic-ledger
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("8D ledger query returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+}

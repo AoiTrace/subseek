@@ -1,0 +1,21 @@
+meta {
+  name: 08 Delete Server
+  type: http
+  seq: 8
+}
+
+delete {
+  url: {{baseUrl}}/api/servers/{{serverId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete server", function() {
+    expect(res.status).to.equal(200);
+  });
+}

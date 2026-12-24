@@ -15,10 +15,26 @@ import (
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
 
-// EnsureSchema idempotently adds Phase 3 extension columns to the packages table.
+// EnsureSchema idempotently adds Phase 3 extension columns to the packages table
+// and creates the user_package_server_syncs convergence tracking table.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS user_package_server_syncs (
+			user_package_id  INTEGER NOT NULL,
+			server_id        INTEGER NOT NULL,
+			action           TEXT NOT NULL,
+			required_version INTEGER NOT NULL DEFAULT 0,
+			state            TEXT NOT NULL DEFAULT 'pending',
+			last_error       TEXT NOT NULL DEFAULT '',
+			updated_at       TEXT NOT NULL,
+			PRIMARY KEY (user_package_id, server_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_up_srv_syncs_srv ON user_package_server_syncs(server_id, state);
+	`); err != nil {
+		return fmt.Errorf("billing: ensure user_package_server_syncs: %w", err)
 	}
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(packages)`)
 	if err != nil {
@@ -679,18 +695,486 @@ func createUserPackageQ(ctx context.Context, q queryRower, up UserPackage) (User
 	return getUserPackageQ(ctx, q, id)
 }
 
+// DBStats exposes underlying *sql.DB connection pool wait telemetry.
+func (s *SQLStore) DBStats() sql.DBStats {
+	if s == nil || s.db == nil {
+		return sql.DBStats{}
+	}
+	return s.db.Stats()
+}
+
+// ListActiveInboundCredentials is the single authoritative authorization query for enabled inbounds.
+// It supports bind_all_nodes=1 packages, active & degraded user packages, and filters out
+// disabled inbounds, disabled packages, explicit package_node_settings.enabled=0 exclusions, and expired instances.
+func (s *SQLStore) ListActiveInboundCredentials(ctx context.Context, inboundID int64, now time.Time) ([]ActiveInboundCredential, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT up.id, up.package_id, up.username, up.credential_email, up.credential_uuid, up.credential_secret, up.status
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		JOIN xray_inbounds xi ON xi.id = ?
+		LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+		WHERE xi.enabled = 1
+		  AND p.enabled = 1
+		  AND up.status IN (?, ?)
+		  AND (up.expires_at IS NULL OR up.expires_at = '' OR up.expires_at > ?)
+		  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+		  AND (pns.id IS NULL OR pns.enabled = 1)
+		ORDER BY up.id ASC`,
+		inboundID, StatusActive, StatusDegraded, formatTime(now.UTC()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ActiveInboundCredential, 0)
+	for rows.Next() {
+		var c ActiveInboundCredential
+		if err := rows.Scan(&c.UserPackageID, &c.PackageID, &c.Username, &c.CredentialEmail, &c.CredentialUUID, &c.CredentialSecret, &c.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLStore) ListUserPackageServerSyncs(ctx context.Context, userPackageID int64) ([]UserPackageServerSync, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT user_package_id, server_id, action, required_version, state, last_error, updated_at
+		FROM user_package_server_syncs
+		WHERE user_package_id = ?
+		ORDER BY server_id ASC`, userPackageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]UserPackageServerSync, 0)
+	for rows.Next() {
+		var (
+			rec    UserPackageServerSync
+			updRaw string
+		)
+		if err := rows.Scan(&rec.UserPackageID, &rec.ServerID, &rec.Action, &rec.RequiredVersion, &rec.State, &rec.LastError, &updRaw); err != nil {
+			return nil, err
+		}
+		rec.UpdatedAt, _ = parseSQLiteTime(updRaw)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLStore) RecordUserPackageServerSyncs(ctx context.Context, userPackageID int64, validServerIDs []int64, updates []UserPackageServerSync) (bool, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return false, err
+	}
+	allApplied := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(time.Now().UTC())
+		// Prune stale server rows that are no longer part of the package's target server set.
+		if len(validServerIDs) == 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE user_package_id = ?`, userPackageID); err != nil {
+				return err
+			}
+		} else {
+			ph := make([]string, len(validServerIDs))
+			args := make([]any, 0, len(validServerIDs)+1)
+			args = append(args, userPackageID)
+			for i, sid := range validServerIDs {
+				ph[i] = "?"
+				args = append(args, sid)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE user_package_id = ? AND server_id NOT IN (`+strings.Join(ph, ",")+`)`, args...); err != nil {
+				return err
+			}
+		}
+		for _, rec := range updates {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO user_package_server_syncs (user_package_id, server_id, action, required_version, state, last_error, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(user_package_id, server_id) DO UPDATE SET
+					action = excluded.action,
+					required_version = excluded.required_version,
+					state = excluded.state,
+					last_error = excluded.last_error,
+					updated_at = excluded.updated_at`,
+				userPackageID, rec.ServerID, rec.Action, rec.RequiredVersion, rec.State, rec.LastError, nowStr); err != nil {
+				return err
+			}
+		}
+		var unapplied int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_package_server_syncs WHERE user_package_id = ? AND state != ?`, userPackageID, SyncStateApplied).Scan(&unapplied); err != nil {
+			return err
+		}
+		allApplied = unapplied == 0
+		return nil
+	})
+	return allApplied, err
+}
+
+func (s *SQLStore) AcknowledgeServerConfigVersion(ctx context.Context, serverID int64, appliedVersion int64, isFullSync bool, now time.Time) (int64, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return 0, err
+	}
+	var updatedUPs int64
+	fullFlag := 0
+	if isFullSync {
+		fullFlag = 1
+	}
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(now.UTC())
+		rows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT user_package_id
+			FROM user_package_server_syncs
+			WHERE server_id = ?
+			  AND state IN (?, ?, ?)
+			  AND (? = 1 OR (required_version > 0 AND ? >= required_version))`,
+			serverID, SyncStatePending, SyncStateDispatched, SyncStateFailed, fullFlag, appliedVersion)
+		if err != nil {
+			return err
+		}
+		var affected []int64
+		for rows.Next() {
+			var upID int64
+			if err := rows.Scan(&upID); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			affected = append(affected, upID)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(affected) == 0 {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE user_package_server_syncs
+			SET state = ?, last_error = '', updated_at = ?
+			WHERE server_id = ?
+			  AND state IN (?, ?, ?)
+			  AND (? = 1 OR (required_version > 0 AND ? >= required_version))`,
+			SyncStateApplied, nowStr, serverID,
+			SyncStatePending, SyncStateDispatched, SyncStateFailed, fullFlag, appliedVersion); err != nil {
+			return err
+		}
+		for _, upID := range affected {
+			var remaining int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_package_server_syncs WHERE user_package_id = ? AND state != ?`, upID, SyncStateApplied).Scan(&remaining); err != nil {
+				return err
+			}
+			if remaining == 0 {
+				res, err := tx.ExecContext(ctx, `UPDATE user_packages SET credentials_synced = 1, updated_at = ? WHERE id = ?`, nowStr, upID)
+				if err != nil {
+					return err
+				}
+				if aff, _ := res.RowsAffected(); aff > 0 {
+					updatedUPs++
+				}
+			}
+		}
+		return nil
+	})
+	return updatedUPs, err
+}
+
+func (s *SQLStore) LookupUserPackagesByEmails(ctx context.Context, emails []string) (map[string]UserPackage, error) {
+	out := make(map[string]UserPackage, len(emails))
+	if len(emails) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(emails))
+	args := make([]any, len(emails))
+	for i, e := range emails {
+		ph[i] = "?"
+		args[i] = e
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id
+		 WHERE up.credential_email IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		up, err := scanUserPackage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[up.CredentialEmail] = up
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLStore) LookupPackagesByIDs(ctx context.Context, ids []int64) (map[int64]Package, error) {
+	out := make(map[int64]Package, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+packageColumns+` FROM packages WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p, err := scanPackage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[p.ID] = p
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLStore) LookupNodeMultipliersBatch(ctx context.Context, serverID int64, pairs []PkgInboundKey) (map[PkgInboundKey]MultiplierInfo, error) {
+	out := make(map[PkgInboundKey]MultiplierInfo, len(pairs))
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	tagSet := make(map[string]struct{}, len(pairs))
+	pkgSet := make(map[int64]struct{}, len(pairs))
+	for _, k := range pairs {
+		if strings.TrimSpace(k.InboundTag) != "" {
+			tagSet[k.InboundTag] = struct{}{}
+			pkgSet[k.PackageID] = struct{}{}
+		}
+	}
+	if len(tagSet) == 0 || len(pkgSet) == 0 {
+		return out, nil
+	}
+	tagPH := make([]string, 0, len(tagSet))
+	tagArgs := make([]any, 0, len(tagSet))
+	for t := range tagSet {
+		tagPH = append(tagPH, "?")
+		tagArgs = append(tagArgs, t)
+	}
+	pkgPH := make([]string, 0, len(pkgSet))
+	pkgArgs := make([]any, 0, len(pkgSet))
+	for pid := range pkgSet {
+		pkgPH = append(pkgPH, "?")
+		pkgArgs = append(pkgArgs, pid)
+	}
+
+	// 1. Load inbound defaults for matching tags on serverID.
+	inbArgs := append([]any{serverID}, tagArgs...)
+	inbRows, err := s.db.QueryContext(ctx,
+		`SELECT id, tag, traffic_multiplier FROM xray_inbounds WHERE server_id = ? AND tag IN (`+strings.Join(tagPH, ",")+`)`,
+		inbArgs...)
+	if err != nil {
+		return nil, err
+	}
+	type inbDef struct {
+		id   int64
+		mult float64
+	}
+	byTag := make(map[string]inbDef, len(tagSet))
+	inbIDs := make([]int64, 0, len(tagSet))
+	for inbRows.Next() {
+		var (
+			id   int64
+			tag  string
+			mult float64
+		)
+		if err := inbRows.Scan(&id, &tag, &mult); err != nil {
+			_ = inbRows.Close()
+			return nil, err
+		}
+		byTag[tag] = inbDef{id: id, mult: mult}
+		inbIDs = append(inbIDs, id)
+	}
+	if err := inbRows.Err(); err != nil {
+		_ = inbRows.Close()
+		return nil, err
+	}
+	_ = inbRows.Close()
+
+	// 2. Load any package_node_settings overrides for those (package_id, inbound_id) pairs.
+	overrides := make(map[PkgInboundKey]float64)
+	if len(inbIDs) > 0 {
+		idPH := make([]string, len(inbIDs))
+		idArgs := make([]any, len(inbIDs))
+		for i, id := range inbIDs {
+			idPH[i] = "?"
+			idArgs[i] = id
+		}
+		ovArgs := append(append([]any(nil), pkgArgs...), idArgs...)
+		ovRows, err := s.db.QueryContext(ctx,
+			`SELECT pns.package_id, xi.tag, pns.multiplier_override
+			 FROM package_node_settings pns
+			 JOIN xray_inbounds xi ON xi.id = pns.inbound_id
+			 WHERE pns.package_id IN (`+strings.Join(pkgPH, ",")+`)
+			   AND pns.inbound_id IN (`+strings.Join(idPH, ",")+`)`, ovArgs...)
+		if err != nil {
+			return nil, err
+		}
+		for ovRows.Next() {
+			var (
+				pid int64
+				tag string
+				ov  float64
+			)
+			if err := ovRows.Scan(&pid, &tag, &ov); err != nil {
+				_ = ovRows.Close()
+				return nil, err
+			}
+			overrides[PkgInboundKey{PackageID: pid, InboundTag: tag}] = ov
+		}
+		if err := ovRows.Err(); err != nil {
+			_ = ovRows.Close()
+			return nil, err
+		}
+		_ = ovRows.Close()
+	}
+
+	for _, k := range pairs {
+		def, found := byTag[k.InboundTag]
+		if !found {
+			out[k] = MultiplierInfo{Override: -1, InboundDefault: 1.0, Found: false}
+			continue
+		}
+		ov, hasOv := overrides[k]
+		if !hasOv {
+			ov = -1
+		}
+		out[k] = MultiplierInfo{Override: ov, InboundDefault: def.mult, Found: true}
+	}
+	return out, nil
+}
+
+// ApplyUsageBatch applies all traffic increments for a stats report inside ONE SQLite transaction
+// and returns the updated UserPackage snapshots for enforcement.
+func (s *SQLStore) ApplyUsageBatch(ctx context.Context, batch ReportUsageBatch) ([]UserPackage, error) {
+	if len(batch.Items) == 0 {
+		return nil, nil
+	}
+	var updated []UserPackage
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(batch.Now)
+		stmt, err := tx.PrepareContext(ctx, `
+			UPDATE user_packages SET
+				traffic_used_up = traffic_used_up + ?,
+				traffic_used_down = traffic_used_down + ?,
+				traffic_billed = traffic_billed + ?,
+				updated_at = ?
+			WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		ids := make([]int64, 0, len(batch.Items))
+		for _, item := range batch.Items {
+			res, err := stmt.ExecContext(ctx, item.UpDelta, item.DownDelta, item.BilledDelta, nowStr, item.UserPackageID)
+			if err != nil {
+				return err
+			}
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				ids = append(ids, item.UserPackageID)
+			}
+		}
+		updated = make([]UserPackage, 0, len(ids))
+		for _, id := range ids {
+			up, err := getUserPackageQ(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			updated = append(updated, up)
+		}
+		return nil
+	})
+	return updated, err
+}
+
+func (s *SQLStore) UpdateUserPackageCycleReset(ctx context.Context, id int64, cycleResetAt *time.Time, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_packages SET cycle_reset_at = ?, updated_at = ? WHERE id = ?`,
+		formatNullTime(cycleResetAt), formatTime(now), id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RenewUserPackageAtomic performs package renewal inside a single transaction using fresh DB usage counters.
+// traffic_used_up, traffic_used_down, and traffic_billed are modified ONLY when resetUsage is true.
+func (s *SQLStore) RenewUserPackageAtomic(ctx context.Context, id int64, addDays int, addTraffic int64, resetUsage bool, now time.Time) (UserPackage, string, error) {
+	var (
+		updated    UserPackage
+		prevStatus string
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		up, err := getUserPackageQ(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		pkg, err := getPackageQ(ctx, tx, up.PackageID)
+		if err != nil {
+			return err
+		}
+		prevStatus = up.Status
+		applyRenewFields(&up, pkg, addDays, addTraffic, resetUsage, now)
+		nowStr := formatTime(now)
+		if resetUsage {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE user_packages SET
+					status = ?, traffic_limit_bytes = ?,
+					traffic_used_up = 0, traffic_used_down = 0, traffic_billed = 0,
+					expires_at = ?, cycle_reset_at = ?, credentials_synced = ?, updated_at = ?
+				WHERE id = ?`,
+				up.Status, up.TrafficLimitBytes,
+				formatNullTime(up.ExpiresAt), formatNullTime(up.CycleResetAt),
+				boolToInt(up.CredentialsSynced), nowStr, id)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE user_packages SET
+					status = ?, traffic_limit_bytes = ?,
+					expires_at = ?, cycle_reset_at = ?, credentials_synced = ?, updated_at = ?
+				WHERE id = ?`,
+				up.Status, up.TrafficLimitBytes,
+				formatNullTime(up.ExpiresAt), formatNullTime(up.CycleResetAt),
+				boolToInt(up.CredentialsSynced), nowStr, id)
+		}
+		if err != nil {
+			return err
+		}
+		updated, err = getUserPackageQ(ctx, tx, id)
+		return err
+	})
+	return updated, prevStatus, err
+}
+
 func updateUserPackageQ(ctx context.Context, q queryRower, up UserPackage) (UserPackage, error) {
 	now := formatTime(time.Now().UTC())
+	// Never overwrite traffic_used_up, traffic_used_down, or traffic_billed during ordinary edits
+	// so concurrent StatsReport increments cannot be rolled back.
 	res, err := q.ExecContext(ctx, `
 		UPDATE user_packages SET
 			package_id = ?, label = ?, status = ?,
-			traffic_limit_bytes = ?, traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?,
+			traffic_limit_bytes = ?,
 			speed_override_mbps = ?, device_override = ?, online_ip_override = ?, sub_short_code = ?,
 			expires_at = ?, cycle_reset_at = ?, degraded_to_id = ?, credentials_synced = ?,
 			updated_at = ?
 		WHERE id = ?`,
 		up.PackageID, up.Label, up.Status,
-		up.TrafficLimitBytes, up.TrafficUsedUp, up.TrafficUsedDown, up.TrafficBilled,
+		up.TrafficLimitBytes,
 		up.SpeedOverrideMbps, up.DeviceOverride, up.OnlineIPOverride, up.SubShortCode,
 		formatNullTime(up.ExpiresAt), formatNullTime(up.CycleResetAt),
 		formatNullInt64(up.DegradedToID), boolToInt(up.CredentialsSynced),
@@ -795,9 +1279,9 @@ func (s *SQLStore) ListUserPackages(ctx context.Context, username string) ([]Use
 func (s *SQLStore) ListEnforceableUserPackages(ctx context.Context) ([]UserPackage, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id
-		 WHERE up.status IN (?, ?) OR (up.status IN (?, ?) AND up.credentials_synced = 0)
+		 WHERE up.status IN (?, ?) OR (up.status IN (?, ?, ?) AND up.credentials_synced = 0)
 		 ORDER BY up.id ASC`,
-		StatusActive, StatusDegraded, StatusExpired, StatusExhausted)
+		StatusActive, StatusDegraded, StatusExpired, StatusExhausted, StatusDisabled)
 	if err != nil {
 		return nil, err
 	}

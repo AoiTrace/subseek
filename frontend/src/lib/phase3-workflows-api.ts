@@ -102,7 +102,7 @@ export const listAvailableTemplates = async (): Promise<TemplateOption[]> => {
   const seen = new Set<string>()
   try {
     const res = await api.get<{ templates?: Array<{ name: string; filename?: string; category?: string }> }>(
-      '/api/admin/template-v3'
+      '/api/admin/template-v3/'
     )
     for (const t of res.data?.templates ?? []) {
       const filename = t.filename || t.name

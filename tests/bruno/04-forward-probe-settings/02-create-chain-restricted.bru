@@ -1,0 +1,42 @@
+meta {
+  name: 02 Create Chain Restricted
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/admin/forward/chains
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "bruno-chain-restricted",
+    "mode": "classic",
+    "allow_user_self_forward": true,
+    "enabled": true,
+    "auto_sync": false,
+    "classic": {
+      "entry_server_id": {{serverId}},
+      "target_type": "external_target",
+      "target_host": "1.1.1.1",
+      "target_port": 443,
+      "listen_port": 31002,
+      "protocol": "tcp"
+    }
+  }
+}
+
+tests {
+  test("create restricted self-forward chain", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.chain).to.be.an("object");
+    expect(res.body.chain.id).to.be.a("string").and.not.empty;
+    bru.setVar("restrictedChainId", res.body.chain.id);
+  });
+}

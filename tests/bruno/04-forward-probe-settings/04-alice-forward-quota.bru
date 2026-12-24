@@ -1,0 +1,24 @@
+meta {
+  name: 04 Alice Forward Quota
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/api/user/forward/quota
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("C-11: alice quota includes allowed chain and excludes restricted chain", function() {
+    expect(res.status).to.equal(200);
+    const ids = (res.body.authorized_chains || []).map(c => c.id);
+    expect(ids).to.include(bru.getVar("allowedChainId"));
+    expect(ids).to.not.include(bru.getVar("restrictedChainId"));
+  });
+}

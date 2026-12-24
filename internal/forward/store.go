@@ -1097,10 +1097,43 @@ func NewSQLPackageQuotaReader(store *Store) *SQLPackageQuotaReader {
 	}
 }
 
+func (s *Store) tableColumns(ctx context.Context, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			break
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	return cols
+}
+
 func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, username string) ([]UserForwardPackageQuota, error) {
+	pkgCols := q.store.tableColumns(ctx, "packages")
+	allowedExpr := "'[]'"
+	if pkgCols["allowed_forward_chains_json"] {
+		allowedExpr = "COALESCE(p.allowed_forward_chains_json, '[]')"
+	}
+	billLandingExpr := "0"
+	if pkgCols["bill_landing_nodes"] {
+		billLandingExpr = "COALESCE(p.bill_landing_nodes, 0)"
+	}
 	rows, err := q.store.db.QueryContext(ctx, `
 		SELECT up.id, up.package_id, p.name, up.label, up.status,
-		       p.allow_self_forward, p.max_forward_rules, p.forward_multiplier,
+		       p.allow_self_forward, `+allowedExpr+`, `+billLandingExpr+`,
+		       p.max_forward_rules, p.forward_multiplier,
 		       p.speed_limit_mbps, up.speed_override_mbps,
 		       up.traffic_limit_bytes, p.traffic_limit_bytes, up.traffic_billed, up.expires_at
 		FROM user_packages up
@@ -1121,18 +1154,33 @@ func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, user
 		var (
 			item              UserForwardPackageQuota
 			allowSelf         int
+			allowedChainsJSON string
+			billLanding       int
 			pkgSpeed, ovSpeed float64
 			upLimit, pkgLimit int64
 			expRaw            sql.NullString
 		)
 		if err := rows.Scan(
 			&item.UserPackageID, &item.PackageID, &item.PackageName, &item.Label, &item.Status,
-			&allowSelf, &item.MaxForwardRules, &item.ForwardMultiplier,
+			&allowSelf, &allowedChainsJSON, &billLanding,
+			&item.MaxForwardRules, &item.ForwardMultiplier,
 			&pkgSpeed, &ovSpeed, &upLimit, &pkgLimit, &item.TrafficBilled, &expRaw,
 		); err != nil {
 			return nil, err
 		}
 		item.AllowSelfForward = allowSelf != 0
+		item.BillLandingNodes = billLanding != 0
+		item.AllowedForwardChains = []string{}
+		if strings.TrimSpace(allowedChainsJSON) != "" {
+			var parsed []string
+			if json.Unmarshal([]byte(allowedChainsJSON), &parsed) == nil && parsed != nil {
+				for _, cid := range parsed {
+					if trimmed := strings.TrimSpace(cid); trimmed != "" {
+						item.AllowedForwardChains = append(item.AllowedForwardChains, trimmed)
+					}
+				}
+			}
+		}
 		item.ForwardMultiplier = clampMultiplier(item.ForwardMultiplier)
 		if ovSpeed >= 0 {
 			item.SpeedLimitMbps = ovSpeed
@@ -1145,7 +1193,7 @@ func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, user
 			item.TrafficLimitBytes = pkgLimit
 		}
 		item.ExpiresAt = parseSQLiteTimePtr(expRaw)
-		if item.Status == "active" && item.ExpiresAt != nil && !item.ExpiresAt.After(now) {
+		if (item.Status == "active" || item.Status == "degraded") && item.ExpiresAt != nil && !item.ExpiresAt.After(now) {
 			item.Status = "expired"
 		}
 		out = append(out, item)
@@ -1194,10 +1242,34 @@ func (b *SQLBillingDeductor) GetForwardMultiplier(ctx context.Context, userPacka
 	return clampMultiplier(mult), nil
 }
 
+func (b *SQLBillingDeductor) ShouldBillLandingHop(ctx context.Context, userPackageID int64) (bool, error) {
+	if userPackageID <= 0 {
+		return false, nil
+	}
+	pkgCols := b.store.tableColumns(ctx, "packages")
+	if !pkgCols["bill_landing_nodes"] {
+		return false, nil
+	}
+	var billLanding int
+	err := b.store.db.QueryRowContext(ctx, `
+		SELECT COALESCE(p.bill_landing_nodes, 0)
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		WHERE up.id = ?`, userPackageID).Scan(&billLanding)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isNoSuchTable(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return billLanding != 0, nil
+}
+
 func (b *SQLBillingDeductor) DeductForwardTraffic(ctx context.Context, req ForwardBillingDeduction) (ForwardBillingResult, error) {
 	if req.UserPackageID <= 0 {
 		return ForwardBillingResult{}, nil
 	}
+	hasCredSynced := b.store.tableColumns(ctx, "user_packages")["credentials_synced"]
 	tx, err := b.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ForwardBillingResult{}, err
@@ -1246,7 +1318,7 @@ func (b *SQLBillingDeductor) DeductForwardTraffic(ctx context.Context, req Forwa
 		newStatus = "exhausted"
 		res.Exhausted = true
 		res.Reason = "quota_exhausted"
-	} else if status != "active" {
+	} else if status != "active" && status != "degraded" {
 		res.Reason = "package_" + status
 		if status == "expired" {
 			res.Expired = true
@@ -1255,12 +1327,22 @@ func (b *SQLBillingDeductor) DeductForwardTraffic(ctx context.Context, req Forwa
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE user_packages
-		SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, updated_at = ?
-		WHERE id = ?`,
-		newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
-	); err != nil {
+	if hasCredSynced && newStatus != status {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE user_packages
+			SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, credentials_synced = 0, updated_at = ?
+			WHERE id = ?`,
+			newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
+		)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE user_packages
+			SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, updated_at = ?
+			WHERE id = ?`,
+			newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
+		)
+	}
+	if err != nil {
 		return ForwardBillingResult{}, err
 	}
 	if err := tx.Commit(); err != nil {

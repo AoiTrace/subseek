@@ -1,0 +1,34 @@
+meta {
+  name: 09 SSRF Server Backup URL Loopback
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{baseUrl}}/api/servers
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "backup_master_urls": [
+      "http://127.0.0.1:18080"
+    ],
+    "comm_mode": "http",
+    "host": "198.51.100.11",
+    "name": "bruno-ssrf-test",
+    "role": "full",
+    "xray_mode": "embedded"
+  }
+}
+
+tests {
+  test("SSRF: server backup_master_urls loopback is blocked", function() {
+    expect([400, 403, 422]).to.include(res.status);
+  });
+}

@@ -1,0 +1,18 @@
+meta {
+  name: 01 Setup Status
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/setup/status
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status is 200 and needs_setup is false", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.needs_setup).to.equal(false);
+  });
+}

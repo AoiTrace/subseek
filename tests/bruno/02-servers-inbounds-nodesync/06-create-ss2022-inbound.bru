@@ -1,0 +1,44 @@
+meta {
+  name: 06 Create SS2022 Inbound
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/xray/inbounds
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "server_id": {{serverId}},
+    "build": {
+      "tag": "bruno-ss2022-8388",
+      "remark": "bruno-ss2022-8388",
+      "port": 18388,
+      "protocol": "shadowsocks",
+      "transport": "raw",
+      "security": "none",
+      "options": {
+        "method": "2022-blake3-aes-128-gcm"
+      }
+    },
+    "traffic_multiplier": 1.0,
+    "enabled": true
+  }
+}
+
+tests {
+  test("create SS2022 inbound succeeds", function() {
+    expect([200, 201]).to.include(res.status);
+    expect(res.body.inbound.id).to.be.greaterThan(0);
+    bru.setVar("ssInboundId", res.body.inbound.id);
+    const settings = JSON.parse(res.body.inbound.settings_json);
+    bru.setVar("ssServerKey", settings.password);
+  });
+}

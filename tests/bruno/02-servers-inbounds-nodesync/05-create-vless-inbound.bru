@@ -1,0 +1,43 @@
+meta {
+  name: 05 Create VLESS Inbound
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{baseUrl}}/api/xray/inbounds
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "server_id": {{serverId}},
+    "build": {
+      "tag": "bruno-vless-443",
+      "remark": "bruno-vless-443",
+      "port": 18444,
+      "protocol": "vless",
+      "transport": "raw",
+      "security": "reality",
+      "options": {
+        "server_name": "www.cloudflare.com",
+        "flow": "xtls-rprx-vision"
+      }
+    },
+    "traffic_multiplier": 1.0,
+    "enabled": true
+  }
+}
+
+tests {
+  test("create VLESS Reality inbound succeeds", function() {
+    expect([200, 201]).to.include(res.status);
+    expect(res.body.inbound.id).to.be.greaterThan(0);
+    bru.setVar("vlessInboundId", res.body.inbound.id);
+  });
+}

@@ -129,11 +129,19 @@ func wirePhase2Services(
 		Encryptor:           enc,
 		Dispatcher:          &agentHubForwardDispatcher{hub: rt.Hub},
 		Ledger:              &forwardLedgerAdapter{ledgerSvc: rt.LedgerSvc},
+		Billing:             forward.NewBillingServiceAdapter(rt.BillingSvc),
 		AllowPrivateTargets: ssrfOpts.AllowLoopback,
 	})
 	if err != nil {
 		bgCancel()
 		return nil, fmt.Errorf("init forward service: %w", err)
+	}
+	if rt.BillingSvc != nil {
+		rt.BillingSvc.SetPackageUpdateHook(func(ctx context.Context, pkg billing.Package) {
+			if _, rerr := forwardSvc.ReconcilePackageAuthorization(ctx, pkg.ID, pkg.AllowSelfForward, pkg.AllowedForwardChains); rerr != nil {
+				logger.Warn("Phase2 套餐变更后对账用户转发规则失败", "package_id", pkg.ID, "error", rerr)
+			}
+		})
 	}
 	forward.RegisterRoutes(mux, tokenStore, userRepo, forwardSvc)
 	handler.SetDefaultInboundEntryResolver(forwardSvc)
@@ -142,7 +150,7 @@ func wirePhase2Services(
 		_ = rt.NodeSyncer.ReconcileAll(parentCtx)
 	}
 
-	// Wire automatic disabling/unsyncing of user forward rules when a user package expires/exhausts/suspends.
+	// Wire automatic disabling/unsyncing of user forward rules when a user package expires/exhausts/suspends/degrades.
 	if rt.pkgHook != nil && rt.BillingStore != nil {
 		rt.pkgHook.mu.Lock()
 		rt.pkgHook.onChange = func(ctx context.Context, userPackageID int64) {
@@ -150,7 +158,28 @@ func wirePhase2Services(
 			if err != nil {
 				return
 			}
-			if up.Status == billing.StatusActive || up.Status == billing.StatusDegraded {
+			if up.Status == billing.StatusActive {
+				return
+			}
+			if up.Status == billing.StatusDegraded {
+				pkg, perr := rt.BillingStore.GetPackage(ctx, up.PackageID)
+				if perr != nil {
+					return
+				}
+				if !pkg.AllowSelfForward {
+					srvs, count, derr := forwardSvc.Store().DisableRulesByUserPackage(ctx, userPackageID, "degraded_no_self_forward")
+					if derr == nil && count > 0 {
+						for _, sid := range srvs {
+							_ = forwardSvc.SyncServer(ctx, sid)
+						}
+					}
+					return
+				}
+				if len(pkg.AllowedForwardChains) > 0 {
+					if _, rerr := forwardSvc.ReconcilePackageAuthorization(ctx, pkg.ID, pkg.AllowSelfForward, pkg.AllowedForwardChains); rerr != nil {
+						logger.Warn("Phase2 降级套餐对账用户转发规则失败", "user_package_id", userPackageID, "package_id", pkg.ID, "error", rerr)
+					}
+				}
 				return
 			}
 			srvs, count, derr := forwardSvc.Store().DisableRulesByUserPackage(ctx, userPackageID, up.Status)
@@ -384,11 +413,32 @@ func wirePhase2Services(
 			LimitBytes: limitBytes,
 		})
 	})
-	rt.Hub.OnStatsReport(func(serverID int64, report agenthub.StatsReportPayload) {
-		if bgCtx.Err() != nil {
-			return
+	var fwdStatsMu sync.Mutex
+	fwdStatsLocks := make(map[int64]*sync.Mutex)
+	getFwdStatsLock := func(serverID int64) *sync.Mutex {
+		fwdStatsMu.Lock()
+		defer fwdStatsMu.Unlock()
+		mu, ok := fwdStatsLocks[serverID]
+		if !ok {
+			mu = &sync.Mutex{}
+			fwdStatsLocks[serverID] = mu
 		}
-		cbCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+		return mu
+	}
+	rt.Hub.OnStatsReportE(func(ctx context.Context, serverID int64, report agenthub.StatsReportPayload) error {
+		if bgCtx.Err() != nil {
+			return bgCtx.Err()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		mu := getFwdStatsLock(serverID)
+		mu.Lock()
+		defer mu.Unlock()
+		if bgCtx.Err() != nil {
+			return bgCtx.Err()
+		}
+		cbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 
 		// ForwardDeltas -> rule/hop counters, 8D ledger, and forward_multiplier user package billing.
@@ -408,6 +458,7 @@ func wirePhase2Services(
 			}
 			if _, ferr := forwardSvc.IngestForwardDeltas(cbCtx, serverID, deltas); ferr != nil {
 				logger.Warn("Phase2 forward_deltas 摄入失败", "server_id", serverID, "error", ferr)
+				return ferr
 			}
 		}
 
@@ -415,6 +466,7 @@ func wirePhase2Services(
 		if len(report.InboundDeltas) > 0 {
 			recordFederationInboundDeltas(cbCtx, fedSvc, serverID, report.InboundDeltas)
 		}
+		return nil
 	})
 
 	// 11. Zero-Idle-Overhead startup: only launch loops for explicitly enabled services.

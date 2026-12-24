@@ -136,6 +136,19 @@ type BillingDeductor interface {
 	DeductForwardTraffic(ctx context.Context, req ForwardBillingDeduction) (ForwardBillingResult, error)
 }
 
+// LandingHopBillingPolicy is optionally implemented by BillingDeductor to control
+// whether downstream hops (hop_index > 0) deduct user package quota.
+type LandingHopBillingPolicy interface {
+	ShouldBillLandingHop(ctx context.Context, userPackageID int64) (bool, error)
+}
+
+// ForwardBillingService matches billing.Service's unified forward billing methods
+// without introducing an import cycle between internal/forward and internal/billing.
+type ForwardBillingService interface {
+	GetUserPackageForwardPolicy(ctx context.Context, userPackageID int64) (multiplier float64, billLandingNodes bool, err error)
+	DeductForwardUsage(ctx context.Context, userPackageID, upBytes, downBytes, billedBytes int64) (exhausted bool, expired bool, degraded bool, reason string, err error)
+}
+
 // DNSResolver resolves hostnames to IP strings.
 type DNSResolver interface {
 	LookupHost(ctx context.Context, host string) ([]string, error)
@@ -173,19 +186,21 @@ type ForwardBillingResult struct {
 
 // UserForwardPackageQuota describes one active user_package eligible (or queried) for /my-forward.
 type UserForwardPackageQuota struct {
-	UserPackageID     int64      `json:"user_package_id"`
-	PackageID         int64      `json:"package_id"`
-	PackageName       string     `json:"package_name"`
-	Label             string     `json:"label"`
-	Status            string     `json:"status"`
-	AllowSelfForward  bool       `json:"allow_self_forward"`
-	MaxForwardRules   int        `json:"max_forward_rules"`
-	UsedForwardRules  int        `json:"used_forward_rules"`
-	ForwardMultiplier float64    `json:"forward_multiplier"`
-	SpeedLimitMbps    float64    `json:"speed_limit_mbps"`
-	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
-	TrafficBilled     int64      `json:"traffic_billed"`
-	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	UserPackageID        int64      `json:"user_package_id"`
+	PackageID            int64      `json:"package_id"`
+	PackageName          string     `json:"package_name"`
+	Label                string     `json:"label"`
+	Status               string     `json:"status"`
+	AllowSelfForward     bool       `json:"allow_self_forward"`
+	AllowedForwardChains []string   `json:"allowed_forward_chains"`
+	BillLandingNodes     bool       `json:"bill_landing_nodes"`
+	MaxForwardRules      int        `json:"max_forward_rules"`
+	UsedForwardRules     int        `json:"used_forward_rules"`
+	ForwardMultiplier    float64    `json:"forward_multiplier"`
+	SpeedLimitMbps       float64    `json:"speed_limit_mbps"`
+	TrafficLimitBytes    int64      `json:"traffic_limit_bytes"`
+	TrafficBilled        int64      `json:"traffic_billed"`
+	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
 }
 
 // ServerMeta holds lightweight server metadata read from the servers table.

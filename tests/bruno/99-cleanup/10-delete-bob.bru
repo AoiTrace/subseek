@@ -1,0 +1,27 @@
+meta {
+  name: 10 Delete Bob
+  type: http
+  seq: 10
+}
+
+post {
+  url: {{baseUrl}}/api/admin/users/delete
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "username": "{{bobUser}}"
+  }
+}
+
+tests {
+  test("cleanup delete bruno_bob", function() {
+    expect(res.status).to.equal(200);
+  });
+}

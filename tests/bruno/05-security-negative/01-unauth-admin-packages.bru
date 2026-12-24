@@ -1,0 +1,17 @@
+meta {
+  name: 01 Unauth Admin Packages
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/admin/packages
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("unauth GET /api/admin/packages returns 401", function() {
+    expect(res.status).to.equal(401);
+  });
+}

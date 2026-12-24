@@ -1,0 +1,36 @@
+meta {
+  name: 01 Create Server
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/servers
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "comm_mode": "pull",
+    "host": "198.51.100.10",
+    "name": "bruno-hk-edge",
+    "region": "HK",
+    "remark": "bruno test server",
+    "role": "full",
+    "xray_mode": "embedded"
+  }
+}
+
+tests {
+  test("create bruno-hk-edge server succeeds", function() {
+    expect([200, 201]).to.include(res.status);
+    expect(res.body.server).to.be.an("object");
+    expect(res.body.server.id).to.be.greaterThan(0);
+    bru.setVar("serverId", res.body.server.id);
+  });
+}

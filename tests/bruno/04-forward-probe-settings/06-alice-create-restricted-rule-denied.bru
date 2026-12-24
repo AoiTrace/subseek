@@ -1,0 +1,32 @@
+meta {
+  name: 06 Alice Create Restricted Rule Denied
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/user/forward/rules
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+body:json {
+  {
+    "user_package_id": {{aliceUserPkgId}},
+    "chain_id": "{{restrictedChainId}}",
+    "target_host": "1.1.1.1",
+    "target_port": 8080,
+    "protocol": "tcp",
+    "remark": "bruno restricted rule should fail"
+  }
+}
+
+tests {
+  test("C-11: alice denied rule creation on restricted chain (403)", function() {
+    expect(res.status).to.equal(403);
+  });
+}
