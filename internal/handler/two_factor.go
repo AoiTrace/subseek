@@ -155,7 +155,7 @@ func NewTwoFactorSetupHandler(manager *auth.Manager, repo *storage.TrafficReposi
 			return
 		}
 
-		key, err := auth.GenerateTOTPKey(username, "妙妙屋")
+		key, err := auth.GenerateTOTPKey(username, "Subseek")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return

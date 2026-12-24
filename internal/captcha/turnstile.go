@@ -2,7 +2,7 @@
 // (turnstile_site_key / turnstile_secret_key),管理员后台改完即生效不需要重启。
 // 两个 key 任一为空 → Enabled()=false,Verify 直接通过 — 升级用户不强制配置。
 //
-// 参考 mmwx-license/internal/captcha/turnstile.go(那边走 env 变量,这边走 DB)。
+// Cloudflare Turnstile 校验(配置存于 DB)。
 package captcha
 
 import (

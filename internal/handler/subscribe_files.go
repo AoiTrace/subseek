@@ -1353,7 +1353,7 @@ func collectExistingProxyNodes(rootNode *yaml.Node) []string {
 // collectUsedProviderNames 从 YAML 中收集所有 proxy-groups 的代理集合引用
 // 支持两种模式：
 // 1. 客户端模式：从 use 字段收集 provider 名称
-// 2. 妙妙屋模式：从 proxy-group 的 name 字段收集（MMW模式下 proxy-group 名称与代理集合名称相同）
+// 2. Subseek 模式：从 proxy-group 的 name 字段收集（MMW模式下 proxy-group 名称与代理集合名称相同）
 func collectUsedProviderNames(rootNode *yaml.Node) []string {
 	providerNames := make([]string, 0)
 	seen := make(map[string]bool)
@@ -1418,7 +1418,7 @@ func collectUsedProviderNames(rootNode *yaml.Node) []string {
 			}
 		}
 
-		// 妙妙屋模式：如果没有 use 字段，使用 proxy-group 的 name
+		// Subseek 模式：如果没有 use 字段，使用 proxy-group 的 name
 		if !hasUse && groupName != "" && !seen[groupName] {
 			seen[groupName] = true
 			providerNames = append(providerNames, groupName)

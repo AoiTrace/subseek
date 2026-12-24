@@ -7,7 +7,7 @@
 //   只在 dns 块"逐字段等于历史已知错误版本"时才替换,其它情况一律不动。
 //
 // 迁移性:
-//   本文件设计为独立包,迁移到 sibling 项目 (miaomiaowu) 只需:
+//   本文件设计为独立包,迁移到 Subseek 主项目 只需:
 //     1. 复制本 .go 文件到对应位置
 //     2. 在 main.go 启动序列里 ruletemplates.Ensure(...) 之后调一行 patches.ApplyDNSPatches(dir)
 //   不依赖项目内任何其它符号,纯 yaml.v3 + 标准库。

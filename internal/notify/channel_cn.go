@@ -49,7 +49,7 @@ func newServerChanChannel(key string) (Channel, error) {
 func (c *serverChanChannel) Send(ctx context.Context, m Msg) error {
 	title, body := splitTitle(m)
 	if strings.TrimSpace(title) == "" {
-		title = "妙妙屋通知"
+		title = "Subseek 通知"
 	}
 	status, header, resp, err := postJSON(ctx, serverChanEndpoint(c.key), map[string]string{
 		// 标题上限 32 字
@@ -230,7 +230,7 @@ func (c *dingTalkChannel) endpoint() string {
 func (c *dingTalkChannel) payload(m Msg) map[string]any {
 	title, _ := splitTitle(m)
 	if strings.TrimSpace(title) == "" {
-		title = "妙妙屋通知"
+		title = "Subseek 通知"
 	}
 	// 钉钉的 title 只用于会话列表预览,正文里要自己带标题
 	text := m.Body
@@ -321,7 +321,7 @@ func newBarkChannel(server, deviceKey, group, level string) (Channel, error) {
 		return nil, fmt.Errorf("Bark 推送级别 %q 不支持", level)
 	}
 	if strings.TrimSpace(group) == "" {
-		group = "妙妙屋"
+		group = "Subseek"
 	}
 	return &barkChannel{server: server, deviceKey: deviceKey, group: group, level: level}, nil
 }

@@ -1,9 +1,9 @@
 version: '3.8'
 
 services:
-  miaomiaowu:
-    image: ghcr.io/iluobei/miaomiaowu:latest
-    container_name: miaomiaowu
+  subseek:
+    image: ghcr.io/aoitrace/subseek:latest
+    container_name: subseek
     restart: unless-stopped
     user: root
     environment:

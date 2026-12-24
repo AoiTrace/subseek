@@ -13,7 +13,7 @@ import (
 
 // WebDAVConfig 是 WebDAV 目标的配置。覆盖 Nextcloud / 坚果云 / 群晖 / InfiniCloud 等。
 type WebDAVConfig struct {
-	// URL 是备份目录的完整地址,例如 https://dav.example.com/remote.php/dav/files/me/miaomiaowu-backup
+	// URL 是备份目录的完整地址,例如 https://dav.example.com/remote.php/dav/files/me/subseek-backup
 	URL      string
 	Username string
 	Password string

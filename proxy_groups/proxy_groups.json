@@ -6,7 +6,9 @@
     "icon": "🔴",
     "rule_name": "Ad Block",
     "group_label": "🛑 广告拦截",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "category-ads-all",
@@ -27,7 +29,10 @@
     "icon": "🤖",
     "rule_name": "AI Services",
     "group_label": "🤖 AI 服务",
-    "presets": ["balanced", "comprehensive"],
+    "presets": [
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "category-ai-!cn",
@@ -52,7 +57,7 @@
         "behavior": "classical",
         "type": "http",
         "format": "yaml",
-        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/iluobei/clash-pt-rules/refs/heads/main/claude.yaml",
+        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Claude/Claude.yaml",
         "path": "./ruleset/claude.yaml",
         "interval": 86400
       }
@@ -66,7 +71,9 @@
     "icon": "📺",
     "rule_name": "Bilibili",
     "group_label": "📺 哔哩哔哩",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "bilibili",
@@ -96,7 +103,10 @@
     "icon": "📺",
     "rule_name": "Youtube",
     "group_label": "📹 油管视频",
-    "presets": ["balanced", "comprehensive"],
+    "presets": [
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "youtube",
@@ -117,7 +127,10 @@
     "icon": "🔍",
     "rule_name": "Google",
     "group_label": "🔍 谷歌服务",
-    "presets": ["balanced", "comprehensive"],
+    "presets": [
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "google",
@@ -148,7 +161,11 @@
     "icon": "🏠",
     "rule_name": "Private",
     "group_label": "🏠 私有网络",
-    "presets": ["minimal", "balanced", "comprehensive"],
+    "presets": [
+      "minimal",
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [],
     "ip_rules": [
       {
@@ -169,7 +186,11 @@
     "icon": "🔒",
     "rule_name": "Location:CN",
     "group_label": "🔒 国内服务",
-    "presets": ["minimal", "balanced", "comprehensive"],
+    "presets": [
+      "minimal",
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "geolocation-cn",
@@ -209,7 +230,10 @@
     "icon": "📱",
     "rule_name": "Telegram",
     "group_label": "📲 电报消息",
-    "presets": ["balanced", "comprehensive"],
+    "presets": [
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "telegram",
@@ -240,7 +264,10 @@
     "icon": "🐱",
     "rule_name": "Github",
     "group_label": "🐱 Github",
-    "presets": ["balanced", "comprehensive"],
+    "presets": [
+      "balanced",
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "github",
@@ -270,7 +297,9 @@
     "icon": "🪟",
     "rule_name": "Microsoft",
     "group_label": "Ⓜ️ 微软服务",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "microsoft",
@@ -291,7 +320,9 @@
     "icon": "🍎",
     "rule_name": "Apple",
     "group_label": "🍏 苹果服务",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "apple",
@@ -321,7 +352,9 @@
     "icon": "🌐",
     "rule_name": "Social Media",
     "group_label": "🌐 社交媒体",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "facebook",
@@ -378,7 +411,9 @@
     "icon": "📺",
     "rule_name": "Streaming",
     "group_label": "🎬 流媒体",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "netflix",
@@ -444,7 +479,9 @@
     "icon": "🎮",
     "rule_name": "Gaming",
     "group_label": "🎮 游戏平台",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "steam",
@@ -501,7 +538,9 @@
     "icon": "📚",
     "rule_name": "Education",
     "group_label": "📚 教育资源",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "coursera",
@@ -558,7 +597,9 @@
     "icon": "💰",
     "rule_name": "Financial",
     "group_label": "💰 金融服务",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "paypal",
@@ -615,7 +656,9 @@
     "icon": "☁️",
     "rule_name": "Cloud Services",
     "group_label": "☁️ 云服务",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "aws",
@@ -690,7 +733,9 @@
     "icon": "🎶",
     "rule_name": "Tiktok",
     "group_label": "🎶 Tiktok",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "tiktok",
@@ -711,7 +756,9 @@
     "icon": "🎵",
     "rule_name": "Spotify",
     "group_label": "🎵 Spotify",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "spotify",
@@ -732,7 +779,9 @@
     "icon": "🎨",
     "rule_name": "Pixiv",
     "group_label": "🎨 Pixiv",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "pixiv",
@@ -753,7 +802,9 @@
     "icon": "📡",
     "rule_name": "Abema",
     "group_label": "📡 Abema",
-    "presets": ["comprehensive"],
+    "presets": [
+      "comprehensive"
+    ],
     "site_rules": [
       {
         "key": "abema",
@@ -862,10 +913,10 @@
     "site_rules": [
       {
         "key": "pttracker",
-        "behavior": "domain",
+        "behavior": "classical",
         "type": "http",
         "format": "yaml",
-        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/iluobei/clash-pt-rules/refs/heads/main/pttracker.yaml",
+        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/PrivateTracker/PrivateTracker.yaml",
         "path": "./ruleset/pttracker.yaml",
         "interval": 86400
       }
@@ -883,10 +934,10 @@
     "site_rules": [
       {
         "key": "ptdomain",
-        "behavior": "domain",
+        "behavior": "classical",
         "type": "http",
         "format": "yaml",
-        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/iluobei/clash-pt-rules/refs/heads/main/ptdomain.yaml",
+        "url": "https://gh-proxy.com/https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/PrivateTracker/PrivateTracker.yaml",
         "path": "./ruleset/ptdomain.yaml",
         "interval": 86400
       }

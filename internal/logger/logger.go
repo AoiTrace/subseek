@@ -14,7 +14,7 @@ import (
 )
 
 // SystemLogPath 主日志文件路径（主控自身日志），系统日志查看与日志文件管理接口都以它为准。
-const SystemLogPath = "data/logs/mmw.log"
+const SystemLogPath = "data/logs/subseek.log"
 
 // Logger 封装slog，支持debug文件输出
 type Logger struct {
@@ -65,7 +65,7 @@ func (a stdlogAdapter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Init 初始化全局logger — 日志真实落地到 data/logs/mmw.log，同时写 stdout 供容器（docker logs）查看。
+// Init 初始化全局logger — 日志真实落地到 data/logs/subseek.log，同时写 stdout 供容器（docker logs）查看。
 func Init() *Logger {
 	once.Do(func() {
 		var w io.Writer = os.Stdout

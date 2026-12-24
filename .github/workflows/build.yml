@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: miaomiaowu/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Go mod verify
         run: go mod verify
@@ -35,25 +35,25 @@ jobs:
 
       - name: Install frontend dependencies
         run: |
-          cd miaomiaowu
+          cd frontend
           npm ci
 
       - name: Run frontend lint
         continue-on-error: true
         run: |
-          cd miaomiaowu
+          cd frontend
           npm run lint
 
       - name: Run frontend format check
         continue-on-error: true
         run: |
-          cd miaomiaowu
+          cd frontend
           npm run format:check
 
       - name: Run knip (unused code check)
         continue-on-error: true
         run: |
-          cd miaomiaowu
+          cd frontend
           npm run knip
 
   build:
@@ -65,13 +65,13 @@ jobs:
         include:
           - goos: linux
             goarch: amd64
-            output: mmw-linux-amd64
+            output: subseek-linux-amd64
           - goos: linux
             goarch: arm64
-            output: mmw-linux-arm64
+            output: subseek-linux-arm64
           - goos: windows
             goarch: amd64
-            output: mmw-windows-amd64.exe
+            output: subseek-windows-amd64.exe
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -87,16 +87,16 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: miaomiaowu/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
         run: |
-          cd miaomiaowu
+          cd frontend
           npm ci
 
       - name: Build frontend
         run: |
-          cd miaomiaowu
+          cd frontend
           npm run build
 
       - name: Build backend
@@ -184,14 +184,14 @@ jobs:
 
       - name: Add executable permissions
         run: |
-          chmod +x release/mmw-linux-amd64
-          chmod +x release/mmw-linux-arm64
+          chmod +x release/subseek-linux-amd64
+          chmod +x release/subseek-linux-arm64
 
       - name: Create checksums
         run: |
           cd release
           # 使用通配符更简洁
-          sha256sum mmw-* > checksums.txt
+          sha256sum subseek-* > checksums.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -202,9 +202,9 @@ jobs:
           generate_release_notes: true
           make_latest: true   # 强制设为 Latest，有助于 Finalizing 成功
           files: |
-            release/mmw-linux-amd64
-            release/mmw-linux-arm64
-            release/mmw-windows-amd64.exe
+            release/subseek-linux-amd64
+            release/subseek-linux-arm64
+            release/subseek-windows-amd64.exe
             release/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

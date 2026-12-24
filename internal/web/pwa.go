@@ -10,21 +10,21 @@ import (
 	"strings"
 )
 
-// PWA 安装支持:manifest + service worker,从妙妙屋X 移植。
+// PWA 安装支持:manifest + service worker。
 //
 // manifest 不放 public/ 当静态文件:http.FileServer 认不出 .webmanifest 的 Content-Type,
 // 而且名称 / 图标这类值以后要跟着设置走,放这里一处生成更稳。
 //
 // sw.js 是 public/ 里手写的文件(不用 vite-plugin-pwa:它要接管构建产物),这里只做两件事:
-//   - 把 __MMW_SW_VERSION__ 换成本次构建的指纹,缓存名随之变化,升级后旧缓存在 activate 时清掉;
+//   - 把 __SUBSEEK_SW_VERSION__ 换成本次构建的指纹,缓存名随之变化,升级后旧缓存在 activate 时清掉;
 //   - 管理员关掉 PWA 时改发一个「自我注销」的脚本,已经装上的 SW 下次检查更新就把自己连同缓存一起删掉,
 //     不必等用户打开新版页面(前端那一侧也会主动注销,两边都兜)。
 
 const (
-	pwaEnabledPlaceholder = "__MMW_PWA_ENABLED__"
-	swVersionPlaceholder  = "__MMW_SW_VERSION__"
+	pwaEnabledPlaceholder = "__SUBSEEK_PWA_ENABLED__"
+	swVersionPlaceholder  = "__SUBSEEK_SW_VERSION__"
 
-	manifestAppName    = "妙妙屋"
+	manifestAppName    = "Subseek"
 	manifestThemeColor = "#ffffff"
 )
 
@@ -92,7 +92,7 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys()
       .then(function (keys) {
-        return Promise.all(keys.filter(function (k) { return k.indexOf('mmw-') === 0 }).map(function (k) { return caches.delete(k) }))
+        return Promise.all(keys.filter(function (k) { return k.indexOf('subseek-') === 0 }).map(function (k) { return caches.delete(k) }))
       })
       .then(function () { return self.registration.unregister() })
   )

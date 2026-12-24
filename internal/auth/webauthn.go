@@ -61,13 +61,13 @@ func WebAuthnFor(r *http.Request, displayName string) (*webauthn.WebAuthn, error
 
 	// RP ID 必须是**可注册域名**:裸 IP 不行,反代改写出来的 upstream 名(常含下划线)
 	// 也不行。nginx 若没写 proxy_set_header Host $host,转发过来的 Host 会是 upstream 名
-	// (如 mmw_2ha_me),这里直接拒绝,前端会拿到明确的报错而不是浏览器的一句含糊错误。
+	// (如 subseek_example_com),这里直接拒绝,前端会拿到明确的报错而不是浏览器的一句含糊错误。
 	if !(isLoopbackHost(hostname) && !behindProxy) && !isRegistrableDomain(hostname) {
 		return nil, ErrWebAuthnInsecureContext
 	}
 
 	if displayName == "" {
-		displayName = "妙妙屋"
+		displayName = "Subseek"
 	}
 
 	return webauthn.New(&webauthn.Config{

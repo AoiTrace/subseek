@@ -253,7 +253,7 @@ type ghRelease struct {
 func fetchLatestRelease(ctx context.Context) (*ghRelease, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "miaomiaowu-speedtest")
+	req.Header.Set("User-Agent", "subseek-speedtest")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("查询 mihomo release: %w", err)

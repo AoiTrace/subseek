@@ -1,18 +1,18 @@
 #!/bin/bash
 
-# 妙妙屋 - 流量监控管理系统 安装脚本
+# Subseek - 流量监控管理系统 安装脚本
 # 适用于 Debian/Ubuntu Linux 系统
 
 set -e
 
 # 配置
 VERSION="v0.10.1"
-GITHUB_REPO="iluobei/miaomiaowu"
+GITHUB_REPO="AoiTrace/subseek"
 BINARY_NAME=""  # 将根据架构自动设置
 INSTALL_DIR="/usr/local/bin"
-SERVICE_NAME="mmw"
-DATA_DIR="/etc/mmw"
-CONFIG_DIR="/etc/mmw"
+SERVICE_NAME="subseek"
+DATA_DIR="/etc/subseek"
+CONFIG_DIR="/etc/subseek"
 
 # 颜色输出
 RED='\033[0;31m'
@@ -48,11 +48,11 @@ check_architecture() {
 
     case "$ARCH" in
         x86_64|amd64)
-            BINARY_NAME="mmw-linux-amd64"
+            BINARY_NAME="subseek-linux-amd64"
             echo_info "使用 AMD64 版本"
             ;;
         aarch64|arm64)
-            BINARY_NAME="mmw-linux-arm64"
+            BINARY_NAME="subseek-linux-arm64"
             echo_info "使用 ARM64 版本"
             ;;
         *)
@@ -121,7 +121,7 @@ create_systemd_service() {
 
     cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
 [Unit]
-Description=Traffic Info - 妙妙屋个人订阅管理系统
+Description=Traffic Info - Subseek个人订阅管理系统
 After=network.target
 Wants=network-online.target
 
@@ -177,7 +177,7 @@ show_status() {
 
     echo ""
     echo "======================================"
-    echo_info "妙妙屋安装完成！"
+    echo_info "Subseek安装完成！"
     echo "======================================"
     echo ""
     echo "📦 安装位置: $INSTALL_DIR/$SERVICE_NAME"
@@ -199,7 +199,7 @@ show_status() {
 
 # 更新服务
 update_service() {
-    echo_info "开始更新妙妙屋..."
+    echo_info "开始更新Subseek..."
     echo ""
 
     # 检查服务是否已安装
@@ -281,7 +281,7 @@ update_service() {
 
 # 卸载服务
 uninstall_service() {
-    echo_info "开始卸载妙妙屋..."
+    echo_info "开始卸载Subseek..."
     echo ""
 
     # 检查服务是否已安装
@@ -381,7 +381,7 @@ main() {
         check_root
         uninstall_service
     else
-        echo_info "开始安装妙妙屋个人Clash订阅管理系统..."
+        echo_info "开始安装Subseek个人Clash订阅管理系统..."
         echo ""
 
         check_root

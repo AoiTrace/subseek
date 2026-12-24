@@ -6,17 +6,17 @@ import (
 )
 
 func TestSafeLogPathRejectsTraversal(t *testing.T) {
-	bad := []string{"", ".", "..", "../traffic.db", "a/b.log", `a\b.log`, "/etc/passwd", "mmw..log", " .. "}
+	bad := []string{"", ".", "..", "../traffic.db", "a/b.log", `a\b.log`, "/etc/passwd", "subseek..log", " .. "}
 	for _, name := range bad {
 		if _, err := safeLogPath(name); err == nil {
 			t.Errorf("safeLogPath(%q) 应当拒绝", name)
 		}
 	}
-	got, err := safeLogPath("mmw-2026-01-01T00-00-00.000.log")
+	got, err := safeLogPath("subseek-2026-01-01T00-00-00.000.log")
 	if err != nil {
 		t.Fatalf("合法文件名被拒绝: %v", err)
 	}
-	if want := filepath.Join(logsDir, "mmw-2026-01-01T00-00-00.000.log"); got != want {
+	if want := filepath.Join(logsDir, "subseek-2026-01-01T00-00-00.000.log"); got != want {
 		t.Errorf("safeLogPath = %q, want %q", got, want)
 	}
 }

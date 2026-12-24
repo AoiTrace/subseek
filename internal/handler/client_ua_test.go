@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// ?t=meowx(官方客户端 MeowX)按 clash 输出;其它取值照旧。
-func TestResolveClientTypeMeowX(t *testing.T) {
-	cases := map[string]string{"meowx": "clash", "MeowX": "clash", " MEOWX ": "clash", "clash": "clash", "surge": "surge", "": ""}
+// ?t=subseek(Subseek 客户端)按 clash 输出;其它取值照旧。
+func TestResolveClientTypeSubseek(t *testing.T) {
+	cases := map[string]string{"subseek": "clash", "Subseek": "clash", " SUBSEEK ": "clash", "clash": "clash", "surge": "surge", "": ""}
 	for raw, want := range cases {
 		r := httptest.NewRequest(http.MethodGet, "/api/clash/subscribe?t="+url.QueryEscape(raw), nil)
 		if got := resolveClientType(r); got != want {
@@ -40,7 +40,7 @@ func TestDetectClientTypeFromUAFamilies(t *testing.T) {
 		"v2ray/5.16.1":                        "v2ray",
 		"Happ/3.26.1":                         "v2ray",
 		"clash-verge/v2.0.0":                  "clash",
-		"mihomo/1.19.0 MeowX/0.4.2 (Android)": "clash",
+		"mihomo/1.19.0 Subseek/0.1.0 (Android)": "clash",
 		"curl/8.0":                            "",
 		"":                                    "",
 	}

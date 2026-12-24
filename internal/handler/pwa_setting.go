@@ -13,7 +13,7 @@ import (
 //	GET /api/admin/system-settings/pwa      → {"enabled":true|false}
 //	PUT /api/admin/system-settings/pwa      {"enabled":true|false}
 //
-// 前端不另外请求这个值:它随首屏 HTML 的 <meta name="mmw-pwa"> 下发(internal/web/pwa.go),
+// 前端不另外请求这个值:它随首屏 HTML 的 <meta name="subseek-pwa"> 下发(internal/web/pwa.go),
 // 登录页在注册 SW 之前就知道该不该注册。
 
 const settingPWAEnabled = "pwa_enabled"

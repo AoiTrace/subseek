@@ -25,7 +25,7 @@ func TestS3SignatureIsDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _ := http.NewRequest(http.MethodPut,
-		"https://examplebucket.s3.us-east-1.amazonaws.com/miaomiaowu-backup-20260101-000000.zip", nil)
+		"https://examplebucket.s3.us-east-1.amazonaws.com/subseek-backup-20260101-000000.zip", nil)
 	fixed := time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC)
 	if err := d.(*s3Dest).sign(req, "UNSIGNED-PAYLOAD", fixed); err != nil {
 		t.Fatal(err)
@@ -48,7 +48,7 @@ func TestS3SignatureIsDeterministic(t *testing.T) {
 	}
 	// 同样输入必须签出同样结果 —— 签名过程不能掺随机/时钟。
 	req2, _ := http.NewRequest(http.MethodPut,
-		"https://examplebucket.s3.us-east-1.amazonaws.com/miaomiaowu-backup-20260101-000000.zip", nil)
+		"https://examplebucket.s3.us-east-1.amazonaws.com/subseek-backup-20260101-000000.zip", nil)
 	if err := d.(*s3Dest).sign(req2, "UNSIGNED-PAYLOAD", fixed); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestS3SignatureIsDeterministic(t *testing.T) {
 		Bucket: "examplebucket", AccessKey: "AKIDEXAMPLE", SecretKey: "another-secret-key",
 	})
 	req3, _ := http.NewRequest(http.MethodPut,
-		"https://examplebucket.s3.us-east-1.amazonaws.com/miaomiaowu-backup-20260101-000000.zip", nil)
+		"https://examplebucket.s3.us-east-1.amazonaws.com/subseek-backup-20260101-000000.zip", nil)
 	if err := d2.(*s3Dest).sign(req3, "UNSIGNED-PAYLOAD", fixed); err != nil {
 		t.Fatal(err)
 	}
@@ -90,8 +90,8 @@ func TestS3PathStyleVsVirtualHost(t *testing.T) {
 
 // 前缀要拼进 key,而且不能拼出双斜杠。
 func TestS3KeyWithPrefix(t *testing.T) {
-	d, _ := NewS3(S3Config{Endpoint: "https://e.com", Bucket: "b", Prefix: "/miaomiaowu/backups/", AccessKey: "a", SecretKey: "s"})
-	if got := d.(*s3Dest).key("f.zip"); got != "miaomiaowu/backups/f.zip" {
+	d, _ := NewS3(S3Config{Endpoint: "https://e.com", Bucket: "b", Prefix: "/subseek/backups/", AccessKey: "a", SecretKey: "s"})
+	if got := d.(*s3Dest).key("f.zip"); got != "subseek/backups/f.zip" {
 		t.Errorf("key = %q", got)
 	}
 }
@@ -116,14 +116,14 @@ func TestS3PutAgainstFakeServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := "zipdata"
-	if err := d.Put(context.Background(), "miaomiaowu-backup-20260101-000000.zip",
+	if err := d.Put(context.Background(), "subseek-backup-20260101-000000.zip",
 		strings.NewReader(body), int64(len(body))); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if gotMethod != http.MethodPut {
 		t.Errorf("method = %s", gotMethod)
 	}
-	if gotPath != "/bk/p/miaomiaowu-backup-20260101-000000.zip" {
+	if gotPath != "/bk/p/subseek-backup-20260101-000000.zip" {
 		t.Errorf("path = %s", gotPath)
 	}
 	if !strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 ") {

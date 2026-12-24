@@ -5,14 +5,14 @@ FROM --platform=$BUILDPLATFORM node:20-slim AS frontend-builder
 WORKDIR /app
 
 # Copy frontend package files
-COPY miaomiaowu/package*.json ./miaomiaowu/
+COPY frontend/package*.json ./frontend/
 
 # Install dependencies
-WORKDIR /app/miaomiaowu
+WORKDIR /app/frontend
 RUN npm ci
 
 # Copy frontend source
-COPY miaomiaowu/ ./
+COPY frontend/ ./
 
 # Build frontend (will output to ../internal/web/dist)
 RUN npm run build

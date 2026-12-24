@@ -163,7 +163,7 @@ func deriveSecretKey(masterSeed []byte) ([]byte, error) {
 	if len(masterSeed) == 0 {
 		return nil, errors.New("备份凭据密钥不可用,无法加解密备份凭据")
 	}
-	r := hkdf.New(sha256.New, masterSeed, nil, []byte("miaomiaowu-backup-destination-secret-v1"))
+	r := hkdf.New(sha256.New, masterSeed, nil, []byte("subseek-backup-destination-secret-v1"))
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(r, key); err != nil {
 		return nil, err

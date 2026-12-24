@@ -31,7 +31,7 @@ import (
 func main() {
 	// 初始化logger
 	logger.Init()
-	logger.Info("妙妙屋服务器启动中", "version", version.Version)
+	logger.Info("Subseek 服务器启动中", "version", version.Version)
 
 	// 启动日志清理任务（每天凌晨3点清理7天前的日志）
 	go startLogCleanup()
@@ -270,7 +270,7 @@ func main() {
 	// 仅本机访问开关(issue #106)。改后重启生效(监听地址启动时定死,见 getAddr)。
 	mux.Handle("/api/admin/access-control", auth.RequireAdmin(tokenStore, userRepo, handler.NewAccessControlHandler(repo)))
 
-	// 正规 CA 证书节点不固定证书指纹(从妙妙屋X 移植):订阅里 CA 签发证书的节点不钉证书、不跳过校验
+	// 正规 CA 证书节点不固定证书指纹:订阅里 CA 签发证书的节点不钉证书、不跳过校验
 	handler.LoadCACertNoPin(context.Background(), repo)
 	mux.Handle("/api/admin/system-settings/ca-cert-no-pin", auth.RequireAdmin(tokenStore, userRepo, handler.NewCACertNoPinHandler(repo)))
 
@@ -527,7 +527,7 @@ func getAddr(repo *storage.TrafficRepository) string {
 }
 
 // reservedFrontendRoutes 是前端 SPA 的顶层路由名（单段、纯字母数字的那些，需与
-// miaomiaowu/src/routes 保持一致）。这些是合法的前端路由，访问时不能被当作订阅短链探测，
+// frontend/src/routes 保持一致）。这些是合法的前端路由，访问时不能被当作订阅短链探测，
 // 否则正常浏览(如 /nodes、/login)会被记为暴力探测失败、最终把整个 IP 误封导致无法访问。
 // 含连字符的路由(custom-rules / subscribe-files / system-settings / templates-v3 /
 // change-password)本身不是纯字母数字，不会命中探测逻辑，这里无需列出。

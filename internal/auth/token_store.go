@@ -21,7 +21,7 @@ type session struct {
 type contextKey string
 
 const (
-	userContextKey contextKey = "miaomiaowu/auth/username"
+	userContextKey contextKey = "subseek/auth/username"
 )
 
 const AuthHeader = "MM-Authorization"

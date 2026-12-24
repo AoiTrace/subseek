@@ -11,7 +11,7 @@ import (
 
 // LoadOrCreateMasterSeed 读取(首次则生成)加密备份凭据用的密钥种子。
 //
-// 妙妙屋X 用主控身份密钥的种子派生;妙妙屋没有这套身份密钥,所以单独落一个
+// 单独落盘一份随机主密钥种子用于派生备份凭据加密密钥。
 // 32 字节随机种子到 data/ 下。文件随 data/ 一起进备份,恢复后旧凭据仍能解开。
 func LoadOrCreateMasterSeed(path string) ([]byte, error) {
 	if raw, err := os.ReadFile(path); err == nil {

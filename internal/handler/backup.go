@@ -70,13 +70,13 @@ func BuildBackupArchive(ctx context.Context, repo *storage.TrafficRepository) (*
 	if err := repo.Checkpoint(); err != nil {
 		return nil, fmt.Errorf("failed to checkpoint database: %w", err)
 	}
-	tmp, err := os.CreateTemp("", "miaomiaowu-backup-*.zip")
+	tmp, err := os.CreateTemp("", "subseek-backup-*.zip")
 	if err != nil {
 		return nil, fmt.Errorf("创建临时文件失败: %w", err)
 	}
 	archive := &BackupArchive{
 		File:     tmp,
-		Filename: fmt.Sprintf("miaomiaowu-backup-%s.zip", time.Now().Format("20060102-150405")),
+		Filename: fmt.Sprintf("subseek-backup-%s.zip", time.Now().Format("20060102-150405")),
 	}
 	// 任何一步失败都要把临时文件收干净,别在 /tmp 里堆半成品。
 	ok := false

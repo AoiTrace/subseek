@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 「正规 CA 证书节点不固定证书指纹」(系统设置 → 订阅同步),默认关。从妙妙屋X 移植(#1391)。
+// 「正规 CA 证书节点不固定证书指纹」(系统设置 → 订阅同步),默认关。
 //
 //	GET /api/admin/system-settings/ca-cert-no-pin → {"enabled":true|false}
 //	PUT /api/admin/system-settings/ca-cert-no-pin   {"enabled":true|false}
@@ -33,7 +33,7 @@ import (
 //
 // 「是不是公共 CA 签发」不在订阅请求里握手判断,只看已有的数据(见 certTrustIndex.publicCA):
 // 后台的证书校验任务(cert_probe_trust.go)对 TCP TLS 节点握手一次,记下证书链能不能用系统根证书按 SNI 校验过
-// (持久化到 system_settings.cert_probe_trust)。妙妙屋没有面板证书库,妙妙屋X 里「证书库里的证书离线校验证书链」
+// (持久化到 system_settings.cert_probe_trust)。本服务不依赖额外面板证书库,原「证书库里的证书离线校验证书链」
 // 这一路没有数据来源,未移植。
 //
 // HY2 / TUIC 等 QUIC 节点 TCP 握手取不到证书,判断不了,照旧钉。
@@ -332,7 +332,7 @@ func (idx *certTrustIndex) unpinYAMLNode(item *yaml.Node) bool {
 	return true
 }
 
-// ---- 节点字段读取(沿用妙妙屋X 指纹补全任务里的写法) ----
+// ---- 节点字段读取(沿用指纹补全任务里的写法) ----
 
 func isRealityProxy(cfg map[string]any) bool {
 	if v, ok := cfg["reality-opts"].(map[string]any); ok && v != nil {

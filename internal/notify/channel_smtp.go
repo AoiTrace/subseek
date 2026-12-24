@@ -116,7 +116,7 @@ func newSMTPChannel(p map[string]string) (Channel, error) {
 	if name := strings.TrimSpace(p["from_name"]); name != "" {
 		from.Name = name
 	} else if from.Name == "" {
-		from.Name = "妙妙屋"
+		from.Name = "Subseek"
 	}
 
 	to, err := parseRecipients(p["to"])
@@ -336,7 +336,7 @@ func (c *smtpChannel) buildMessage(m Msg, now time.Time) ([]byte, error) {
 	title, body := splitTitle(m)
 	title = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(title))
 	if title == "" {
-		title = "妙妙屋通知"
+		title = "Subseek 通知"
 	}
 	text := strings.TrimSpace(ToPlainText(body))
 	if text == "" {
@@ -347,7 +347,7 @@ func (c *smtpChannel) buildMessage(m Msg, now time.Time) ([]byte, error) {
 	for i, a := range c.to {
 		to[i] = a.String()
 	}
-	domain := "miaomiaowu.local"
+	domain := "subseek.local"
 	if at := strings.LastIndexByte(c.from.Address, '@'); at >= 0 {
 		domain = c.from.Address[at+1:]
 	}
@@ -365,7 +365,7 @@ func (c *smtpChannel) buildMessage(m Msg, now time.Time) ([]byte, error) {
 	header("Content-Type", "text/plain; charset=UTF-8")
 	header("Content-Transfer-Encoding", "quoted-printable")
 	if m.Event != "" {
-		header("X-Miaomiaowu-Event", string(m.Event))
+		header("X-Subseek-Event", string(m.Event))
 	}
 	buf.WriteString("\r\n")
 	qp := quotedprintable.NewWriter(&buf)

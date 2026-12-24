@@ -20,11 +20,11 @@ func TestWebAuthnFor(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "直连 localhost 允许 http", host: "localhost:8080", wantRPID: "localhost", wantOrigin: "http://localhost:8080"},
-		{name: "域名一律按 https", host: "mmw.example.com", wantRPID: "mmw.example.com", wantOrigin: "https://mmw.example.com"},
-		{name: "反代带 X-Forwarded-Host", host: "127.0.0.1:8080", headers: map[string]string{"X-Forwarded-Host": "mmw.example.com", "X-Forwarded-Proto": "https"}, wantRPID: "mmw.example.com", wantOrigin: "https://mmw.example.com"},
+		{name: "域名一律按 https", host: "subseek.example.com", wantRPID: "subseek.example.com", wantOrigin: "https://subseek.example.com"},
+		{name: "反代带 X-Forwarded-Host", host: "127.0.0.1:8080", headers: map[string]string{"X-Forwarded-Host": "subseek.example.com", "X-Forwarded-Proto": "https"}, wantRPID: "subseek.example.com", wantOrigin: "https://subseek.example.com"},
 		{name: "裸 IP 拒绝", host: "1.2.3.4:8080", wantErr: true},
 		{name: "反代回源 127.0.0.1 不算本机", host: "127.0.0.1:8080", headers: map[string]string{"X-Forwarded-Proto": "https"}, wantErr: true},
-		{name: "upstream 名含下划线拒绝", host: "mmw_example_com", wantErr: true},
+		{name: "upstream 名含下划线拒绝", host: "subseek_example_com", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

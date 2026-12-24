@@ -52,7 +52,7 @@ func SetHTTPClient(c *http.Client) { httpClient = c }
 
 // backupNamePrefix 是本系统产生的备份文件名前缀。保留策略只动带这个前缀的文件 ——
 // 目标目录/桶可能不是专用的,误删用户自己的东西比少删几份备份严重得多。
-const backupNamePrefix = "miaomiaowu-backup-"
+const backupNamePrefix = "subseek-backup-"
 
 // IsManagedBackup 判断某个文件名是否由本系统产生。
 func IsManagedBackup(name string) bool {
@@ -130,8 +130,8 @@ func errorFromResponse(action string, resp *http.Response) error {
 func Probe(ctx context.Context, d Destination) error {
 	// 探针名字刻意**不带** backupNamePrefix:带了会被保留策略当成一份真备份计数,
 	// 万一删除失败还会挤掉一份真的。
-	name := fmt.Sprintf("miaomiaowu-probe-%d.txt", time.Now().UnixNano())
-	payload := []byte("miaomiaowu backup destination probe")
+	name := fmt.Sprintf("subseek-probe-%d.txt", time.Now().UnixNano())
+	payload := []byte("subseek backup destination probe")
 	if err := d.Put(ctx, name, strings.NewReader(string(payload)), int64(len(payload))); err != nil {
 		return fmt.Errorf("写入测试失败: %w", err)
 	}

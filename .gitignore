@@ -33,7 +33,9 @@ internal/web/dist
 data/*
 .vscode
 VERSION.md
-miaomiaowu.db
+subseek.db
+/server
+/subseek
 .idea
 VALIDATION_INTEGRATION_PLAN.md
 *.md

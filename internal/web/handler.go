@@ -19,9 +19,9 @@ var embeddedFiles embed.FS
 // 一帧默认极光再跳变;所以壁纸/色调/降透明度在服务端就替换进 index.html。
 // 占位符若从未被 SetPanelAppearance 赋值,initialize 也会用默认值(空壁纸/空色调/不降透明度)替掉。
 const (
-	panelWallpaperPlaceholder     = "__MMW_PANEL_WALLPAPER__"
-	glassTonePlaceholder          = "__MMW_GLASS_TONE__"
-	reduceTransparencyPlaceholder = "__MMW_REDUCE_TRANSPARENCY__"
+	panelWallpaperPlaceholder     = "__SUBSEEK_PANEL_WALLPAPER__"
+	glassTonePlaceholder          = "__SUBSEEK_GLASS_TONE__"
+	reduceTransparencyPlaceholder = "__SUBSEEK_REDUCE_TRANSPARENCY__"
 )
 
 var (
@@ -38,7 +38,7 @@ var (
 	currentReduce       bool
 )
 
-// safeGlassTone 白名单化:__MMW_GLASS_TONE__ 进的是 JS 字符串字面量,只放行那几个词,
+// safeGlassTone 白名单化:__SUBSEEK_GLASS_TONE__ 进的是 JS 字符串字面量,只放行那几个词,
 // 别的一律清空 —— 留一个能带引号的值进去就是脚本注入。
 var validGlassTones = map[string]bool{"sea": true, "amber": true, "ice": true, "graphite": true, "custom": true}
 
@@ -58,7 +58,7 @@ func rebuildServedIndexLocked() {
 		rt = "true"
 	}
 	s = bytes.ReplaceAll(s, []byte(reduceTransparencyPlaceholder), []byte(rt))
-	// PWA 开关进 <meta name="mmw-pwa">(见 pwa.go),只会是 true/false。
+	// PWA 开关进 <meta name="subseek-pwa">(见 pwa.go),只会是 true/false。
 	s = bytes.ReplaceAll(s, []byte(pwaEnabledPlaceholder), []byte(strconv.FormatBool(currentPWAEnabled)))
 	servedIndex = s
 	indexMod = time.Now()

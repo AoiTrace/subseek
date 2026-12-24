@@ -55,7 +55,7 @@ var EventGroups = []string{
 	"node_probe_offline", "node_probe_online",
 }
 
-// EventGroup 事件所属分组。妙妙屋的事件与开关一一对应,分组名就是事件名。
+// EventGroup 事件所属分组。Subseek 的事件与开关一一对应,分组名就是事件名。
 func EventGroup(t EventType) string {
 	return string(t)
 }

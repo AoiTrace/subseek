@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="./images/favicon.svg" />
+    <link rel="icon" type="image/x-icon" href="./images/favicon.ico" />
+    <link rel="mask-icon" href="./images/safari-pinned-tab.svg" color="#0EA5E9" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!-- Primary Meta Tags -->
+    <title>Subseek</title>
+    <meta name="title" content="Subseek" />
+    <meta name="description" content="Subseek 订阅编排与代理节点管理平台" />
+
+    <!-- Open Graph / Facebook -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="" />
+    <meta property="og:title" content="Subseek" />
+    <meta property="og:description" content="Subseek 订阅编排与代理节点管理平台" />
+    <meta property="og:image" content="./images/preview.png" />
+
+    <!-- Twitter -->
+    <meta property="twitter:card" content="summary_large_image" />
+    <meta property="twitter:url" content="" />
+    <meta property="twitter:title" content="Subseek" />
+    <meta property="twitter:description" content="Subseek 订阅编排与代理节点管理平台" />
+    <meta property="twitter:image" content="./images/preview.png" />
+
+    <meta name="theme-color" content="#0f172a" />
+
+    <!--
+      PWA 支持。manifest 由 Go 动态提供(见 internal/web/pwa.go);
+      apple-* 三项给 iOS「添加到主屏幕」用。
+      subseek-pwa 是系统设置里的开关,服务端把占位符换成 true/false,前端据此决定注册还是注销
+      service worker(src/lib/pwa.ts)。
+    -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/images/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Subseek" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="subseek-pwa" content="__SUBSEEK_PWA_ENABLED__" />
+
+    <!--
+      面板壁纸/玻璃色调注入点:服务端把下面这个占位符换成一段 CSS 变量声明
+      (--g-dim / --g-wallpaper / 自定义色调),没配置就留空。见 internal/web/handler.go。
+    -->
+    <style id="subseek-panel-wallpaper">__SUBSEEK_PANEL_WALLPAPER__</style>
+  </head>
+
+  <body>
+    <script>
+      ;(function () {
+        var c = document.cookie.match(/(?:^|; )subseek-theme-style=([^;]*)/)
+        var v = c ? c[1] : ''
+        if (v === 'flat') {
+          document.documentElement.classList.add('theme-flat')
+        } else if (v === 'anime') {
+          document.documentElement.classList.add('theme-anime')
+        } else if (v === 'glass') {
+          document.documentElement.classList.add('theme-glass')
+        }
+        // 玻璃主题的色调与「降低透明度」是 data 属性(与明暗/主题正交),首屏就要就位;
+        // 值由服务端注入(见 internal/web/handler.go);dev 模式占位符不被替换,indexOf 守卫会跳过。
+        var tone = '__SUBSEEK_GLASS_TONE__'
+        if (tone && tone.indexOf('__SUBSEEK_') !== 0)
+          document.documentElement.setAttribute('data-glass-tone', tone)
+        var rt = '__SUBSEEK_REDUCE_TRANSPARENCY__'
+        if (rt === 'true')
+          document.documentElement.setAttribute('data-glass-reduce', 'true')
+      })()
+    </script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "Subseek",
+  "description": "Subseek 订阅编排与代理节点管理平台",
+  "url": "auto",
+  "favicon": "./images/favicon.ico",
+  "previewImage": "./images/preview.png",
+  "twitterImage": "./images/preview.png",
+  "themeColor": "#0f172a"
+}

@@ -109,7 +109,7 @@ func fetchLoonRuleSetBody(url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "miaomiaowu-ruleset/1.0")
+	req.Header.Set("User-Agent", "subseek-ruleset/1.0")
 	// 地址来自订阅模板(管理员可控),但仍走 SSRF 安全客户端 —— 模板可以被覆写脚本
 	// 改写,而主控能摸到的内网不该因此暴露。
 	resp, err := newSSRFSafeHTTPClient(loonRuleSetFetchTimeout).Do(req)

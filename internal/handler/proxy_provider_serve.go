@@ -100,7 +100,7 @@ func getGeoIPCountryCode(ipOrHost string) string {
 	return countryCode
 }
 
-// NewProxyProviderServeHandler handles serving filtered proxies for "妙妙屋处理" mode
+// NewProxyProviderServeHandler handles serving filtered proxies for "Subseek 处理" mode
 // URL: /api/proxy-provider/{config_id}?token={user_token}
 func NewProxyProviderServeHandler(repo *storage.TrafficRepository) http.Handler {
 	if repo == nil {

@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 # 从 package.json 读取版本号
-VERSION=$(node -p "require('${PROJECT_ROOT}/miaomiaowu/package.json').version")
+VERSION=$(node -p "require('${PROJECT_ROOT}/frontend/package.json').version")
 
 if [ -z "$VERSION" ]; then
     echo "版本号读取失败: Failed to read version from package.json"
@@ -39,8 +39,8 @@ sed_inplace "s/VERSION=\"v.*\"/VERSION=\"v$VERSION\"/" "${PROJECT_ROOT}/quick-in
 echo "✓ 更新成功 quick-install.sh"
 
 # 更新 use-version-check.ts
-sed_inplace "s/const CURRENT_VERSION = '.*'/const CURRENT_VERSION = '$VERSION'/" "${PROJECT_ROOT}/miaomiaowu/src/hooks/use-version-check.ts"
-echo "✓ 更新成功 miaomiaowu/src/hooks/use-version-check.ts"
+sed_inplace "s/const CURRENT_VERSION = '.*'/const CURRENT_VERSION = '$VERSION'/" "${PROJECT_ROOT}/frontend/src/hooks/use-version-check.ts"
+echo "✓ 更新成功 frontend/src/hooks/use-version-check.ts"
 
 echo ""
 echo "版本号同步完成: $VERSION"

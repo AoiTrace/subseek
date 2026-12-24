@@ -30,7 +30,7 @@ echo ""
 
 # 1. bump version
 echo "[1/5] 升级版本号..."
-cd "$PROJECT_ROOT/miaomiaowu"
+cd "$PROJECT_ROOT/frontend"
 if [ -n "$1" ]; then
   npm version "$1" --no-git-tag-version
 else
@@ -84,8 +84,6 @@ git push origin "v${NEW_VERSION}"
 # 5. 创建 GitHub Release
 echo "[5/5] 创建 GitHub Release..."
 RELEASE_BODY="## 更新日志
-## [妙妙屋 & 妙妙屋 X 交流群 ✈️](https://t.me/miaomiaowux)
-
 ### v${NEW_VERSION} (${TODAY})
 ${COMMITS}
 
@@ -95,13 +93,13 @@ ${COMMITS}
 
 ## 更新版本
 从 0.3.5 版本 开始，可以在网页端直接检查并更新应用。
-0.5.1版本修改了仓库地址，使用docker的需要修改镜像地址为
-\`ghcr.io/iluobei/miaomiaowu:latest\`
+使用 Docker 部署时可使用镜像地址
+\`ghcr.io/aoitrace/subseek:latest\`
 
 ## 操作方法：
 进入 「个人设置」 菜单 → 点击 「检查更新」 按钮 → 确认更新
 
-## 其他版本安装及更新方式查看文档 [妙妙屋文档](https://miaomiaowu.net/docs/update)"
+## 其他版本安装及更新方式查看文档 [Subseek 文档](https://github.com/AoiTrace/subseek#readme)"
 
 gh release create "v${NEW_VERSION}" \
   --title "v${NEW_VERSION}" \
@@ -111,5 +109,5 @@ gh release create "v${NEW_VERSION}" \
 
 echo ""
 echo "=== 发布完成! v${NEW_VERSION} ==="
-echo "  Release: https://github.com/iluobei/miaomiaowu/releases/tag/v${NEW_VERSION}"
+echo "  Release: https://github.com/AoiTrace/subseek/releases/tag/v${NEW_VERSION}"
 echo "  GitHub Action 将自动打包二进制文件"

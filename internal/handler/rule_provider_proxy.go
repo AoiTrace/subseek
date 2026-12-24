@@ -17,7 +17,7 @@ import (
 	"github.com/AoiTrace/subseek/internal/storage"
 )
 
-// 规则集抓取的 GitHub 加速(iluobei/miaomiaowu#125)。
+// 规则集抓取的 GitHub 加速。
 //
 // 主控在境内时,规则集最常见的来源 raw.githubusercontent.com 经常连不上或超时。这里给规则集抓取
 // 加一个可选的「代理」:开了之后,GitHub 上的地址改从加速站取。加速站有两种写法 ——
@@ -304,7 +304,7 @@ func fetchRuleProviderRaw(ctx context.Context, target string, timeout time.Durat
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "mmwx-rule-provider/1.0")
+	req.Header.Set("User-Agent", "subseek-rule-provider/1.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

@@ -1231,10 +1231,10 @@ func GetExternalSubscriptionsFromFile(ctx context.Context, data []byte, username
 	if proxyGroups, ok := yamlContent["proxy-groups"].([]any); ok {
 		logger.Info("[Subscription] 检查 proxy-groups", "group_count", len(proxyGroups))
 		providerNames := make(map[string]bool)
-		groupNames := make(map[string]bool) // 妙妙屋模式：收集 proxy-group 的名称
+		groupNames := make(map[string]bool) // Subseek 模式：收集 proxy-group 的名称
 		for _, group := range proxyGroups {
 			if groupMap, ok := group.(map[string]any); ok {
-				// 收集 proxy-group 名称（妙妙屋模式会创建同名的 proxy-group）
+				// 收集 proxy-group 名称（Subseek 模式会创建同名的 proxy-group）
 				if groupName, ok := groupMap["name"].(string); ok && groupName != "" {
 					groupNames[groupName] = true
 				}

@@ -1029,7 +1029,7 @@ func (h *TrafficSummaryHandler) fetchBatchTraffic(ctx context.Context, base *url
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "miaomiaowu/0.1")
+	req.Header.Set("User-Agent", "Subseek/0.1")
 
 	resp, err := h.client.Do(req)
 	if err != nil {

@@ -15,7 +15,8 @@ server
 
 # Dependencies
 node_modules/
-miaomiaowu/node_modules/
+frontend/node_modules/
+subseek
 
 # IDE
 .vscode/

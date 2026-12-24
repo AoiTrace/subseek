@@ -205,7 +205,7 @@ func TestSMTPChannelPlainAuthAndContent(t *testing.T) {
 	ch, err := NewChannel(ChannelConfig{Type: ChannelSMTP, Params: map[string]string{
 		"host": host, "port": port, "security": "none",
 		"username": "bot@example.com", "password": "p@ss word",
-		"from_name": "妙妙屋 告警",
+		"from_name": "Subseek 告警",
 		"to":        "a@example.com; 运维 <b@example.com>\nA@example.com",
 	}})
 	if err != nil {
@@ -231,13 +231,13 @@ func TestSMTPChannelPlainAuthAndContent(t *testing.T) {
 		t.Fatalf("主题不对: %q", subject)
 	}
 	from, _ := msg.Header.AddressList("From")
-	if len(from) != 1 || from[0].Name != "妙妙屋 告警" || from[0].Address != "bot@example.com" {
+	if len(from) != 1 || from[0].Name != "Subseek 告警" || from[0].Address != "bot@example.com" {
 		t.Fatalf("From 头不对: %v", from)
 	}
 	if to, _ := msg.Header.AddressList("To"); len(to) != 2 || to[1].Name != "运维" {
 		t.Fatalf("To 头不对: %v", to)
 	}
-	if msg.Header.Get("X-Miaomiaowu-Event") != string(EventNodeProbeOffline) || msg.Header.Get("Message-ID") == "" || msg.Header.Get("Date") == "" {
+	if msg.Header.Get("X-Subseek-Event") != string(EventNodeProbeOffline) || msg.Header.Get("Message-ID") == "" || msg.Header.Get("Date") == "" {
 		t.Fatalf("缺头: %v", msg.Header)
 	}
 	// Markdown 标记与转义都要去掉

@@ -3,7 +3,7 @@ package handler
 import "github.com/MMWOrg/mmwX-plugins/proxyparser"
 
 // 节点 URI 解析已统一抽取到共享 module github.com/MMWOrg/mmwX-plugins/proxyparser,
-// 供 miaomiaowu 与 miaomiaowux 共用。本文件仅保留薄包装,维持原有调用方签名不变。
+// 供 Subseek 复用。本文件仅保留薄包装,维持原有调用方签名不变。
 //
 // 以前这里有一层 mierus:// → mieru:// 的兼容改写(#115),只保留 protocol / multiplexing / mtu
 // 三个参数,会把 handshake-mode、traffic-pattern、端口范围、udp 全部丢掉(#130)。

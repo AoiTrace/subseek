@@ -1294,7 +1294,7 @@ func NewConfirmExternalSyncHandler(repo *storage.TrafficRepository) http.Handler
 
 // syncProxyProviderNodesToYAML 将代理集合的节点直接同步到订阅 YAML 文件
 // 仅处理 process_mode='mmw' 的代理集合配置
-// 这样用户获取订阅时不需要再请求妙妙屋接口，节点直接在 proxies 中
+// 这样用户获取订阅时不需要再请求Subseek 接口，节点直接在 proxies 中
 func syncProxyProviderNodesToYAML(ctx context.Context, repo *storage.TrafficRepository, subscribeDir, username string, sub storage.ExternalSubscription) error {
 	if repo == nil || subscribeDir == "" {
 		return nil
@@ -1315,11 +1315,11 @@ func syncProxyProviderNodesToYAML(ctx context.Context, repo *storage.TrafficRepo
 	}
 
 	if len(mmwConfigs) == 0 {
-		logger.Info("[代理集合同步] 外部订阅 没有妙妙屋处理模式的代理集合配置", "name", sub.Name)
+		logger.Info("[代理集合同步] 外部订阅 没有Subseek 处理模式的代理集合配置", "name", sub.Name)
 		return nil
 	}
 
-	logger.Info("[代理集合同步] 外部订阅有妙妙屋处理模式的代理集合配置", "name", sub.Name, "count", len(mmwConfigs))
+	logger.Info("[代理集合同步] 外部订阅有Subseek 处理模式的代理集合配置", "name", sub.Name, "count", len(mmwConfigs))
 
 	// 获取所有订阅文件
 	files, err := repo.ListSubscribeFiles(ctx)
@@ -1540,7 +1540,7 @@ func updateYAMLFileWithProxyProviderNodes(subscribeDir, filename, providerName, 
 		logger.Info("[代理集合同步] 代理组 更新完成: 添加了代理组 的引用", "value", groupName, "param", providerName)
 	}
 
-	// 妙妙屋模式：检查是否存在与代理集合同名的 proxy-group
+	// Subseek 模式：检查是否存在与代理集合同名的 proxy-group
 	// 如果存在，直接更新它（不需要 use 字段）
 	if !needCreateNewGroup {
 		for _, groupNode := range proxyGroupsNode.Content {
@@ -1549,10 +1549,10 @@ func updateYAMLFileWithProxyProviderNodes(subscribeDir, filename, providerName, 
 			}
 			name := util.GetNodeFieldValue(groupNode, "name")
 			if name == providerName {
-				// 找到同名的 proxy-group，这是妙妙屋模式
+				// 找到同名的 proxy-group，这是Subseek 模式
 				needCreateNewGroup = true
 				modified = true
-				logger.Info("[代理集合同步] 妙妙屋模式：找到同名代理组", "name", providerName)
+				logger.Info("[代理集合同步] Subseek 模式：找到同名代理组", "name", providerName)
 				break
 			}
 		}

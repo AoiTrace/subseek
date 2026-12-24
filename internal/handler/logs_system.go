@@ -10,7 +10,7 @@ import (
 	"github.com/AoiTrace/subseek/internal/logger"
 )
 
-// SystemLogHandler 提供主控自身日志（data/logs/mmw.log）的只读查询，admin 专用。
+// SystemLogHandler 提供主控自身日志（data/logs/subseek.log）的只读查询，admin 专用。
 //
 // 为什么不复用 /api/user/debug/：那套是 per-user token 鉴权、且是「全局单例伪装成 per-user」
 // （debugUsername/autoCloseTimer 是单槽字段，第二个用户 enable 会冲掉第一个）。系统日志是

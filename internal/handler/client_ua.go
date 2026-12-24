@@ -53,8 +53,8 @@ func detectClientTypeFromUA(ua string) string {
 // Unknown clients intentionally fall back to the default Clash YAML output.
 func resolveClientType(r *http.Request) string {
 	clientType := strings.TrimSpace(r.URL.Query().Get("t"))
-	// MeowX(官方客户端)吃的就是 Clash YAML,后面一律按 clash 走
-	if strings.EqualFold(clientType, meowXClientType) {
+	// Subseek 客户端默认使用 Clash YAML 格式,后面一律按 clash 走
+	if strings.EqualFold(clientType, subseekClientType) {
 		return "clash"
 	}
 	if !strings.EqualFold(clientType, "auto") {
@@ -63,5 +63,5 @@ func resolveClientType(r *http.Request) string {
 	return detectClientTypeFromUA(r.Header.Get("User-Agent"))
 }
 
-// meowXClientType 订阅地址里显式选的客户端类型「MeowX」(?t=meowx),产出与 ?t=clash 相同。
-const meowXClientType = "meowx"
+// subseekClientType 订阅地址里显式选的客户端类型「Subseek」(?t=subseek),产出与 ?t=clash 相同。
+const subseekClientType = "subseek"

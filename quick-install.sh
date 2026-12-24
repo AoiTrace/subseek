@@ -1,10 +1,10 @@
 #!/bin/bash
-# 妙妙屋 - 一键安装命令（简化版）
+# Subseek - 一键安装命令（简化版）
 
 set -e
 
 VERSION="v0.10.1"
-GITHUB_REPO="iluobei/miaomiaowu"
+GITHUB_REPO="AoiTrace/subseek"
 VERSION_FILE=".version"
 PORT_FILE=".port"
 
@@ -12,10 +12,10 @@ PORT_FILE=".port"
 ARCH=$(uname -m)
 case "$ARCH" in
     x86_64|amd64)
-        BINARY_NAME="mmw-linux-amd64"
+        BINARY_NAME="subseek-linux-amd64"
         ;;
     aarch64|arm64)
-        BINARY_NAME="mmw-linux-arm64"
+        BINARY_NAME="subseek-linux-arm64"
         ;;
     *)
         echo "❌ 不支持的架构: $ARCH"
@@ -28,13 +28,13 @@ DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${B
 
 # 安装函数
 install() {
-    echo "正在下载并安装妙妙屋 $VERSION ($ARCH)..."
+    echo "正在下载并安装Subseek $VERSION ($ARCH)..."
 
     # 下载
-    wget -q --show-progress "$DOWNLOAD_URL" -O mmw
+    wget -q --show-progress "$DOWNLOAD_URL" -O subseek
 
     # 赋予执行权限
-    chmod +x mmw
+    chmod +x subseek
 
     # 创建数据目录
     mkdir -p data
@@ -63,7 +63,7 @@ install() {
 
     # 设置环境变量并运行
     export PORT=$PORT
-    nohup ./mmw > mmw.log 2>&1 &
+    nohup ./subseek > subseek.log 2>&1 &
 
     # 显示完成信息
     echo ""
@@ -81,12 +81,12 @@ install() {
 
 # 更新函数
 update() {
-    echo "正在更新妙妙屋 ($ARCH)..."
+    echo "正在更新Subseek ($ARCH)..."
     echo ""
 
     # 检查是否已安装
-    if [ ! -f "mmw" ]; then
-        echo "❌ 未检测到已安装的 mmw，请先运行安装"
+    if [ ! -f "subseek" ]; then
+        echo "❌ 未检测到已安装的 subseek，请先运行安装"
         exit 1
     fi
 
@@ -99,24 +99,24 @@ update() {
     echo ""
 
     # 查找并停止运行中的进程
-    if pgrep -f "./mmw" > /dev/null; then
+    if pgrep -f "./subseek" > /dev/null; then
         echo "停止运行中的服务..."
-        pkill -f "./mmw" || true
+        pkill -f "./subseek" || true
         sleep 2
     fi
 
     # 备份当前版本
-    if [ -f "mmw" ]; then
+    if [ -f "subseek" ]; then
         echo "备份当前版本..."
-        cp mmw mmw.bak
+        cp subseek subseek.bak
     fi
 
     # 下载新版本
     echo "下载新版本..."
-    wget -q --show-progress "$DOWNLOAD_URL" -O mmw
+    wget -q --show-progress "$DOWNLOAD_URL" -O subseek
 
     # 赋予执行权限
-    chmod +x mmw
+    chmod +x subseek
 
     # 保存版本信息
     echo "$VERSION" > "$VERSION_FILE"
@@ -157,7 +157,7 @@ update() {
 
     # 设置环境变量并运行
     export PORT=$PORT
-    nohup ./mmw > mmw.log 2>&1 &
+    nohup ./subseek > subseek.log 2>&1 &
 
     echo ""
     echo "✅ 更新完成！"
@@ -166,24 +166,24 @@ update() {
     echo "🌐 访问地址: http://localhost:$PORT"
     echo ""
     echo "运行服务:"
-    echo "  PORT=$PORT ./mmw"
+    echo "  PORT=$PORT ./subseek"
     echo ""
     echo "后台运行:"
-    echo "  PORT=$PORT nohup ./mmw > mmw.log 2>&1 &"
+    echo "  PORT=$PORT nohup ./subseek > subseek.log 2>&1 &"
     echo ""
     echo "如遇问题可回滚到备份版本:"
-    echo "  mv mmw.bak mmw"
+    echo "  mv subseek.bak subseek"
     echo ""
 }
 
 # 卸载函数
 uninstall() {
-    echo "正在卸载妙妙屋..."
+    echo "正在卸载Subseek..."
     echo ""
 
     # 检查是否已安装
-    if [ ! -f "mmw" ]; then
-        echo "❌ 未检测到已安装的 mmw"
+    if [ ! -f "subseek" ]; then
+        echo "❌ 未检测到已安装的 subseek"
         exit 1
     fi
 
@@ -195,9 +195,9 @@ uninstall() {
     fi
 
     # 查找并停止运行中的进程
-    if pgrep -f "./mmw" > /dev/null; then
+    if pgrep -f "./subseek" > /dev/null; then
         echo "停止运行中的服务..."
-        pkill -f "./mmw" || true
+        pkill -f "./subseek" || true
         sleep 2
         echo "✓ 服务已停止"
         echo ""
@@ -232,7 +232,7 @@ uninstall() {
 
     # 删除主程序和版本文件
     echo "删除程序文件..."
-    rm -f mmw mmw.bak "$VERSION_FILE" "$PORT_FILE" mmw.log
+    rm -f subseek subseek.bak "$VERSION_FILE" "$PORT_FILE" subseek.log
     echo "✓ 程序文件已删除"
     echo ""
 

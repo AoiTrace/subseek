@@ -20,7 +20,7 @@ func TestGDriveListReturnsCleanNameAndID(t *testing.T) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"files":[
-			{"id":"ID-1","name":"miaomiaowu-backup-20260101-000000.zip","modifiedTime":"2026-01-01T00:00:00Z"},
+			{"id":"ID-1","name":"subseek-backup-20260101-000000.zip","modifiedTime":"2026-01-01T00:00:00Z"},
 			{"id":"ID-2","name":"别人的文件.zip","modifiedTime":"2026-01-02T00:00:00Z"}]}`))
 	}))
 	defer srv.Close()
@@ -37,7 +37,7 @@ func TestGDriveListReturnsCleanNameAndID(t *testing.T) {
 	if len(objs) != 1 {
 		t.Fatalf("应只认出 1 份本系统备份,实际 %d: %+v", len(objs), objs)
 	}
-	if objs[0].Name != "miaomiaowu-backup-20260101-000000.zip" {
+	if objs[0].Name != "subseek-backup-20260101-000000.zip" {
 		t.Errorf("Name 应是纯文件名,实际 %q", objs[0].Name)
 	}
 	if objs[0].ID != "ID-1" {

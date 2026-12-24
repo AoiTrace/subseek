@@ -64,7 +64,7 @@ func TestIndexInjectsPWAPlaceholder(t *testing.T) {
 	initOnce.Do(initialize)
 	apprMu.Lock()
 	saved := indexBytes
-	indexBytes = []byte(`<meta name="mmw-pwa" content="__MMW_PWA_ENABLED__">`)
+	indexBytes = []byte(`<meta name="subseek-pwa" content="__SUBSEEK_PWA_ENABLED__">`)
 	rebuildServedIndexLocked()
 	apprMu.Unlock()
 	defer func() {
@@ -76,11 +76,11 @@ func TestIndexInjectsPWAPlaceholder(t *testing.T) {
 	}()
 
 	SetPWAEnabled(true)
-	if got := serveIndexBody(t); !strings.Contains(got, `name="mmw-pwa" content="true"`) {
+	if got := serveIndexBody(t); !strings.Contains(got, `name="subseek-pwa" content="true"`) {
 		t.Fatalf("默认应为 true:\n%s", got)
 	}
 	SetPWAEnabled(false)
-	if got := serveIndexBody(t); !strings.Contains(got, `name="mmw-pwa" content="false"`) {
+	if got := serveIndexBody(t); !strings.Contains(got, `name="subseek-pwa" content="false"`) {
 		t.Fatalf("关掉后应为 false:\n%s", got)
 	}
 }
@@ -95,7 +95,7 @@ func withStaticFS(t *testing.T, files fstest.MapFS) {
 
 func TestServiceWorkerHeadersAndVersion(t *testing.T) {
 	withStaticFS(t, fstest.MapFS{
-		"sw.js": {Data: []byte(`const VERSION = '__MMW_SW_VERSION__'`)},
+		"sw.js": {Data: []byte(`const VERSION = '__SUBSEEK_SW_VERSION__'`)},
 	})
 	SetPWAEnabled(true)
 

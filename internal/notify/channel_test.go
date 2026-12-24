@@ -255,7 +255,7 @@ func TestBarkChannel(t *testing.T) {
 	}
 	var p map[string]string
 	_ = json.Unmarshal([]byte(body), &p)
-	if p["device_key"] != "KEY123" || p["title"] != "节点不可用" || p["group"] != "妙妙屋" ||
+	if p["device_key"] != "KEY123" || p["title"] != "节点不可用" || p["group"] != "Subseek" ||
 		p["level"] != "timeSensitive" || p["body"] != "节点 hk_1(vmess)连续 3 次探测失败\nIP: 1.2.3.4" {
 		t.Fatalf("消息不对: %+v", p)
 	}

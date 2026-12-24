@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	githubRepo   = "iluobei/miaomiaowu"
+	githubRepo   = "AoiTrace/subseek"
 	githubAPIURL = "https://api.github.com/repos/%s/releases/latest"
 )
 
@@ -268,7 +268,7 @@ func checkLatestVersion() (*UpdateInfo, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
-	req.Header.Set("User-Agent", "miaomiaowu-updater")
+	req.Header.Set("User-Agent", "subseek-updater")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -292,7 +292,7 @@ func checkLatestVersion() (*UpdateInfo, error) {
 	// Select download URL based on current OS/arch
 	arch := runtime.GOARCH
 	osName := runtime.GOOS
-	binaryName := fmt.Sprintf("mmw-%s-%s", osName, arch)
+	binaryName := fmt.Sprintf("subseek-%s-%s", osName, arch)
 
 	var downloadURL string
 	for _, asset := range release.Assets {
@@ -406,7 +406,7 @@ func downloadBinaryDirect(url string, onProgress func(downloaded, total int64), 
 		return "", fmt.Errorf("下载返回状态码: %d", resp.StatusCode)
 	}
 
-	tempFile, err := os.CreateTemp("", "mmw-update-*")
+	tempFile, err := os.CreateTemp("", "subseek-update-*")
 	if err != nil {
 		return "", err
 	}
