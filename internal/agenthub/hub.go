@@ -46,6 +46,12 @@ type StatsCallback func(serverID int64, report StatsReportPayload)
 // HeartbeatCallback receives periodic metrics from any agent.
 type HeartbeatCallback func(serverID int64, hb HeartbeatPayload)
 
+// ForwardStatusCallback receives forward.status updates reported by any agent.
+type ForwardStatusCallback func(serverID int64, status ForwardStatusPayload)
+
+// TunnelSyncResultCallback receives tunnel.sync_result frames reported by any agent.
+type TunnelSyncResultCallback func(serverID int64, raw json.RawMessage)
+
 // PullConfigProvider supplies full configuration and rate limit snapshots to Pull-mode agents.
 type PullConfigProvider func(ctx context.Context, serverID int64, clientVersion int64) (*PullConfigResponse, error)
 
@@ -80,9 +86,11 @@ type Hub struct {
 	pendingReplies map[string]chan Envelope
 	snapshots      map[int64]*ServerSnapshot
 	opsTasks       map[string]*opsStreamHub
-	statsCallbacks []StatsCallback
-	hbCallbacks    []HeartbeatCallback
-	pullProvider   PullConfigProvider
+	statsCallbacks         []StatsCallback
+	hbCallbacks            []HeartbeatCallback
+	forwardStatusCallbacks []ForwardStatusCallback
+	tunnelSyncCallbacks    []TunnelSyncResultCallback
+	pullProvider           PullConfigProvider
 	seqCounter     atomic.Uint64
 	closed         atomic.Bool
 }
@@ -329,6 +337,26 @@ func (h *Hub) OnHeartbeat(fn HeartbeatCallback) {
 	}
 	h.mu.Lock()
 	h.hbCallbacks = append(h.hbCallbacks, fn)
+	h.mu.Unlock()
+}
+
+// OnForwardStatus registers a downstream consumer for agent forward.status updates.
+func (h *Hub) OnForwardStatus(fn ForwardStatusCallback) {
+	if fn == nil {
+		return
+	}
+	h.mu.Lock()
+	h.forwardStatusCallbacks = append(h.forwardStatusCallbacks, fn)
+	h.mu.Unlock()
+}
+
+// OnTunnelSyncResult registers a downstream consumer for agent tunnel.sync_result frames.
+func (h *Hub) OnTunnelSyncResult(fn TunnelSyncResultCallback) {
+	if fn == nil {
+		return
+	}
+	h.mu.Lock()
+	h.tunnelSyncCallbacks = append(h.tunnelSyncCallbacks, fn)
 	h.mu.Unlock()
 }
 
@@ -657,7 +685,20 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 		snap := h.ensureSnapshotLocked(srv)
 		snap.ForwardStatus = &fs
 		snap.LastSeenAt = now
+		cbs := append([]ForwardStatusCallback(nil), h.forwardStatusCallbacks...)
 		h.mu.Unlock()
+		for _, cb := range cbs {
+			cb(srv.ID, fs)
+		}
+		return nil, nil
+
+	case MsgTunnelSyncResult:
+		h.mu.RLock()
+		cbs := append([]TunnelSyncResultCallback(nil), h.tunnelSyncCallbacks...)
+		h.mu.RUnlock()
+		for _, cb := range cbs {
+			cb(srv.ID, append(json.RawMessage(nil), env.Payload...))
+		}
 		return nil, nil
 	}
 	return nil, nil

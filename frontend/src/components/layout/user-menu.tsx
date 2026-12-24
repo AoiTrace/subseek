@@ -204,6 +204,7 @@ export function UserMenu() {
                 { value: 'flat', label: '扁平' },
                 { value: 'anime', label: '二次元' },
                 { value: 'glass', label: '液态玻璃' },
+                { value: 'blackgold', label: '高级黑金' },
               ].map((opt) => (
                 <button
                   key={opt.value}

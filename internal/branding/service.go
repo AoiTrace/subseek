@@ -21,7 +21,27 @@ type Service struct {
 	syncMu     sync.Mutex
 	syncCancel context.CancelFunc
 	syncWG     sync.WaitGroup
+	onChanged  func(BrandConfig)
 	closed     bool
+}
+
+// SetOnChanged registers a callback invoked whenever branding config or CSS profiles change.
+func (s *Service) SetOnChanged(fn func(BrandConfig)) {
+	s.syncMu.Lock()
+	s.onChanged = fn
+	s.syncMu.Unlock()
+}
+
+func (s *Service) notifyChanged(ctx context.Context) {
+	s.syncMu.Lock()
+	fn := s.onChanged
+	s.syncMu.Unlock()
+	if fn == nil {
+		return
+	}
+	if cfg, err := s.GetConfig(ctx); err == nil {
+		fn(cfg)
+	}
 }
 
 // NewService constructs a branding Service with zero background goroutines at rest.
@@ -151,7 +171,11 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateBrandConfigRequest
 		return BrandConfig{}, err
 	}
 	_ = s.StartAutoSyncIfNeeded(context.Background())
-	return s.GetConfig(ctx)
+	updated, err := s.GetConfig(ctx)
+	if err == nil {
+		s.notifyChanged(ctx)
+	}
+	return updated, err
 }
 
 // ListCSSProfiles lists all custom CSS profiles ordered by sort_order ASC, id ASC.
@@ -229,6 +253,7 @@ func (s *Service) CreateCSSProfile(ctx context.Context, req UpsertCSSProfileRequ
 	}
 	id, _ := res.LastInsertId()
 	_ = s.StartAutoSyncIfNeeded(context.Background())
+	s.notifyChanged(ctx)
 	return s.GetCSSProfile(ctx, id)
 }
 
@@ -270,6 +295,7 @@ func (s *Service) UpdateCSSProfile(ctx context.Context, id int64, req UpsertCSSP
 		return nil, err
 	}
 	_ = s.StartAutoSyncIfNeeded(context.Background())
+	s.notifyChanged(ctx)
 	return s.GetCSSProfile(ctx, id)
 }
 
@@ -283,6 +309,7 @@ func (s *Service) DeleteCSSProfile(ctx context.Context, id int64) error {
 		return ErrNotFound
 	}
 	_ = s.StartAutoSyncIfNeeded(context.Background())
+	s.notifyChanged(ctx)
 	return nil
 }
 

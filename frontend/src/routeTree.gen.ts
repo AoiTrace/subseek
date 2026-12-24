@@ -13,6 +13,7 @@ import { Route as XrayServersRouteImport } from './routes/xray-servers'
 import { Route as UsersRouteImport } from './routes/users'
 import { Route as UserExitsRouteImport } from './routes/user-exits'
 import { Route as TrafficLedgerRouteImport } from './routes/traffic-ledger'
+import { Route as TgAppRouteImport } from './routes/tg-app'
 import { Route as TemplatesRouteImport } from './routes/templates'
 import { Route as SystemSettingsRouteImport } from './routes/system-settings'
 import { Route as SubscriptionRouteImport } from './routes/subscription'
@@ -24,13 +25,20 @@ import { Route as RedeemCodesRouteImport } from './routes/redeem-codes'
 import { Route as ProbeRouteImport } from './routes/probe'
 import { Route as PackagesRouteImport } from './routes/packages'
 import { Route as NodesRouteImport } from './routes/nodes'
+import { Route as MyForwardRouteImport } from './routes/my-forward'
 import { Route as MigrateLegacyRouteImport } from './routes/migrate-legacy'
+import { Route as MeshRouteImport } from './routes/mesh'
+import { Route as McpCenterRouteImport } from './routes/mcp-center'
 import { Route as LogsRouteImport } from './routes/logs'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as GeneratorRouteImport } from './routes/generator'
+import { Route as ForwardRouteImport } from './routes/forward'
+import { Route as FederationRouteImport } from './routes/federation'
 import { Route as CustomRulesRouteImport } from './routes/custom-rules'
 import { Route as ChangePasswordRouteImport } from './routes/change-password'
 import { Route as CertificatesRouteImport } from './routes/certificates'
+import { Route as BrandingRouteImport } from './routes/branding'
+import { Route as AnnouncementsRouteImport } from './routes/announcements'
 import { Route as R404RouteImport } from './routes/404'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as TemplatesIndexRouteImport } from './routes/templates.index'
@@ -40,6 +48,7 @@ import { Route as SubscribeFilesIndexRouteImport } from './routes/subscribe-file
 import { Route as NodesIndexRouteImport } from './routes/nodes.index'
 import { Route as CustomRulesIndexRouteImport } from './routes/custom-rules.index'
 import { Route as SubscribeFilesCustomRouteImport } from './routes/subscribe-files.custom'
+import { Route as ForwardCanvasNewRouteImport } from './routes/forward.canvas.new'
 
 const XrayServersRoute = XrayServersRouteImport.update({
   id: '/xray-servers',
@@ -59,6 +68,11 @@ const UserExitsRoute = UserExitsRouteImport.update({
 const TrafficLedgerRoute = TrafficLedgerRouteImport.update({
   id: '/traffic-ledger',
   path: '/traffic-ledger',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TgAppRoute = TgAppRouteImport.update({
+  id: '/tg-app',
+  path: '/tg-app',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TemplatesRoute = TemplatesRouteImport.update({
@@ -116,9 +130,24 @@ const NodesRoute = NodesRouteImport.update({
   path: '/nodes',
   getParentRoute: () => rootRouteImport,
 } as any)
+const MyForwardRoute = MyForwardRouteImport.update({
+  id: '/my-forward',
+  path: '/my-forward',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const MigrateLegacyRoute = MigrateLegacyRouteImport.update({
   id: '/migrate-legacy',
   path: '/migrate-legacy',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MeshRoute = MeshRouteImport.update({
+  id: '/mesh',
+  path: '/mesh',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const McpCenterRoute = McpCenterRouteImport.update({
+  id: '/mcp-center',
+  path: '/mcp-center',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LogsRoute = LogsRouteImport.update({
@@ -136,6 +165,16 @@ const GeneratorRoute = GeneratorRouteImport.update({
   path: '/generator',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ForwardRoute = ForwardRouteImport.update({
+  id: '/forward',
+  path: '/forward',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FederationRoute = FederationRouteImport.update({
+  id: '/federation',
+  path: '/federation',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const CustomRulesRoute = CustomRulesRouteImport.update({
   id: '/custom-rules',
   path: '/custom-rules',
@@ -149,6 +188,16 @@ const ChangePasswordRoute = ChangePasswordRouteImport.update({
 const CertificatesRoute = CertificatesRouteImport.update({
   id: '/certificates',
   path: '/certificates',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BrandingRoute = BrandingRouteImport.update({
+  id: '/branding',
+  path: '/branding',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AnnouncementsRoute = AnnouncementsRouteImport.update({
+  id: '/announcements',
+  path: '/announcements',
   getParentRoute: () => rootRouteImport,
 } as any)
 const R404Route = R404RouteImport.update({
@@ -196,17 +245,29 @@ const SubscribeFilesCustomRoute = SubscribeFilesCustomRouteImport.update({
   path: '/custom',
   getParentRoute: () => SubscribeFilesRoute,
 } as any)
+const ForwardCanvasNewRoute = ForwardCanvasNewRouteImport.update({
+  id: '/canvas/new',
+  path: '/canvas/new',
+  getParentRoute: () => ForwardRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/announcements': typeof AnnouncementsRoute
+  '/branding': typeof BrandingRoute
   '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
   '/custom-rules': typeof CustomRulesRouteWithChildren
+  '/federation': typeof FederationRoute
+  '/forward': typeof ForwardRouteWithChildren
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/mcp-center': typeof McpCenterRoute
+  '/mesh': typeof MeshRoute
   '/migrate-legacy': typeof MigrateLegacyRoute
+  '/my-forward': typeof MyForwardRoute
   '/nodes': typeof NodesRouteWithChildren
   '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
@@ -218,6 +279,7 @@ export interface FileRoutesByFullPath {
   '/subscription': typeof SubscriptionRouteWithChildren
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
+  '/tg-app': typeof TgAppRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -229,16 +291,24 @@ export interface FileRoutesByFullPath {
   '/subscription/': typeof SubscriptionIndexRoute
   '/templates-v3': typeof TemplatesV3IndexRoute
   '/templates/': typeof TemplatesIndexRoute
+  '/forward/canvas/new': typeof ForwardCanvasNewRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/announcements': typeof AnnouncementsRoute
+  '/branding': typeof BrandingRoute
   '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
+  '/federation': typeof FederationRoute
+  '/forward': typeof ForwardRouteWithChildren
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/mcp-center': typeof McpCenterRoute
+  '/mesh': typeof MeshRoute
   '/migrate-legacy': typeof MigrateLegacyRoute
+  '/my-forward': typeof MyForwardRoute
   '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
   '/redeem-codes': typeof RedeemCodesRoute
@@ -246,6 +316,7 @@ export interface FileRoutesByTo {
   '/rules': typeof RulesRoute
   '/settings': typeof SettingsRoute
   '/system-settings': typeof SystemSettingsRoute
+  '/tg-app': typeof TgAppRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -257,18 +328,26 @@ export interface FileRoutesByTo {
   '/subscription': typeof SubscriptionIndexRoute
   '/templates-v3': typeof TemplatesV3IndexRoute
   '/templates': typeof TemplatesIndexRoute
+  '/forward/canvas/new': typeof ForwardCanvasNewRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/404': typeof R404Route
+  '/announcements': typeof AnnouncementsRoute
+  '/branding': typeof BrandingRoute
   '/certificates': typeof CertificatesRoute
   '/change-password': typeof ChangePasswordRoute
   '/custom-rules': typeof CustomRulesRouteWithChildren
+  '/federation': typeof FederationRoute
+  '/forward': typeof ForwardRouteWithChildren
   '/generator': typeof GeneratorRoute
   '/login': typeof LoginRoute
   '/logs': typeof LogsRoute
+  '/mcp-center': typeof McpCenterRoute
+  '/mesh': typeof MeshRoute
   '/migrate-legacy': typeof MigrateLegacyRoute
+  '/my-forward': typeof MyForwardRoute
   '/nodes': typeof NodesRouteWithChildren
   '/packages': typeof PackagesRoute
   '/probe': typeof ProbeRoute
@@ -280,6 +359,7 @@ export interface FileRoutesById {
   '/subscription': typeof SubscriptionRouteWithChildren
   '/system-settings': typeof SystemSettingsRoute
   '/templates': typeof TemplatesRouteWithChildren
+  '/tg-app': typeof TgAppRoute
   '/traffic-ledger': typeof TrafficLedgerRoute
   '/user-exits': typeof UserExitsRoute
   '/users': typeof UsersRoute
@@ -291,19 +371,27 @@ export interface FileRoutesById {
   '/subscription/': typeof SubscriptionIndexRoute
   '/templates-v3/': typeof TemplatesV3IndexRoute
   '/templates/': typeof TemplatesIndexRoute
+  '/forward/canvas/new': typeof ForwardCanvasNewRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
     | '/404'
+    | '/announcements'
+    | '/branding'
     | '/certificates'
     | '/change-password'
     | '/custom-rules'
+    | '/federation'
+    | '/forward'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/mcp-center'
+    | '/mesh'
     | '/migrate-legacy'
+    | '/my-forward'
     | '/nodes'
     | '/packages'
     | '/probe'
@@ -315,6 +403,7 @@ export interface FileRouteTypes {
     | '/subscription'
     | '/system-settings'
     | '/templates'
+    | '/tg-app'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -326,16 +415,24 @@ export interface FileRouteTypes {
     | '/subscription/'
     | '/templates-v3'
     | '/templates/'
+    | '/forward/canvas/new'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/404'
+    | '/announcements'
+    | '/branding'
     | '/certificates'
     | '/change-password'
+    | '/federation'
+    | '/forward'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/mcp-center'
+    | '/mesh'
     | '/migrate-legacy'
+    | '/my-forward'
     | '/packages'
     | '/probe'
     | '/redeem-codes'
@@ -343,6 +440,7 @@ export interface FileRouteTypes {
     | '/rules'
     | '/settings'
     | '/system-settings'
+    | '/tg-app'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -354,17 +452,25 @@ export interface FileRouteTypes {
     | '/subscription'
     | '/templates-v3'
     | '/templates'
+    | '/forward/canvas/new'
   id:
     | '__root__'
     | '/'
     | '/404'
+    | '/announcements'
+    | '/branding'
     | '/certificates'
     | '/change-password'
     | '/custom-rules'
+    | '/federation'
+    | '/forward'
     | '/generator'
     | '/login'
     | '/logs'
+    | '/mcp-center'
+    | '/mesh'
     | '/migrate-legacy'
+    | '/my-forward'
     | '/nodes'
     | '/packages'
     | '/probe'
@@ -376,6 +482,7 @@ export interface FileRouteTypes {
     | '/subscription'
     | '/system-settings'
     | '/templates'
+    | '/tg-app'
     | '/traffic-ledger'
     | '/user-exits'
     | '/users'
@@ -387,18 +494,26 @@ export interface FileRouteTypes {
     | '/subscription/'
     | '/templates-v3/'
     | '/templates/'
+    | '/forward/canvas/new'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   R404Route: typeof R404Route
+  AnnouncementsRoute: typeof AnnouncementsRoute
+  BrandingRoute: typeof BrandingRoute
   CertificatesRoute: typeof CertificatesRoute
   ChangePasswordRoute: typeof ChangePasswordRoute
   CustomRulesRoute: typeof CustomRulesRouteWithChildren
+  FederationRoute: typeof FederationRoute
+  ForwardRoute: typeof ForwardRouteWithChildren
   GeneratorRoute: typeof GeneratorRoute
   LoginRoute: typeof LoginRoute
   LogsRoute: typeof LogsRoute
+  McpCenterRoute: typeof McpCenterRoute
+  MeshRoute: typeof MeshRoute
   MigrateLegacyRoute: typeof MigrateLegacyRoute
+  MyForwardRoute: typeof MyForwardRoute
   NodesRoute: typeof NodesRouteWithChildren
   PackagesRoute: typeof PackagesRoute
   ProbeRoute: typeof ProbeRoute
@@ -410,6 +525,7 @@ export interface RootRouteChildren {
   SubscriptionRoute: typeof SubscriptionRouteWithChildren
   SystemSettingsRoute: typeof SystemSettingsRoute
   TemplatesRoute: typeof TemplatesRouteWithChildren
+  TgAppRoute: typeof TgAppRoute
   TrafficLedgerRoute: typeof TrafficLedgerRoute
   UserExitsRoute: typeof UserExitsRoute
   UsersRoute: typeof UsersRoute
@@ -445,6 +561,13 @@ declare module '@tanstack/react-router' {
       path: '/traffic-ledger'
       fullPath: '/traffic-ledger'
       preLoaderRoute: typeof TrafficLedgerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tg-app': {
+      id: '/tg-app'
+      path: '/tg-app'
+      fullPath: '/tg-app'
+      preLoaderRoute: typeof TgAppRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/templates': {
@@ -524,11 +647,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof NodesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/my-forward': {
+      id: '/my-forward'
+      path: '/my-forward'
+      fullPath: '/my-forward'
+      preLoaderRoute: typeof MyForwardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/migrate-legacy': {
       id: '/migrate-legacy'
       path: '/migrate-legacy'
       fullPath: '/migrate-legacy'
       preLoaderRoute: typeof MigrateLegacyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mesh': {
+      id: '/mesh'
+      path: '/mesh'
+      fullPath: '/mesh'
+      preLoaderRoute: typeof MeshRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mcp-center': {
+      id: '/mcp-center'
+      path: '/mcp-center'
+      fullPath: '/mcp-center'
+      preLoaderRoute: typeof McpCenterRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/logs': {
@@ -552,6 +696,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GeneratorRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/forward': {
+      id: '/forward'
+      path: '/forward'
+      fullPath: '/forward'
+      preLoaderRoute: typeof ForwardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/federation': {
+      id: '/federation'
+      path: '/federation'
+      fullPath: '/federation'
+      preLoaderRoute: typeof FederationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/custom-rules': {
       id: '/custom-rules'
       path: '/custom-rules'
@@ -571,6 +729,20 @@ declare module '@tanstack/react-router' {
       path: '/certificates'
       fullPath: '/certificates'
       preLoaderRoute: typeof CertificatesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/branding': {
+      id: '/branding'
+      path: '/branding'
+      fullPath: '/branding'
+      preLoaderRoute: typeof BrandingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/announcements': {
+      id: '/announcements'
+      path: '/announcements'
+      fullPath: '/announcements'
+      preLoaderRoute: typeof AnnouncementsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/404': {
@@ -636,6 +808,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SubscribeFilesCustomRouteImport
       parentRoute: typeof SubscribeFilesRoute
     }
+    '/forward/canvas/new': {
+      id: '/forward/canvas/new'
+      path: '/canvas/new'
+      fullPath: '/forward/canvas/new'
+      preLoaderRoute: typeof ForwardCanvasNewRouteImport
+      parentRoute: typeof ForwardRoute
+    }
   }
 }
 
@@ -650,6 +829,17 @@ const CustomRulesRouteChildren: CustomRulesRouteChildren = {
 const CustomRulesRouteWithChildren = CustomRulesRoute._addFileChildren(
   CustomRulesRouteChildren,
 )
+
+interface ForwardRouteChildren {
+  ForwardCanvasNewRoute: typeof ForwardCanvasNewRoute
+}
+
+const ForwardRouteChildren: ForwardRouteChildren = {
+  ForwardCanvasNewRoute: ForwardCanvasNewRoute,
+}
+
+const ForwardRouteWithChildren =
+  ForwardRoute._addFileChildren(ForwardRouteChildren)
 
 interface NodesRouteChildren {
   NodesIndexRoute: typeof NodesIndexRoute
@@ -702,13 +892,20 @@ const TemplatesRouteWithChildren = TemplatesRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   R404Route: R404Route,
+  AnnouncementsRoute: AnnouncementsRoute,
+  BrandingRoute: BrandingRoute,
   CertificatesRoute: CertificatesRoute,
   ChangePasswordRoute: ChangePasswordRoute,
   CustomRulesRoute: CustomRulesRouteWithChildren,
+  FederationRoute: FederationRoute,
+  ForwardRoute: ForwardRouteWithChildren,
   GeneratorRoute: GeneratorRoute,
   LoginRoute: LoginRoute,
   LogsRoute: LogsRoute,
+  McpCenterRoute: McpCenterRoute,
+  MeshRoute: MeshRoute,
   MigrateLegacyRoute: MigrateLegacyRoute,
+  MyForwardRoute: MyForwardRoute,
   NodesRoute: NodesRouteWithChildren,
   PackagesRoute: PackagesRoute,
   ProbeRoute: ProbeRoute,
@@ -720,6 +917,7 @@ const rootRouteChildren: RootRouteChildren = {
   SubscriptionRoute: SubscriptionRouteWithChildren,
   SystemSettingsRoute: SystemSettingsRoute,
   TemplatesRoute: TemplatesRouteWithChildren,
+  TgAppRoute: TgAppRoute,
   TrafficLedgerRoute: TrafficLedgerRoute,
   UserExitsRoute: UserExitsRoute,
   UsersRoute: UsersRoute,

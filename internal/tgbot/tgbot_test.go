@@ -748,7 +748,10 @@ func TestAnnouncementPackageIsolationGFWAndHTTP(t *testing.T) {
 
 	dashReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/tg-app/dashboard", nil)
 	dashReq.Header.Set("Authorization", "Bearer "+authBody.Token)
-	dashResp, _ := http.DefaultClient.Do(dashReq)
+	dashResp, err := http.DefaultClient.Do(dashReq)
+	if err != nil {
+		t.Fatalf("mini app dashboard request failed: %v", err)
+	}
 	defer dashResp.Body.Close()
 	if dashResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on mini app dashboard, got %d", dashResp.StatusCode)
@@ -761,7 +764,10 @@ func TestAnnouncementPackageIsolationGFWAndHTTP(t *testing.T) {
 	idorReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/user/renewals",
 		bytes.NewBufferString(`{"user_package_id":1,"package_name":"Spoofed HK VIP","requested_days":30}`))
 	idorReq.Header.Set(auth.AuthHeader, bobTok)
-	idorResp, _ := http.DefaultClient.Do(idorReq)
+	idorResp, err := http.DefaultClient.Do(idorReq)
+	if err != nil {
+		t.Fatalf("idor renewal request failed: %v", err)
+	}
 	_ = idorResp.Body.Close()
 	if idorResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for cross-user renewal request, got %d", idorResp.StatusCode)

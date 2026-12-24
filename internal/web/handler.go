@@ -36,6 +36,7 @@ var (
 	currentWallpaperCSS string
 	currentGlassTone    string
 	currentReduce       bool
+	indexTransform      func([]byte) []byte
 )
 
 // safeGlassTone 白名单化:__SUBSEEK_GLASS_TONE__ 进的是 JS 字符串字面量,只放行那几个词,
@@ -60,6 +61,9 @@ func rebuildServedIndexLocked() {
 	s = bytes.ReplaceAll(s, []byte(reduceTransparencyPlaceholder), []byte(rt))
 	// PWA 开关进 <meta name="subseek-pwa">(见 pwa.go),只会是 true/false。
 	s = bytes.ReplaceAll(s, []byte(pwaEnabledPlaceholder), []byte(strconv.FormatBool(currentPWAEnabled)))
+	if indexTransform != nil {
+		s = indexTransform(s)
+	}
 	servedIndex = s
 	indexMod = time.Now()
 }
@@ -91,6 +95,16 @@ func SetPanelAppearance(wallpaperCSS, glassTone string, reduceTransparency bool)
 	currentWallpaperCSS = wallpaperCSS
 	currentGlassTone = glassTone
 	currentReduce = reduceTransparency
+	rebuildServedIndexLocked()
+	apprMu.Unlock()
+}
+
+// SetIndexTransform installs an optional post-placeholder transform (e.g. runtime branding
+// metadata, theme, and custom.css link injection) and immediately rebuilds servedIndex.
+func SetIndexTransform(fn func([]byte) []byte) {
+	initOnce.Do(initialize)
+	apprMu.Lock()
+	indexTransform = fn
 	rebuildServedIndexLocked()
 	apprMu.Unlock()
 }

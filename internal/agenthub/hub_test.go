@@ -217,21 +217,28 @@ func TestRolePermissionMatrix(t *testing.T) {
 		t.Fatalf("expected ErrOpNotAllowed, got %v", err)
 	}
 
-	// monitor_only blocks xray.* but allows metrics, forward.sync, nginx.deploy
+	// monitor_only blocks xray.* and mutating forward/tunnel/iperf3 commands, but allows read-only probes & nginx.deploy
 	if err := CheckRolePermission(RoleMonitorOnly, MsgXrayConfigSync, ""); !errors.Is(err, ErrRoleForbidden) {
 		t.Fatalf("monitor_only must forbid xray.config.sync")
 	}
 	if err := CheckRolePermission(RoleMonitorOnly, MsgOpsExec, OpXrayInstall); !errors.Is(err, ErrRoleForbidden) {
 		t.Fatalf("monitor_only must forbid xray.install")
 	}
-	if err := CheckRolePermission(RoleMonitorOnly, MsgForwardSync, ""); err != nil {
-		t.Fatalf("monitor_only should allow forward.sync: %v", err)
+	for _, forbidden := range []string{MsgForwardSync, MsgTunnelSync, MsgForwardIperf3} {
+		if err := CheckRolePermission(RoleMonitorOnly, forbidden, ""); !errors.Is(err, ErrRoleForbidden) {
+			t.Fatalf("monitor_only must forbid %s", forbidden)
+		}
+	}
+	for _, allowed := range []string{MsgProbeNetcheck, MsgForwardHopProbe, MsgRealityProbe} {
+		if err := CheckRolePermission(RoleMonitorOnly, allowed, ""); err != nil {
+			t.Fatalf("monitor_only should allow %s: %v", allowed, err)
+		}
 	}
 	if err := CheckRolePermission(RoleMonitorOnly, MsgOpsExec, OpNginxReload); err != nil {
 		t.Fatalf("monitor_only should allow nginx.reload: %v", err)
 	}
 
-	// lite_landing only allows agent.*, reality.probe, forward.sync, ops.exec(agent.upgrade)
+	// lite_landing allows agent.*, reality.probe, probe.netcheck, forward/tunnel/hop_probe/iperf3, ops.exec(agent.upgrade)
 	if err := CheckRolePermission(RoleLiteLanding, MsgXrayModeSwitch, ""); !errors.Is(err, ErrRoleForbidden) {
 		t.Fatalf("lite_landing must forbid xray.mode.switch")
 	}
@@ -241,8 +248,13 @@ func TestRolePermissionMatrix(t *testing.T) {
 	if err := CheckRolePermission(RoleLiteLanding, MsgOpsExec, OpAgentUpgrade); err != nil {
 		t.Fatalf("lite_landing should allow agent.upgrade: %v", err)
 	}
-	if err := CheckRolePermission(RoleLiteLanding, MsgRealityProbe, ""); err != nil {
-		t.Fatalf("lite_landing should allow reality.probe: %v", err)
+	for _, allowed := range []string{MsgRealityProbe, MsgForwardSync, MsgTunnelSync, MsgForwardHopProbe, MsgForwardIperf3, MsgProbeNetcheck} {
+		if err := CheckRolePermission(RoleLiteLanding, allowed, ""); err != nil {
+			t.Fatalf("lite_landing should allow %s: %v", allowed, err)
+		}
+		if err := CheckRolePermission(RoleFull, allowed, ""); err != nil {
+			t.Fatalf("full should allow %s: %v", allowed, err)
+		}
 	}
 }
 

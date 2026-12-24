@@ -51,7 +51,16 @@ const (
 	MsgRealityProbeResp     = "reality.probe_result"
 	MsgNginxDeploy          = "nginx.deploy"
 	MsgForwardSync          = "forward.sync"
+	MsgForwardSyncResult    = "forward.sync_result"
 	MsgForwardStatus        = "forward.status"
+	MsgTunnelSync           = "tunnel.sync"
+	MsgTunnelSyncResult     = "tunnel.sync_result"
+	MsgForwardHopProbe      = "forward.hop_probe"
+	MsgForwardHopProbeResp  = "forward.hop_probe_result"
+	MsgForwardIperf3        = "forward.iperf3"
+	MsgForwardIperf3Resp    = "forward.iperf3_result"
+	MsgProbeNetcheck        = "probe.netcheck"
+	MsgProbeNetcheckResp    = "probe.netcheck_result"
 )
 
 // Whitelisted remote ops.exec operations.
@@ -212,12 +221,25 @@ type NICDelta struct {
 	Tx int64 `json:"tx"`
 }
 
+// ForwardTrafficDelta holds per-rule incremental forwarding metrics matching subseek-agent.
+type ForwardTrafficDelta struct {
+	RuleID        string   `json:"rule_id"`
+	ChainID       string   `json:"chain_id,omitempty"`
+	HopIndex      int      `json:"hop_index,omitempty"`
+	UserPackageID int64    `json:"user_package_id,omitempty"`
+	UpBytes       int64    `json:"up_bytes"`
+	DownBytes     int64    `json:"down_bytes"`
+	ActiveConns   int      `json:"active_conns"`
+	ClientIPs     []string `json:"client_ips,omitempty"`
+}
+
 // StatsReportPayload is sent periodically by agents for billing, ledgers, and rate limiting.
 type StatsReportPayload struct {
 	WindowStart    int64                 `json:"window_start"`
 	WindowEnd      int64                 `json:"window_end"`
 	UserDeltas     []UserTrafficDelta    `json:"user_deltas"`
 	InboundDeltas  []InboundTrafficDelta `json:"inbound_deltas"`
+	ForwardDeltas  []ForwardTrafficDelta `json:"forward_deltas,omitempty"`
 	NICDelta       NICDelta              `json:"nic_delta"`
 	ForwardChainID string                `json:"forward_chain_id,omitempty"`
 }

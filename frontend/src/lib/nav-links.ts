@@ -4,22 +4,29 @@
 import {
   Activity,
   BarChart3,
+  Bot,
   DatabaseZap,
   FileCode,
   Files,
   FileStack,
+  GitBranch,
+  Globe,
   Link as LinkIcon,
   ListChecks,
+  Megaphone,
   Network,
   Package,
+  Palette,
   Radar,
   Route,
   ScrollText,
   Server,
   Settings,
+  Share2,
   ShieldCheck,
   Ticket,
   Users,
+  Waypoints,
   Zap,
 } from 'lucide-react'
 import { api } from '@/lib/api'
@@ -55,6 +62,16 @@ export const baseNavLinks = [
     to: '/traffic-ledger',
     icon: BarChart3,
   },
+  {
+    title: '自助转发',
+    to: '/my-forward',
+    icon: GitBranch,
+  },
+  {
+    title: '公告中心',
+    to: '/announcements',
+    icon: Megaphone,
+  },
 ]
 
 export const adminNavLinks = [
@@ -62,6 +79,31 @@ export const adminNavLinks = [
     title: '远程节点',
     to: '/xray-servers',
     icon: Server,
+  },
+  {
+    title: '转发画布',
+    to: '/forward',
+    icon: Waypoints,
+  },
+  {
+    title: '节点联邦',
+    to: '/federation',
+    icon: Share2,
+  },
+  {
+    title: '异地组网',
+    to: '/mesh',
+    icon: Globe,
+  },
+  {
+    title: 'MCP 中心',
+    to: '/mcp-center',
+    icon: Bot,
+  },
+  {
+    title: '品牌外观',
+    to: '/branding',
+    icon: Palette,
   },
   {
     title: '生成订阅',

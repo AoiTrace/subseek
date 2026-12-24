@@ -53,13 +53,17 @@
     <script>
       ;(function () {
         var c = document.cookie.match(/(?:^|; )subseek-theme-style=([^;]*)/)
-        var v = c ? c[1] : ''
+        var meta = document.querySelector('meta[name="subseek-default-theme"]')
+        var def = meta ? meta.getAttribute('content') || '' : ''
+        var v = c ? c[1] : def
         if (v === 'flat') {
           document.documentElement.classList.add('theme-flat')
         } else if (v === 'anime') {
           document.documentElement.classList.add('theme-anime')
         } else if (v === 'glass') {
           document.documentElement.classList.add('theme-glass')
+        } else if (v === 'blackgold') {
+          document.documentElement.classList.add('theme-blackgold')
         }
         // 玻璃主题的色调与「降低透明度」是 data 属性(与明暗/主题正交),首屏就要就位;
         // 值由服务端注入(见 internal/web/handler.go);dev 模式占位符不被替换,indexOf 守卫会跳过。

@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/input-otp'
 import { handleServerError } from '@/lib/handle-server-error'
 import { loginWithPasskey, passkeySupported } from '@/lib/passkey'
+import { DisguiseProbeView, useProbeModeQuery } from '@/features/probe'
 
 export const Route = createFileRoute('/login')({
   beforeLoad: () => {
@@ -51,6 +52,11 @@ type SetupFormValues = {
 }
 
 function LoginPage() {
+  const [unlocked, setUnlocked] = useState(() => {
+    if (typeof window === 'undefined') return false
+    return new URLSearchParams(window.location.search).get('unlock') === '1'
+  })
+
   // Check if initial setup is needed
   const { data: setupStatus, isLoading: isCheckingSetup } = useQuery({
     queryKey: ['setup-status'],
@@ -60,6 +66,7 @@ function LoginPage() {
     },
     staleTime: Infinity,
   })
+  const { data: probeMode } = useProbeModeQuery()
 
   if (isCheckingSetup) {
     return (
@@ -76,6 +83,16 @@ function LoginPage() {
 
   if (setupStatus?.needs_setup) {
     return <InitialSetupView />
+  }
+
+  if (probeMode?.disguise_mode && !unlocked) {
+    return (
+      <DisguiseProbeView
+        title={probeMode.site_title || probeMode.title || 'System Status'}
+        globeEnabled={probeMode.globe_enabled}
+        onUnlockLogin={() => setUnlocked(true)}
+      />
+    )
   }
 
   return <LoginView />

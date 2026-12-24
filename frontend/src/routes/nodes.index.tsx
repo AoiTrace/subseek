@@ -148,6 +148,7 @@ import { FlagEmojiPicker } from '@/components/flag-emoji-picker'
 import { HideNodesDialog } from '@/components/hide-nodes-dialog'
 import { NodeProbeDialog } from '@/components/node-probe-dialog'
 import { SpeedTestDialog } from '@/components/speedtest-dialog'
+import { SpeedtestWorkbenchDock } from '@/features/speedbench'
 import { Twemoji } from '@/components/twemoji'
 
 const CLASH_DRAFT_KEY_PREFIX = 'subseek_clash_config_draft_'
@@ -10028,6 +10029,7 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
         }}
         nodes={savedNodes}
       />
+      <SpeedtestWorkbenchDock />
       <ExternalSyncNodeDialog
         selection={externalSyncSelection.selection}
         saving={externalSyncSelection.confirming}

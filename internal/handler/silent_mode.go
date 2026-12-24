@@ -24,6 +24,14 @@ type SilentModeManager struct {
 	shortLinkSet         map[string]struct{}
 	shortLinkSetMu       sync.RWMutex
 	shortLinkSetTime     time.Time
+	probeDisguiseFn      func() bool
+}
+
+// SetProbeDisguiseCheck installs an optional predicate allowing /probe when probe disguise mode is active.
+func (m *SilentModeManager) SetProbeDisguiseCheck(fn func() bool) {
+	m.shortLinkSetMu.Lock()
+	m.probeDisguiseFn = fn
+	m.shortLinkSetMu.Unlock()
 }
 
 func NewSilentModeManager(repo *storage.TrafficRepository, tokens *auth.TokenStore) *SilentModeManager {
@@ -175,16 +183,32 @@ func (m *SilentModeManager) extractUsername(r *http.Request) string {
 }
 
 func (m *SilentModeManager) isAllowedPath(path string) bool {
-	// 订阅相关接口始终可访问
+	// 订阅与外部联邦/探针/TG/MCP 协议接口始终可访问
 	allowedPrefixes := []string{
 		"/api/agent/",
+		"/api/child/",
+		"/api/public/",
+		"/api/tg-app/",
 		"/api/clash/subscribe",
 		"/api/proxy-provider/",
 		"/t/", // 临时订阅
 	}
 
+	if path == "/mcp" || strings.HasPrefix(path, "/mcp/") {
+		return true
+	}
+
 	for _, prefix := range allowedPrefixes {
 		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+
+	if path == "/probe" || strings.HasPrefix(path, "/probe/") {
+		m.shortLinkSetMu.RLock()
+		fn := m.probeDisguiseFn
+		m.shortLinkSetMu.RUnlock()
+		if fn != nil && fn() {
 			return true
 		}
 	}

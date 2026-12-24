@@ -414,8 +414,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	phase2Runtime, err := wirePhase2Services(ctx, mux, repo, tokenStore, userRepo, subseekRuntime, speedTesterWS, allowedOrigins)
+	if err != nil {
+		logger.Error("Subseek Phase 2 服务装配失败", "error", err)
+		os.Exit(1)
+	}
+	subseekRuntime.Phase2 = phase2Runtime
+
 	// 静默模式中间件
 	silentModeManager := handler.NewSilentModeManager(repo, tokenStore)
+	silentModeManager.SetProbeDisguiseCheck(func() bool {
+		if phase2Runtime == nil || phase2Runtime.ProbeSvc == nil {
+			return false
+		}
+		mode, err := phase2Runtime.ProbeSvc.GetPublicMode(context.Background())
+		return err == nil && mode.DisguiseMode
+	})
 	handlerWithAudit := handler.OperationAuditMiddleware(mux, repo, tokenStore)
 	handlerWithSilentMode := silentModeManager.Middleware(handlerWithAudit)
 	handlerWithCORS := withCORS(handlerWithSilentMode, allowedOrigins)
@@ -557,6 +571,14 @@ var reservedFrontendRoutes = map[string]bool{
 	"certificates":   true,
 	"traffic-ledger": true,
 	"migrate-legacy": true,
+	"forward":        true,
+	"my-forward":     true,
+	"announcements":  true,
+	"tg-app":         true,
+	"federation":     true,
+	"mesh":           true,
+	"mcp-center":     true,
+	"branding":       true,
 }
 
 // isAlphanumeric checks if a string contains only alphanumeric characters

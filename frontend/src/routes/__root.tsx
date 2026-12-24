@@ -23,7 +23,11 @@ function RootComponent() {
   // 重新测量溢出/重新拉 profile,也让液态玻璃的「流动滑块」能真正滑动而不是跳变
   // (滑块靠对同一个持久 DOM 容器做布局动画,topbar 每页重建就没有「上一个位置」可动)。
   const showTopbar =
-    Boolean(auth.accessToken) && pathname !== '/login' && pathname !== '/404'
+    Boolean(auth.accessToken) &&
+    pathname !== '/login' &&
+    pathname !== '/404' &&
+    pathname !== '/tg-app' &&
+    !(pathname === '/probe' && !auth.accessToken)
 
   useEffect(() => {
     const checkMobile = () => {

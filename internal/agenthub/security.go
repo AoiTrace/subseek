@@ -286,7 +286,10 @@ func CheckRolePermission(role, msgType, op string) error {
 		return nil
 	case RoleMonitorOnly:
 		switch msgType {
-		case MsgForwardSync, MsgForwardStatus, MsgNginxDeploy, MsgRealityProbe, MsgRealityProbeResp:
+		case MsgForwardStatus, MsgNginxDeploy,
+			MsgRealityProbe, MsgRealityProbeResp,
+			MsgProbeNetcheck, MsgProbeNetcheckResp,
+			MsgForwardHopProbe, MsgForwardHopProbeResp:
 			return nil
 		case MsgOpsExec:
 			if strings.HasPrefix(op, "xray.") {
@@ -300,7 +303,12 @@ func CheckRolePermission(role, msgType, op string) error {
 		}
 	case RoleLiteLanding:
 		switch msgType {
-		case MsgRealityProbe, MsgRealityProbeResp, MsgForwardSync, MsgForwardStatus:
+		case MsgRealityProbe, MsgRealityProbeResp,
+			MsgForwardSync, MsgForwardSyncResult, MsgForwardStatus,
+			MsgTunnelSync, MsgTunnelSyncResult,
+			MsgForwardHopProbe, MsgForwardHopProbeResp,
+			MsgForwardIperf3, MsgForwardIperf3Resp,
+			MsgProbeNetcheck, MsgProbeNetcheckResp:
 			return nil
 		case MsgOpsExec:
 			if op != OpAgentUpgrade {

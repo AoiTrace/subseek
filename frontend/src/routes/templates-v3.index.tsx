@@ -3,7 +3,8 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { createFileRoute, redirect } from '@tanstack/react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { Plus, Pencil, Trash2, Eye, Upload, Save, X, Star, Globe2, RefreshCw } from 'lucide-react'
+import { Plus, Pencil, Trash2, Eye, Upload, Save, X, Star, Globe2, RefreshCw, GitCompareArrows } from 'lucide-react'
+import { TemplateDiffDialog } from '@/features/speedbench'
 
 import { useAuthStore } from '@/stores/auth-store'
 import { api } from '@/lib/api'
@@ -107,6 +108,9 @@ function TemplatesV3Page() {
   const [listPreviewLoading, setListPreviewLoading] = useState(false)
   const [listPreviewTemplateName, setListPreviewTemplateName] = useState<string | null>(null)
   const [listPreviewTemplateContent, setListPreviewTemplateContent] = useState('')
+  const [diffDialogOpen, setDiffDialogOpen] = useState(false)
+  const [diffInitialContent, setDiffInitialContent] = useState('')
+  const [diffInitialFormat, setDiffInitialFormat] = useState<'clash' | 'sing-box' | 'surge' | 'loon' | 'quantumult-x'>('clash')
 
   // Fetch templates list
   const { data: templateListData, isLoading } = useQuery<{ templates: string[]; visibility: Record<string, boolean>; sources?: Record<string, string> }>({
@@ -632,10 +636,26 @@ function TemplatesV3Page() {
               管理 Clash/Mihomo、Surge、Loon、Quantumult X 与 sing-box 模板，并设置个人默认模板
             </CardDescription>
           </div>
-          <Button onClick={() => setIsUploadDialogOpen(true)} className="w-full sm:w-auto">
-            <Plus className="h-4 w-4 mr-2" />
-            新建模板
-          </Button>
+          <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+            <Button
+              variant="outline"
+              onClick={() => {
+                setDiffInitialContent(templateContent || '')
+                setDiffInitialFormat(
+                  isSingboxTemplate ? 'sing-box' : isSurgeTemplate ? 'surge' : isLoonTemplate ? 'loon' : isQXTemplate ? 'quantumult-x' : 'clash'
+                )
+                setDiffDialogOpen(true)
+              }}
+              className="w-full sm:w-auto"
+            >
+              <GitCompareArrows className="h-4 w-4 mr-2" />
+              Diff 预览
+            </Button>
+            <Button onClick={() => setIsUploadDialogOpen(true)} className="w-full sm:w-auto">
+              <Plus className="h-4 w-4 mr-2" />
+              新建模板
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           <div className="mb-4 grid gap-2 rounded-lg border bg-muted/30 p-3 text-sm sm:grid-cols-2">
@@ -970,6 +990,12 @@ function TemplatesV3Page() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <TemplateDiffDialog
+        open={diffDialogOpen}
+        onOpenChange={setDiffDialogOpen}
+        initialTemplateContent={diffInitialContent}
+        initialFormat={diffInitialFormat}
+      />
       </main>
     </div>
   )

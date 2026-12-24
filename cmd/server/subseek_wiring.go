@@ -39,15 +39,56 @@ type SubseekRuntime struct {
 	BillingSvc    *billing.Service
 	RateLimitSvc  *ratelimit.Service
 	LedgerSvc     *ledger.Service
+	BillingStore  *billing.SQLStore
 	Compiler      *XrayConfigCompiler
+	Phase2        *Phase2Runtime
 
-	cancel context.CancelFunc
+	pkgHook *delegatingRateLimitHook
+	cancel  context.CancelFunc
 }
 
-// Stop cancels all background schedulers and closes the AgentHub cleanly.
+type delegatingRateLimitHook struct {
+	mu       sync.RWMutex
+	base     billing.RateLimitHook
+	onChange func(ctx context.Context, userPackageID int64)
+	onRemove func(ctx context.Context, credentialEmail string, serverIDs []int64)
+}
+
+func (d *delegatingRateLimitHook) OnUserPackageChanged(ctx context.Context, userPackageID int64) error {
+	var err error
+	d.mu.RLock()
+	base, fn := d.base, d.onChange
+	d.mu.RUnlock()
+	if base != nil {
+		err = base.OnUserPackageChanged(ctx, userPackageID)
+	}
+	if fn != nil {
+		fn(ctx, userPackageID)
+	}
+	return err
+}
+
+func (d *delegatingRateLimitHook) OnUserPackageRemoved(ctx context.Context, credentialEmail string, serverIDs []int64) error {
+	var err error
+	d.mu.RLock()
+	base, fn := d.base, d.onRemove
+	d.mu.RUnlock()
+	if base != nil {
+		err = base.OnUserPackageRemoved(ctx, credentialEmail, serverIDs)
+	}
+	if fn != nil {
+		fn(ctx, credentialEmail, serverIDs)
+	}
+	return err
+}
+
+// Stop cancels all background schedulers and closes Phase 2 services and AgentHub cleanly.
 func (rt *SubseekRuntime) Stop() {
 	if rt == nil {
 		return
+	}
+	if rt.Phase2 != nil {
+		rt.Phase2.Stop()
 	}
 	if rt.cancel != nil {
 		rt.cancel()
@@ -342,9 +383,10 @@ type XrayConfigCompiler struct {
 	hub           *agenthub.Hub
 	allowLoopback bool
 
-	mu       sync.Mutex
-	versions map[int64]versionState
-	lastSync map[int64]time.Time
+	mu         sync.Mutex
+	versions   map[int64]versionState
+	lastSync   map[int64]time.Time
+	extraCreds func(ctx context.Context, serverID int64, inboundTag string) ([]activeCredRow, error)
 }
 
 func NewXrayConfigCompiler(
@@ -530,6 +572,11 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfig(ctx context.Context, serv
 		creds, cerr := c.listActiveCredsForInbound(ctx, inb.ID)
 		if cerr != nil {
 			return nil, 0, cerr
+		}
+		if c.extraCreds != nil {
+			if fedCreds, ferr := c.extraCreds(ctx, serverID, inb.Tag); ferr == nil && len(fedCreds) > 0 {
+				creds = append(creds, fedCreds...)
+			}
 		}
 		clients := make([]map[string]any, 0, len(creds))
 		for _, cred := range creds {
@@ -918,10 +965,11 @@ func wireSubseekServices(
 	rlSvc := ratelimit.NewService(rlStore, &hubRateLimitPusher{hub: hub})
 
 	// 5. Billing service (multi-package carpooling + delta upsert/remove + RateLimitHook).
+	pkgHook := &delegatingRateLimitHook{base: rlSvc}
 	billingSvc := billing.NewService(
 		billingStore,
 		newHubBillingPusher(db, hub, compiler),
-		billing.WithRateLimitHook(rlSvc),
+		billing.WithRateLimitHook(pkgHook),
 	)
 
 	// 6. 8-dimension Traffic Ledger service with offline IP2Region fallback and multiplier resolver.
@@ -1153,7 +1201,9 @@ func wireSubseekServices(
 		BillingSvc:    billingSvc,
 		RateLimitSvc:  rlSvc,
 		LedgerSvc:     ledgerSvc,
+		BillingStore:  billingStore,
 		Compiler:      compiler,
+		pkgHook:       pkgHook,
 		cancel:        bgCancel,
 	}, nil
 }
