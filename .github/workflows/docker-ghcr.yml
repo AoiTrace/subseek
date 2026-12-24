@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - "codex/**"
     tags:
       - "v*"
     paths-ignore:
@@ -29,8 +28,38 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  test:
+    name: Go race test gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: Run go test -race
+        run: go test -race ./...
+
   build-and-push:
     name: Build and push image
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,9 +73,7 @@ jobs:
           OWNER_REPO="${{ github.repository }}"
           IMAGE_NAME="${REGISTRY}/$(echo "${OWNER_REPO}" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
-          echo "Image: ${IMAGE_NAME}"
 
-      # main 分支推送也构建 arm64,否则 latest 标签会被覆盖成仅 amd64 (GitHub issue #122)
       - name: Set platforms
         id: platforms
         run: |
@@ -56,7 +83,6 @@ jobs:
             PLATFORMS="linux/amd64,linux/arm64"
           fi
           echo "value=${PLATFORMS}" >> "$GITHUB_OUTPUT"
-          echo "Platforms: ${PLATFORMS}"
 
       - name: Set up QEMU
         if: contains(steps.platforms.outputs.value, 'arm64')
@@ -101,7 +127,7 @@ jobs:
       - name: Summary
         run: |
           {
-            echo "## Docker image pushed"
+            echo "## Docker image pushed (Go 1.27 + Node 22)"
             echo ""
             echo "**Registry:** \`${{ env.IMAGE_NAME }}\`"
             echo ""
@@ -109,12 +135,4 @@ jobs:
             echo '```'
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
-            echo ""
-            echo "### Pull example"
-            echo '```bash'
-            echo "docker pull ${{ env.IMAGE_NAME }}:sha-${GITHUB_SHA:0:7}"
-            echo "docker pull ${{ env.IMAGE_NAME }}:${{ github.ref_name }}"
-            echo '```'
-            echo ""
-            echo "> First push packages are private by default. Make it public under GitHub Packages if needed."
           } >> "$GITHUB_STEP_SUMMARY"

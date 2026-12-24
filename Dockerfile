@@ -1,64 +1,47 @@
 # Build stage for frontend
-# 前端产物与目标架构无关,固定在构建机原生架构上跑,避免 arm64 下走 QEMU 模拟
-FROM --platform=$BUILDPLATFORM node:20-slim AS frontend-builder
+# 前端产物与目标架构无关，固定在构建机原生架构上运行，避免 arm64 下走 QEMU 模拟
+FROM --platform=$BUILDPLATFORM node:22-slim AS frontend-builder
 
 WORKDIR /app
 
-# Copy frontend package files
 COPY frontend/package*.json ./frontend/
-
-# Install dependencies
 WORKDIR /app/frontend
 RUN npm ci
 
-# Copy frontend source
 COPY frontend/ ./
-
-# Build frontend (will output to ../internal/web/dist)
 RUN npm run build
 
 # Build stage for backend
-# Go 原生交叉编译:在构建机架构上编译出 TARGETARCH 的二进制,无需 QEMU
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS backend-builder
+# 纯 Go SQLite (modernc.org/sqlite)，无需 CGO，直接交叉编译静态二进制
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS backend-builder
 
-# Declare build arguments for multi-platform support
 ARG TARGETOS
 ARG TARGETARCH
 
 WORKDIR /app
 
-# Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy go mod files
 COPY go.mod go.sum ./
-
-# Download dependencies
 RUN go mod download
 
-# Copy source code
 COPY . .
-
-# Copy built frontend from previous stage (vite outputs to /app/internal/web/dist)
 COPY --from=frontend-builder /app/internal/web/dist ./internal/web/dist
 
-# Build backend with optimizations
-# SQLite 用的是纯 Go 实现 (modernc.org/sqlite),无需 CGO,和 Release 二进制保持一致
-# Use TARGETOS and TARGETARCH for multi-platform builds
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build \
     -trimpath \
     -ldflags="-s -w" \
     -o /app/server \
     ./cmd/server
 
-# Final stage - use Debian slim for better QEMU compatibility
+# Lightweight production runtime stage
 FROM debian:bookworm-slim
 
 WORKDIR /app
 
-# Install ca-certificates for HTTPS requests and gosu for privilege dropping
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
@@ -66,35 +49,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user
 RUN groupadd -g 1000 appuser && \
     useradd -u 1000 -g appuser -m appuser
 
-# Copy binary from builder
 COPY --from=backend-builder /app/server /app/server
-
-# Copy rule templates directory
 COPY --from=backend-builder /app/rule_templates /app/rule_templates
-
-# Copy entrypoint script
 COPY docker-entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh && \
+    chown -R appuser:appuser /app/server /app/rule_templates
 
-# Set proper ownership for app files
-RUN chown -R appuser:appuser /app/server /app/rule_templates
-
-# Volume for persistent data
 VOLUME ["/app/data", "/app/subscribes"]
-
-# Expose port
 EXPOSE 8080
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/ || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/ || exit 1
 
-# Set entrypoint
 ENTRYPOINT ["/entrypoint.sh"]
-
-# Run the application
 CMD ["/app/server"]
