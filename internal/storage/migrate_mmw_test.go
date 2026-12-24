@@ -160,7 +160,7 @@ func TestImportLegacyBaselineDBAndClaimInbounds(t *testing.T) {
 	if err := os.WriteFile(badFile, []byte("not a sqlite file"), 0o600); err != nil {
 		t.Fatalf("write bad file: %v", err)
 	}
-	if _, err := repo.ImportLegacyMiaomiaowuDB(ctx, badFile, LegacyMigrationOptions{AllowedDir: allowedDir}); !errors.Is(err, ErrInvalidSQLiteFile) {
+	if _, err := repo.ImportLegacyBaselineDB(ctx, badFile, LegacyMigrationOptions{AllowedDir: allowedDir}); !errors.Is(err, ErrInvalidSQLiteFile) {
 		t.Fatalf("expected ErrInvalidSQLiteFile, got %v", err)
 	}
 
@@ -171,12 +171,12 @@ func TestImportLegacyBaselineDBAndClaimInbounds(t *testing.T) {
 	if err := os.Symlink(outsideDB, escapeLink); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	if _, err := repo.ImportLegacyMiaomiaowuDB(ctx, escapeLink, LegacyMigrationOptions{AllowedDir: allowedDir}); !errors.Is(err, ErrInvalidLegacyDBPath) {
+	if _, err := repo.ImportLegacyBaselineDB(ctx, escapeLink, LegacyMigrationOptions{AllowedDir: allowedDir}); !errors.Is(err, ErrInvalidLegacyDBPath) {
 		t.Fatalf("expected ErrInvalidLegacyDBPath for symlink escape, got %v", err)
 	}
 
 	// Reject attaching the active DB itself.
-	if _, err := repo.ImportLegacyMiaomiaowuDB(ctx, targetPath, LegacyMigrationOptions{}); !errors.Is(err, ErrInvalidLegacyDBPath) {
+	if _, err := repo.ImportLegacyBaselineDB(ctx, targetPath, LegacyMigrationOptions{}); !errors.Is(err, ErrInvalidLegacyDBPath) {
 		t.Fatalf("expected ErrInvalidLegacyDBPath for self-attach, got %v", err)
 	}
 
@@ -191,12 +191,12 @@ func TestImportLegacyBaselineDBAndClaimInbounds(t *testing.T) {
 		t.Fatalf("CreatePackage: %v", err)
 	}
 
-	report, err := repo.ImportLegacyMiaomiaowuDB(ctx, legacyPath, LegacyMigrationOptions{
+	report, err := repo.ImportLegacyBaselineDB(ctx, legacyPath, LegacyMigrationOptions{
 		AllowedDir:      allowedDir,
 		TargetPackageID: pkg.ID,
 	})
 	if err != nil {
-		t.Fatalf("ImportLegacyMiaomiaowuDB: %v", err)
+		t.Fatalf("ImportLegacyBaselineDB: %v", err)
 	}
 	if report.TableCounts["users"] != 2 || report.TableCounts["user_tokens"] != 1 || report.TableCounts["nodes"] != 2 {
 		t.Fatalf("unexpected migration table counts: %+v", report)
@@ -233,12 +233,12 @@ func TestImportLegacyBaselineDBAndClaimInbounds(t *testing.T) {
 	}
 
 	// Re-running import must be idempotent.
-	report2, err := repo.ImportLegacyMiaomiaowuDB(ctx, legacyPath, LegacyMigrationOptions{
+	report2, err := repo.ImportLegacyBaselineDB(ctx, legacyPath, LegacyMigrationOptions{
 		AllowedDir:      allowedDir,
 		TargetPackageID: pkg.ID,
 	})
 	if err != nil {
-		t.Fatalf("second ImportLegacyMiaomiaowuDB: %v", err)
+		t.Fatalf("second ImportLegacyBaselineDB: %v", err)
 	}
 	if report2.UserPackagesCreated != 0 {
 		t.Fatalf("expected 0 duplicate user packages on re-import, got %d", report2.UserPackagesCreated)

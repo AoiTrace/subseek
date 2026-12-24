@@ -245,9 +245,9 @@ func extractNodeCredentials(parsedJSON, clashJSON string) extractedNodeCred {
 	return cred
 }
 
-// ImportLegacyMiaomiaowuDB performs a lossless read-only ATTACH DATABASE import from a legacy v0.10.1 baseline SQLite database.
+// ImportLegacyBaselineDB performs a lossless read-only ATTACH DATABASE import from a legacy v0.10.1 baseline SQLite database.
 // Original subscription tokens, short codes, and (when TargetPackageID > 0) node UUID/secret credentials are preserved verbatim.
-func (r *TrafficRepository) ImportLegacyMiaomiaowuDB(ctx context.Context, legacyDBPath string, opts LegacyMigrationOptions) (LegacyMigrationReport, error) {
+func (r *TrafficRepository) ImportLegacyBaselineDB(ctx context.Context, legacyDBPath string, opts LegacyMigrationOptions) (LegacyMigrationReport, error) {
 	if r == nil || r.db == nil {
 		return LegacyMigrationReport{}, errors.New("traffic repository not initialized")
 	}

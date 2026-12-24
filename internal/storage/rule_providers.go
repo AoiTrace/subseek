@@ -151,7 +151,7 @@ func (r *TrafficRepository) ListRuleProvidersDueForFetch(ctx context.Context, no
 		if err != nil {
 			return nil, err
 		}
-		// 间隔判断放 Go 里:SQLite 与 Postgres 的时间加减语法不通用,
+		// 间隔判断放 Go 里:纯 Go SQLite 跨时区 的时间加减语法不通用,
 		// 而这张表最多几十行,全读回来再筛的代价可以忽略。
 		if p.RefreshMinutes <= 0 {
 			continue
