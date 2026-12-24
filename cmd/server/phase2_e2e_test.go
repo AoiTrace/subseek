@@ -802,6 +802,33 @@ func TestPhase2_DualProcessEndToEnd(t *testing.T) {
 		t.Fatalf("expected myx-e2e-vless to materialize in owner InboundStore, got %+v", ownerInbs)
 	}
 
+	// Regression: push federated user credential via /api/admin/federation/peers/{id}/users
+	// and verify Owner's XrayConfigCompiler loads & decrypts federation_users.secret_enc cleanly.
+	st, raw = doAdminJSON(t, consTS.Client(), consTS.URL, consAdminTok, http.MethodPost,
+		fmt.Sprintf("/api/admin/federation/peers/%d/users", peer.ID),
+		map[string]any{
+			"users": []federation.UserCredential{
+				{
+					InboundTag: "myx-e2e-vless",
+					Email:      "fed-bob@example.com",
+					UUID:       "11111111-2222-3333-4444-555555555555",
+					Secret:     "fed-secret-123",
+					Protocol:   "vless",
+					Enabled:    true,
+				},
+			},
+		})
+	if st != http.StatusOK {
+		t.Fatalf("peer sync federated user status=%d body=%s", st, string(raw))
+	}
+	cfgJSON, _, err := ownerRT.Compiler.BuildFullServerXrayConfig(ctx, entrySrv.ID)
+	if err != nil {
+		t.Fatalf("BuildFullServerXrayConfig failed with federated user: %v", err)
+	}
+	if !strings.Contains(string(cfgJSON), "fed-bob@example.com") || !strings.Contains(string(cfgJSON), "11111111-2222-3333-4444-555555555555") {
+		t.Fatalf("expected compiled Xray config to contain federated user email and UUID, got %s", string(cfgJSON))
+	}
+
 	// Non-myx- prefix MUST be rejected with 403.
 	st, raw = doAdminJSON(t, consTS.Client(), consTS.URL, consAdminTok, http.MethodPost,
 		fmt.Sprintf("/api/admin/federation/peers/%d/inbounds", peer.ID),

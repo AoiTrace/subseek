@@ -243,7 +243,7 @@ func wirePhase2Services(
 	if rt.Compiler != nil {
 		rt.Compiler.mu.Lock()
 		rt.Compiler.extraCreds = func(ctx context.Context, serverID int64, inboundTag string) ([]activeCredRow, error) {
-			return listFederationCredsForInbound(ctx, db, serverID, inboundTag)
+			return listFederationCredsForInbound(ctx, db, enc, serverID, inboundTag)
 		}
 		rt.Compiler.mu.Unlock()
 	}
@@ -271,6 +271,7 @@ func wirePhase2Services(
 			serverStore:  rt.ServerStore,
 			hub:          rt.Hub,
 			inboundStore: rt.InboundStore,
+			compiler:     rt.Compiler,
 			billingSvc:   rt.BillingSvc,
 			ledgerSvc:    rt.LedgerSvc,
 			forwardSvc:   forwardSvc,
@@ -1054,9 +1055,9 @@ func (b *federationInboundBackend) DeleteUser(ctx context.Context, share federat
 	return nil
 }
 
-func listFederationCredsForInbound(ctx context.Context, db *sql.DB, serverID int64, inboundTag string) ([]activeCredRow, error) {
+func listFederationCredsForInbound(ctx context.Context, db *sql.DB, enc agenthub.Encryptor, serverID int64, inboundTag string) ([]activeCredRow, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT fu.email, fu.email, fu.uuid, fu.secret
+		SELECT fu.email, fu.email, fu.uuid, fu.secret_enc
 		FROM federation_users fu
 		JOIN federation_shares fs ON fs.id = fu.share_id
 		WHERE fs.server_id = ? AND fs.enabled = 1 AND fs.revoked_at IS NULL
@@ -1068,9 +1069,19 @@ func listFederationCredsForInbound(ctx context.Context, db *sql.DB, serverID int
 	defer rows.Close()
 	var out []activeCredRow
 	for rows.Next() {
-		var r activeCredRow
-		if err := rows.Scan(&r.Username, &r.CredentialEmail, &r.CredentialUUID, &r.CredentialSecret); err != nil {
+		var (
+			r         activeCredRow
+			secretEnc string
+		)
+		if err := rows.Scan(&r.Username, &r.CredentialEmail, &r.CredentialUUID, &secretEnc); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(secretEnc) != "" {
+			plain, err := enc.Decrypt(secretEnc)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt federated user %q secret: %w", r.CredentialEmail, err)
+			}
+			r.CredentialSecret = plain
 		}
 		out = append(out, r)
 	}
@@ -1103,6 +1114,7 @@ type mcpDataProvider struct {
 	serverStore  *agenthub.SQLServerStore
 	hub          *agenthub.Hub
 	inboundStore *xraywizard.SQLInboundStore
+	compiler     *XrayConfigCompiler
 	billingSvc   *billing.Service
 	ledgerSvc    *ledger.Service
 	forwardSvc   *forward.Service
@@ -1141,12 +1153,26 @@ func (p *mcpDataProvider) CreateInbound(ctx context.Context, args json.RawMessag
 	if err := json.Unmarshal(args, &req); err != nil {
 		return nil, err
 	}
-	if req.ServerID <= 0 || strings.TrimSpace(req.Tag) == "" || strings.TrimSpace(req.Protocol) == "" || req.Port <= 0 {
-		return nil, errors.New("server_id, tag, protocol, and port are required")
+	req.Tag = strings.TrimSpace(req.Tag)
+	req.Protocol = strings.ToLower(strings.TrimSpace(req.Protocol))
+	if req.ServerID <= 0 || req.Tag == "" || req.Protocol == "" || req.Port <= 0 || req.Port > 65535 {
+		return nil, errors.New("server_id, tag, protocol, and valid port (1-65535) are required")
+	}
+	req.Transport = nonEmptyStr(req.Transport, "raw")
+	req.Security = nonEmptyStr(req.Security, "none")
+	req.Listen = nonEmptyStr(req.Listen, "0.0.0.0")
+	req.SettingsJSON = nonEmptyStr(req.SettingsJSON, "{}")
+	req.StreamJSON = nonEmptyStr(req.StreamJSON, "{}")
+	req.SniffingJSON = nonEmptyStr(req.SniffingJSON, "{}")
+	if req.TrafficMultiplier <= 0 {
+		req.TrafficMultiplier = 1.0
 	}
 	req.Enabled = true
 	if err := p.inboundStore.CreateInbound(ctx, &req); err != nil {
 		return nil, err
+	}
+	if p.compiler != nil {
+		_ = p.compiler.SyncServerFullConfig(ctx, req.ServerID)
 	}
 	return req, nil
 }

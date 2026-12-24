@@ -573,8 +573,15 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfig(ctx context.Context, serv
 		if cerr != nil {
 			return nil, 0, cerr
 		}
-		if c.extraCreds != nil {
-			if fedCreds, ferr := c.extraCreds(ctx, serverID, inb.Tag); ferr == nil && len(fedCreds) > 0 {
+		c.mu.Lock()
+		extraCreds := c.extraCreds
+		c.mu.Unlock()
+		if extraCreds != nil {
+			fedCreds, ferr := extraCreds(ctx, serverID, inb.Tag)
+			if ferr != nil {
+				return nil, 0, fmt.Errorf("load federated inbound creds: %w", ferr)
+			}
+			if len(fedCreds) > 0 {
 				creds = append(creds, fedCreds...)
 			}
 		}
