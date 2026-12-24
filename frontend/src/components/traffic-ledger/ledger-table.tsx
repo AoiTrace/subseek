@@ -4,12 +4,11 @@ import { Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
-  downloadLedgerCSV,
-  formatBps,
-  formatBytes,
-  queryAdminLedger,
-  queryUserLedger,
-} from '@/lib/subseek-api'
+  downloadExtendedLedgerCSV,
+  queryExtendedLedger,
+  type ExtendedLedgerFilter,
+} from '@/lib/phase3-shell-api'
+import { formatBps, formatBytes, formatDateTime } from '@/lib/subseek-api'
 import type { LedgerDimension, ServerRecord } from '@/lib/subseek-types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -22,6 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import {
   Table,
   TableBody,
@@ -44,14 +44,14 @@ interface LedgerTableProps {
 }
 
 const ALL_DIMENSIONS: Array<{ id: LedgerDimension; label: string; adminOnly?: boolean }> = [
-  { id: 'server', label: '1. 按服务器' },
-  { id: 'user', label: '2. 按用户/套餐' },
-  { id: 'node', label: '3. 按入站节点' },
-  { id: 'ip', label: '4. 连接 IP + 归属地' },
-  { id: 'peak_speed', label: '5. 按网速峰值' },
-  { id: 'forward', label: '6. 按转发规则' },
-  { id: 'hop_chain', label: '7. 逐跳转发链' },
-  { id: 'unattributed', label: '8. 未归属网卡差额', adminOnly: true },
+  { id: 'server', label: '按服务器' },
+  { id: 'user', label: '按用户' },
+  { id: 'node', label: '按节点' },
+  { id: 'ip', label: '连接IP' },
+  { id: 'peak_speed', label: '网速峰值' },
+  { id: 'forward', label: '转发' },
+  { id: 'hop_chain', label: '转发链' },
+  { id: 'unattributed', label: '未归属', adminOnly: true },
 ]
 
 export function LedgerTable({
@@ -69,11 +69,16 @@ export function LedgerTable({
     : ALL_DIMENSIONS.filter((d) => !d.adminOnly)
   const [dimension, setDimension] = useState<LedgerDimension>(isAdmin ? 'server' : 'user')
   const [usernameFilter, setUsernameFilter] = useState('')
+  const [weighted, setWeighted] = useState(true)
+  const [granularity, setGranularity] = useState<'hourly' | 'daily'>('daily')
   const [page, setPage] = useState(1)
   const [exporting, setExporting] = useState(false)
   const pageSize = 20
 
-  const filter = {
+  const supportsWeighted = dimension === 'user' || dimension === 'node'
+  const supportsGranularity = dimension === 'peak_speed'
+
+  const filter: ExtendedLedgerFilter = {
     dimension,
     start_date: startDate || undefined,
     end_date: endDate || undefined,
@@ -81,17 +86,19 @@ export function LedgerTable({
     username: isAdmin && usernameFilter.trim() ? usernameFilter.trim() : undefined,
     page,
     page_size: pageSize,
+    weighted: supportsWeighted ? weighted : undefined,
+    granularity: supportsGranularity ? granularity : undefined,
   }
 
   const { data, isLoading } = useQuery({
     queryKey: ['traffic-ledger', isAdmin ? 'admin' : 'user', filter],
-    queryFn: () => (isAdmin ? queryAdminLedger(filter) : queryUserLedger(filter)),
+    queryFn: () => queryExtendedLedger(filter, isAdmin),
   })
 
   const handleExport = async () => {
     setExporting(true)
     try {
-      await downloadLedgerCSV(filter, isAdmin)
+      await downloadExtendedLedgerCSV(filter, isAdmin)
       toast.success('CSV 已开始下载')
     } catch (err) {
       handleServerError(err)
@@ -106,12 +113,17 @@ export function LedgerTable({
 
   return (
     <Card>
-      <CardHeader className='space-y-3'>
+      <CardHeader className='space-y-4'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <CardTitle className='text-base'>
-            {isAdmin ? '8 维日账本明细' : '个人流量日账本'}
+            {isAdmin ? '8 维独立子账本明细' : '个人流量子账本'}
           </CardTitle>
-          <Button size='sm' variant='outline' disabled={exporting} onClick={() => void handleExport()}>
+          <Button
+            size='sm'
+            variant='outline'
+            disabled={exporting}
+            onClick={() => void handleExport()}
+          >
             <Download className='mr-1.5 size-4' />
             {exporting ? '导出中...' : '导出安全 CSV'}
           </Button>
@@ -126,7 +138,7 @@ export function LedgerTable({
         >
           <TabsList className='flex h-auto flex-wrap justify-start gap-1'>
             {dimensions.map((d) => (
-              <TabsTrigger key={d.id} value={d.id} className='text-xs'>
+              <TabsTrigger key={d.id} value={d.id} className='text-xs sm:text-sm'>
                 {d.label}
               </TabsTrigger>
             ))}
@@ -153,6 +165,7 @@ export function LedgerTable({
             }}
             className='w-40'
           />
+
           {isAdmin && (
             <>
               <Select
@@ -185,6 +198,53 @@ export function LedgerTable({
               />
             </>
           )}
+
+          {/* 按用户 / 按节点：计费加权 vs 原始流量 */}
+          {supportsWeighted && (
+            <label className='ml-auto flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs'>
+              <span className={!weighted ? 'font-semibold text-foreground' : 'text-muted-foreground'}>
+                原始流量
+              </span>
+              <Switch
+                checked={weighted}
+                onCheckedChange={(checked) => {
+                  setWeighted(checked)
+                  setPage(1)
+                }}
+              />
+              <span className={weighted ? 'font-semibold text-primary' : 'text-muted-foreground'}>
+                计费加权
+              </span>
+            </label>
+          )}
+
+          {/* 网速峰值：按小时 vs 按天粒度 */}
+          {supportsGranularity && (
+            <div className='ml-auto flex items-center gap-1 rounded-md border p-0.5'>
+              <Button
+                size='sm'
+                variant={granularity === 'hourly' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => {
+                  setGranularity('hourly')
+                  setPage(1)
+                }}
+              >
+                按小时
+              </Button>
+              <Button
+                size='sm'
+                variant={granularity === 'daily' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => {
+                  setGranularity('daily')
+                  setPage(1)
+                }}
+              >
+                按天
+              </Button>
+            </div>
+          )}
         </div>
       </CardHeader>
 
@@ -193,15 +253,16 @@ export function LedgerTable({
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>日期</TableHead>
+                <TableHead>{supportsGranularity && granularity === 'hourly' ? '时间桶' : '日期'}</TableHead>
                 {dimension === 'server' && <TableHead>服务器</TableHead>}
                 {dimension === 'user' && <TableHead>用户 / 套餐实例</TableHead>}
                 {dimension === 'node' && <TableHead>服务器 / 入站节点</TableHead>}
                 {dimension === 'ip' && (
                   <>
                     <TableHead>客户端 IP</TableHead>
-                    <TableHead>ip2region 归属地</TableHead>
+                    <TableHead>ip2region 地域 / ISP</TableHead>
                     <TableHead>连接数</TableHead>
+                    <TableHead>首次 / 最近活跃</TableHead>
                   </>
                 )}
                 {dimension === 'peak_speed' && (
@@ -215,7 +276,7 @@ export function LedgerTable({
                 {dimension === 'hop_chain' && (
                   <>
                     <TableHead>用户 / IP</TableHead>
-                    <TableHead>跳序 / 目标服务器</TableHead>
+                    <TableHead>逐跳服务器对账</TableHead>
                   </>
                 )}
                 {dimension === 'unattributed' ? (
@@ -229,7 +290,9 @@ export function LedgerTable({
                   <>
                     <TableHead>上行</TableHead>
                     <TableHead>下行</TableHead>
-                    <TableHead>计费流量</TableHead>
+                    <TableHead>
+                      {supportsWeighted ? (weighted ? '计费流量 (加权)' : '原始总流量') : '计费流量'}
+                    </TableHead>
                   </>
                 )}
               </TableRow>
@@ -237,117 +300,148 @@ export function LedgerTable({
             <TableBody>
               {isLoading ? (
                 <TableRow>
-                  <TableCell colSpan={7} className='text-muted-foreground py-8 text-center'>
+                  <TableCell colSpan={8} className='text-muted-foreground py-8 text-center'>
                     加载账本数据中...
                   </TableCell>
                 </TableRow>
               ) : rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={7} className='text-muted-foreground py-8 text-center'>
+                  <TableCell colSpan={8} className='text-muted-foreground py-8 text-center'>
                     当前筛选条件下无账本记录。
                   </TableCell>
                 </TableRow>
               ) : (
-                rows.map((row, idx) => (
-                  <TableRow key={`${row.ledger_date}-${idx}`}>
-                    <TableCell className='whitespace-nowrap font-mono text-xs'>
-                      {row.ledger_date || '—'}
-                    </TableCell>
-                    {dimension === 'server' && (
-                      <TableCell>{row.server_name || `#${row.server_id ?? 0}`}</TableCell>
-                    )}
-                    {dimension === 'user' && (
-                      <TableCell>
-                        <div className='font-medium'>{row.username || '—'}</div>
-                        {row.user_package_id ? (
-                          <span className='text-muted-foreground text-xs'>
-                            实例 #{row.user_package_id}
-                          </span>
-                        ) : null}
+                rows.map((row, idx) => {
+                  const displayUp =
+                    supportsWeighted && !weighted && typeof row.raw_uplink_bytes === 'number'
+                      ? row.raw_uplink_bytes
+                      : row.uplink_bytes
+                  const displayDown =
+                    supportsWeighted && !weighted && typeof row.raw_downlink_bytes === 'number'
+                      ? row.raw_downlink_bytes
+                      : row.downlink_bytes
+                  const displayTotal =
+                    supportsWeighted && !weighted
+                      ? (row.raw_total_bytes ?? displayUp + displayDown)
+                      : row.billed_bytes
+                  return (
+                    <TableRow key={`${row.ledger_date ?? row.bucket ?? ''}-${idx}`}>
+                      <TableCell className='whitespace-nowrap font-mono text-xs'>
+                        {row.bucket || row.ledger_date || '—'}
                       </TableCell>
-                    )}
-                    {dimension === 'node' && (
-                      <TableCell>
-                        <div className='text-sm'>{row.server_name || `#${row.server_id ?? 0}`}</div>
-                        <div className='text-muted-foreground font-mono text-xs'>
-                          {row.inbound_tag || `#${row.inbound_id ?? 0}`}
-                        </div>
-                      </TableCell>
-                    )}
-                    {dimension === 'ip' && (
-                      <>
-                        <TableCell className='font-mono text-xs'>{row.client_ip || '—'}</TableCell>
-                        <TableCell className='text-xs'>{row.ip_region || '未知'}</TableCell>
-                        <TableCell className='text-xs'>{row.conn_count ?? 0}</TableCell>
-                      </>
-                    )}
-                    {dimension === 'peak_speed' && (
-                      <>
-                        <TableCell className='text-xs'>
-                          {row.username || '—'} / {row.server_name || `#${row.server_id ?? 0}`}
-                        </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {formatBps(row.peak_up_bps ?? 0)}
-                        </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {formatBps(row.peak_down_bps ?? 0)}
-                        </TableCell>
-                      </>
-                    )}
-                    {dimension === 'forward' && (
-                      <TableCell className='font-mono text-xs'>
-                        {row.forward_chain_id || 'direct'}
-                      </TableCell>
-                    )}
-                    {dimension === 'hop_chain' && (
-                      <>
-                        <TableCell className='text-xs'>
-                          {row.username || '—'} ({row.client_ip || '—'})
-                        </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          Hop #{row.hop_index ?? 0} → 服务器 #{row.hop_server_id ?? 0}
-                        </TableCell>
-                      </>
-                    )}
-                    {dimension === 'unattributed' ? (
-                      <>
+                      {dimension === 'server' && (
                         <TableCell>{row.server_name || `#${row.server_id ?? 0}`}</TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {formatBytes(row.xray_total_bytes ?? 0)}
-                        </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {formatBytes(row.nic_total_bytes ?? 0)}
-                        </TableCell>
+                      )}
+                      {dimension === 'user' && (
                         <TableCell>
-                          <div className='flex items-center gap-2 font-mono text-xs'>
-                            <span>{formatBytes(row.unattributed_bytes ?? 0)}</span>
-                            <Badge
-                              variant={
-                                (row.unattributed_ratio_pct ?? 0) > 15
-                                  ? 'destructive'
-                                  : 'secondary'
-                              }
-                            >
-                              {(row.unattributed_ratio_pct ?? 0).toFixed(1)}%
-                            </Badge>
+                          <div className='font-medium'>{row.username || '—'}</div>
+                          {row.user_package_id ? (
+                            <span className='text-muted-foreground text-xs'>
+                              实例 #{row.user_package_id}
+                            </span>
+                          ) : null}
+                        </TableCell>
+                      )}
+                      {dimension === 'node' && (
+                        <TableCell>
+                          <div className='flex items-center gap-1.5 text-sm'>
+                            <span>{row.server_name || `#${row.server_id ?? 0}`}</span>
+                            {typeof row.multiplier === 'number' && row.multiplier !== 1 && (
+                              <Badge variant='outline' className='font-mono text-[10px]'>
+                                {row.multiplier}x
+                              </Badge>
+                            )}
+                          </div>
+                          <div className='text-muted-foreground font-mono text-xs'>
+                            {row.inbound_tag || `#${row.inbound_id ?? 0}`}
                           </div>
                         </TableCell>
-                      </>
-                    ) : (
-                      <>
+                      )}
+                      {dimension === 'ip' && (
+                        <>
+                          <TableCell className='font-mono text-xs'>{row.client_ip || '—'}</TableCell>
+                          <TableCell className='text-xs'>
+                            <div>{row.ip_region || '未知地域'}</div>
+                            {row.isp && (
+                              <div className='text-muted-foreground text-[11px]'>{row.isp}</div>
+                            )}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>{row.conn_count ?? 0}</TableCell>
+                          <TableCell className='whitespace-nowrap text-[11px] text-muted-foreground'>
+                            <div>首：{formatDateTime(row.first_seen_at)}</div>
+                            <div>近：{formatDateTime(row.last_seen_at)}</div>
+                          </TableCell>
+                        </>
+                      )}
+                      {dimension === 'peak_speed' && (
+                        <>
+                          <TableCell className='text-xs'>
+                            {row.username || '—'} / {row.server_name || `#${row.server_id ?? 0}`}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBps(row.peak_up_bps ?? 0)}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBps(row.peak_down_bps ?? 0)}
+                          </TableCell>
+                        </>
+                      )}
+                      {dimension === 'forward' && (
                         <TableCell className='font-mono text-xs'>
-                          {formatBytes(row.uplink_bytes)}
+                          {row.forward_chain_id || 'direct'}
                         </TableCell>
-                        <TableCell className='font-mono text-xs'>
-                          {formatBytes(row.downlink_bytes)}
-                        </TableCell>
-                        <TableCell className='font-mono text-xs font-semibold'>
-                          {formatBytes(row.billed_bytes)}
-                        </TableCell>
-                      </>
-                    )}
-                  </TableRow>
-                ))
+                      )}
+                      {dimension === 'hop_chain' && (
+                        <>
+                          <TableCell className='text-xs'>
+                            {row.username || '—'} ({row.client_ip || '—'})
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            Hop #{row.hop_index ?? 0} →{' '}
+                            {row.server_name || `服务器 #${row.hop_server_id ?? 0}`}
+                          </TableCell>
+                        </>
+                      )}
+                      {dimension === 'unattributed' ? (
+                        <>
+                          <TableCell>{row.server_name || `#${row.server_id ?? 0}`}</TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBytes(row.xray_total_bytes ?? 0)}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBytes(row.nic_total_bytes ?? 0)}
+                          </TableCell>
+                          <TableCell>
+                            <div className='flex items-center gap-2 font-mono text-xs'>
+                              <span>{formatBytes(row.unattributed_bytes ?? 0)}</span>
+                              <Badge
+                                variant={
+                                  (row.unattributed_ratio_pct ?? 0) > 15
+                                    ? 'destructive'
+                                    : 'secondary'
+                                }
+                              >
+                                {(row.unattributed_ratio_pct ?? 0).toFixed(1)}%
+                              </Badge>
+                            </div>
+                          </TableCell>
+                        </>
+                      ) : (
+                        <>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBytes(displayUp)}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs'>
+                            {formatBytes(displayDown)}
+                          </TableCell>
+                          <TableCell className='font-mono text-xs font-semibold'>
+                            {formatBytes(displayTotal)}
+                          </TableCell>
+                        </>
+                      )}
+                    </TableRow>
+                  )
+                })
               )}
             </TableBody>
           </Table>
