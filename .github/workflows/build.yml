@@ -2,13 +2,18 @@ name: Build and Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
-  lint-and-test:
-    name: Lint and Test
+  test-and-lint:
+    name: Test (-race) and Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -17,26 +22,31 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
       - name: Go mod verify
         run: go mod verify
 
-      - name: Go mod download
-        run: go mod download
-
       - name: Install frontend dependencies
         run: |
           cd frontend
           npm ci
+
+      - name: Build frontend (needed for go:embed)
+        run: |
+          cd frontend
+          npm run build
+
+      - name: Go race test gate
+        run: go test -race ./...
 
       - name: Run frontend lint
         continue-on-error: true
@@ -50,15 +60,10 @@ jobs:
           cd frontend
           npm run format:check
 
-      - name: Run knip (unused code check)
-        continue-on-error: true
-        run: |
-          cd frontend
-          npm run knip
-
   build:
-    name: Build Binaries
-    needs: lint-and-test
+    name: Build Binaries (${{ matrix.output }})
+    needs: test-and-lint
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -69,6 +74,12 @@ jobs:
           - goos: linux
             goarch: arm64
             output: subseek-linux-arm64
+          - goos: darwin
+            goarch: amd64
+            output: subseek-darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            output: subseek-darwin-arm64
           - goos: windows
             goarch: amd64
             output: subseek-windows-amd64.exe
@@ -79,13 +90,13 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -115,8 +126,9 @@ jobs:
           retention-days: 7
 
   docker:
-    name: Build and Push Docker Image
-    needs: lint-and-test
+    name: Build and Push GHCR Image
+    needs: test-and-lint
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -124,6 +136,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -146,7 +161,6 @@ jobs:
           images: ${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
@@ -154,7 +168,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -163,13 +177,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: false
 
   release:
     name: Create Release
     needs: build
     runs-on: ubuntu-latest
-    # 建议：如果是手动触发且想发版，可以去掉这个 if，或者确保你在 Tag 上触发
-    if: startsWith(github.ref, 'refs/tags/v') 
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
@@ -180,30 +194,30 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release
-          merge-multiple: true # 这样可以直接把所有 artifact 下载到 release 文件夹
+          merge-multiple: true
 
       - name: Add executable permissions
         run: |
-          chmod +x release/subseek-linux-amd64
-          chmod +x release/subseek-linux-arm64
+          chmod +x release/subseek-linux-amd64 release/subseek-linux-arm64 release/subseek-darwin-amd64 release/subseek-darwin-arm64
 
       - name: Create checksums
         run: |
           cd release
-          # 使用通配符更简洁
           sha256sum subseek-* > checksums.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }} # 显式指定 Tag 名字
+          tag_name: ${{ github.ref_name }}
           draft: false
           prerelease: false
           generate_release_notes: true
-          make_latest: true   # 强制设为 Latest，有助于 Finalizing 成功
+          make_latest: true
           files: |
             release/subseek-linux-amd64
             release/subseek-linux-arm64
+            release/subseek-darwin-amd64
+            release/subseek-darwin-arm64
             release/subseek-windows-amd64.exe
             release/checksums.txt
         env:

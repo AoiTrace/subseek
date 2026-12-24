@@ -1,147 +1,132 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Subseek 主控端生产安装/升级/卸载/状态管理脚本 (AoiTrace/subseek)
+# 适用于 Debian / Ubuntu Linux (amd64 / arm64)
 
-# Subseek - 流量监控管理系统 安装脚本
-# 适用于 Debian/Ubuntu Linux 系统
+set -euo pipefail
 
-set -e
-
-# 配置
-VERSION="v0.10.1"
 GITHUB_REPO="AoiTrace/subseek"
-BINARY_NAME=""  # 将根据架构自动设置
-INSTALL_DIR="/usr/local/bin"
 SERVICE_NAME="subseek"
+INSTALL_DIR="/usr/local/bin"
 DATA_DIR="/etc/subseek"
 CONFIG_DIR="/etc/subseek"
+VERSION="${SUBSEEK_VERSION:-latest}"
+BINARY_NAME=""
 
-# 颜色输出
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-echo_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
-}
+echo_info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
+echo_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+echo_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
-echo_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
-}
-
-echo_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# 检查是否为 root 用户
 check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        echo_error "请使用 root 权限运行此脚本"
-        echo_info "使用命令: sudo bash install.sh"
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        echo_error "请使用 root 权限运行此脚本 (sudo bash install.sh)"
         exit 1
     fi
 }
 
-# 检查系统架构
-check_architecture() {
-    ARCH=$(uname -m)
-    echo_info "检测到系统架构: $ARCH"
-
-    case "$ARCH" in
+detect_arch() {
+    local arch
+    arch="$(uname -m)"
+    case "$arch" in
         x86_64|amd64)
             BINARY_NAME="subseek-linux-amd64"
-            echo_info "使用 AMD64 版本"
             ;;
         aarch64|arm64)
             BINARY_NAME="subseek-linux-arm64"
-            echo_info "使用 ARM64 版本"
             ;;
         *)
-            echo_error "不支持的架构: $ARCH"
-            echo_error "支持的架构: x86_64 (amd64), aarch64 (arm64)"
+            echo_error "不支持的系统架构: ${arch}（仅支持 amd64 / arm64）"
             exit 1
             ;;
     esac
+    echo_info "检测到架构: ${arch} -> ${BINARY_NAME}"
 }
 
-# 安装依赖
-install_dependencies() {
-    echo_info "检查并安装依赖..."
-    apt-get update -qq
-    apt-get install -y wget curl systemd >/dev/null 2>&1
-}
-
-# 下载二进制文件
-download_binary() {
-    echo_info "下载 $SERVICE_NAME $VERSION..."
-    DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${BINARY_NAME}"
-
-    cd /tmp
-    if wget -q --show-progress "$DOWNLOAD_URL" -O "$BINARY_NAME"; then
-        echo_info "下载完成"
-    else
-        echo_error "下载失败，请检查网络连接或版本号"
+validate_port() {
+    local port="$1"
+    if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        echo_error "无效端口: ${port}（必须是 1-65535 的数字）"
         exit 1
     fi
 }
 
-# 安装二进制文件
-install_binary() {
-    echo_info "安装二进制文件..."
-    chmod +x "/tmp/$BINARY_NAME"
-    mv "/tmp/$BINARY_NAME" "$INSTALL_DIR/$SERVICE_NAME"
-    echo_info "已安装到 $INSTALL_DIR/$SERVICE_NAME"
+install_deps() {
+    echo_info "检查基础依赖..."
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y --no-install-recommends ca-certificates curl wget systemd >/dev/null 2>&1 || true
+    fi
 }
 
-# 创建数据目录
-create_directories() {
-    echo_info "创建数据目录..."
-    mkdir -p "$DATA_DIR"
-    mkdir -p "$CONFIG_DIR"
-    chmod 755 "$DATA_DIR"
-    chmod 755 "$CONFIG_DIR"
+resolve_download_url() {
+    if [ "$VERSION" = "latest" ]; then
+        echo "https://github.com/${GITHUB_REPO}/releases/latest/download/${BINARY_NAME}"
+    else
+        echo "https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${BINARY_NAME}"
+    fi
 }
 
-# 创建 systemd 服务
-create_systemd_service() {
-    echo_info "创建 systemd 服务..."
+download_and_verify() {
+    local url tmp_bin checksum_url tmp_sum
+    url="$(resolve_download_url)"
+    tmp_bin="$(mktemp "/tmp/${SERVICE_NAME}.XXXXXX")"
+    tmp_sum="$(mktemp "/tmp/${SERVICE_NAME}-sum.XXXXXX")"
+    trap 'rm -f -- "$tmp_bin" "$tmp_sum"' RETURN
 
-    # 询问端口号（支持非交互式环境）
-    echo ""
-    if [ -t 0 ]; then
-        # 交互式环境，可以读取用户输入
-        read -p "请输入端口号（默认 8080，直接回车使用默认值）: " PORT_INPUT
-        if [ -z "$PORT_INPUT" ]; then
-            PORT_INPUT=8080
+    echo_info "正在下载 ${url} ..."
+    curl -fsSL --retry 3 -o "$tmp_bin" "$url"
+
+    checksum_url="${url%/*}/checksums.txt"
+    if curl -fsSL -o "$tmp_sum" "$checksum_url" 2>/dev/null; then
+        if grep -q " ${BINARY_NAME}\$" "$tmp_sum"; then
+            local expected actual
+            expected="$(grep " ${BINARY_NAME}\$" "$tmp_sum" | awk '{print $1}' | head -n 1)"
+            actual="$(sha256sum "$tmp_bin" | awk '{print $1}')"
+            if [ "$expected" != "$actual" ]; then
+                echo_error "SHA-256 校验失败: expected=${expected} actual=${actual}"
+                exit 1
+            fi
+            echo_info "SHA-256 校验通过"
         fi
     else
-        # 非交互式环境（如管道），使用默认值
-        PORT_INPUT=${PORT:-8080}
-        echo_info "使用端口: $PORT_INPUT"
+        echo_warn "未获取到 checksums.txt，跳过校验"
     fi
 
-    cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOF
+    chmod 0755 "$tmp_bin"
+    mv -f -- "$tmp_bin" "${INSTALL_DIR}/${SERVICE_NAME}"
+    echo_info "已安装二进制至 ${INSTALL_DIR}/${SERVICE_NAME}"
+}
+
+write_systemd_unit() {
+    local port="$1"
+    validate_port "$port"
+    mkdir -p -- "$DATA_DIR" "$CONFIG_DIR"
+    chmod 0755 "$DATA_DIR" "$CONFIG_DIR"
+
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
-Description=Traffic Info - Subseek个人订阅管理系统
-After=network.target
+Description=Subseek Control Plane
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=$DATA_DIR
-ExecStart=$INSTALL_DIR/$SERVICE_NAME
+WorkingDirectory=${DATA_DIR}
+ExecStart=${INSTALL_DIR}/${SERVICE_NAME}
 Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=$SERVICE_NAME
+SyslogIdentifier=${SERVICE_NAME}
 
-# 环境变量
-Environment="PORT=$PORT_INPUT"
-Environment="DATABASE_PATH=$DATA_DIR/traffic.db"
+Environment="PORT=${port}"
+Environment="DATABASE_PATH=${DATA_DIR}/traffic.db"
 Environment="LOG_LEVEL=info"
 
-# 安全选项
 NoNewPrivileges=true
 PrivateTmp=true
 
@@ -150,259 +135,165 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    echo_info "systemd 服务已创建（端口: $PORT_INPUT）"
+    echo_info "systemd 服务已写入（端口: ${port}）"
 }
 
-# 启动服务
-start_service() {
-    echo_info "启动服务..."
-    systemctl enable ${SERVICE_NAME}.service
-    systemctl start ${SERVICE_NAME}.service
-    sleep 2
-
-    if systemctl is-active --quiet ${SERVICE_NAME}.service; then
-        echo_info "服务启动成功！"
-        return 0
+read_configured_port() {
+    local unit="/etc/systemd/system/${SERVICE_NAME}.service"
+    if [ -f "$unit" ]; then
+        sed -n 's/^Environment="PORT=\([0-9]*\)"/\1/p' "$unit" | head -n 1
     else
-        echo_error "服务启动失败"
-        return 1
+        echo ""
     fi
 }
 
-# 显示状态
-show_status() {
-    # 从 systemd 服务文件中读取端口号
-    CONFIGURED_PORT=$(grep "Environment=\"PORT=" /etc/systemd/system/${SERVICE_NAME}.service | sed 's/.*PORT=\([0-9]*\).*/\1/')
-    CONFIGURED_PORT=${CONFIGURED_PORT:-8080}
-
-    echo ""
-    echo "======================================"
-    echo_info "Subseek安装完成！"
-    echo "======================================"
-    echo ""
-    echo "📦 安装位置: $INSTALL_DIR/$SERVICE_NAME"
-    echo "💾 数据目录: $DATA_DIR"
-    echo "🌐 访问地址: http://$(hostname -I | awk '{print $1}'):$CONFIGURED_PORT"
-    echo ""
-    echo "常用命令:"
-    echo "  启动服务: systemctl start $SERVICE_NAME"
-    echo "  停止服务: systemctl stop $SERVICE_NAME"
-    echo "  重启服务: systemctl restart $SERVICE_NAME"
-    echo "  查看状态: systemctl status $SERVICE_NAME"
-    echo "  查看日志: journalctl -u $SERVICE_NAME -f"
-    echo "  更新版本: curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/install.sh | sudo bash -s update"
-    echo "  卸载服务: curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/install.sh | sudo bash -s uninstall"
-    echo ""
-    echo "⚠️  首次访问需要完成初始化配置"
-    echo ""
-}
-
-# 更新服务
-update_service() {
-    echo_info "开始更新Subseek..."
-    echo ""
-
-    # 检查服务是否已安装
-    if [ ! -f "$INSTALL_DIR/$SERVICE_NAME" ]; then
-        echo_error "未检测到已安装的服务，请先使用安装模式"
-        exit 1
-    fi
-
-    # 显示当前版本
-    if [ -f "$DATA_DIR/.version" ]; then
-        CURRENT_VERSION=$(cat "$DATA_DIR/.version")
-        echo_info "当前版本: $CURRENT_VERSION"
-    fi
-    echo_info "目标版本: $VERSION"
-    echo ""
-
-    # 停止服务
-    echo_info "停止服务..."
-    systemctl stop ${SERVICE_NAME}.service || true
-
-    # 备份当前二进制文件
-    if [ -f "$INSTALL_DIR/$SERVICE_NAME" ]; then
-        echo_info "备份当前版本..."
-        cp "$INSTALL_DIR/$SERVICE_NAME" "$INSTALL_DIR/${SERVICE_NAME}.bak"
-    fi
-
-    # 下载并安装新版本
-    download_binary
-    install_binary
-
-    # 保存版本信息
-    echo "$VERSION" > "$DATA_DIR/.version"
-
-    # 询问是否修改端口（支持非交互式环境）
-    CURRENT_PORT=$(grep "Environment=\"PORT=" /etc/systemd/system/${SERVICE_NAME}.service 2>/dev/null | sed 's/.*PORT=\([0-9]*\).*/\1/')
-    CURRENT_PORT=${CURRENT_PORT:-8080}
-    echo ""
-    if [ -e /dev/tty ]; then
-        # 交互式环境
-        read -p "请输入端口号（默认 $CURRENT_PORT，直接回车使用默认值）: " PORT_INPUT
-        if [ -z "$PORT_INPUT" ]; then
-            PORT_INPUT=$CURRENT_PORT
-        fi
-    else
-        # 非交互式环境，保持当前端口或使用环境变量
-        PORT_INPUT=${PORT:-$CURRENT_PORT}
-        echo_info "使用端口: $PORT_INPUT"
-    fi
-
-    # 更新 systemd 服务文件中的端口
-    sed -i "s/Environment=\"PORT=[0-9]*\"/Environment=\"PORT=$PORT_INPUT\"/" /etc/systemd/system/${SERVICE_NAME}.service
-
-    # 重新加载 systemd 配置
-    systemctl daemon-reload
-
-    # 启动服务
-    if start_service; then
-        echo ""
-        echo "======================================"
-        echo_info "更新完成！"
-        echo "======================================"
-        echo ""
-        echo "📦 版本: $VERSION"
-        echo "🌐 访问地址: http://$(hostname -I | awk '{print $1}'):$PORT_INPUT"
-        echo ""
-        echo "如遇问题可回滚到备份版本:"
-        echo "  sudo systemctl stop $SERVICE_NAME"
-        echo "  sudo mv $INSTALL_DIR/${SERVICE_NAME}.bak $INSTALL_DIR/$SERVICE_NAME"
-        echo "  sudo systemctl start $SERVICE_NAME"
-        echo ""
-    else
-        echo_error "更新后服务启动失败，正在回滚..."
-        mv "$INSTALL_DIR/${SERVICE_NAME}.bak" "$INSTALL_DIR/$SERVICE_NAME"
-        systemctl start ${SERVICE_NAME}.service
-        echo_error "已回滚到之前版本，请查看日志: journalctl -u $SERVICE_NAME -n 50"
-        exit 1
-    fi
-}
-
-# 卸载服务
-uninstall_service() {
-    echo_info "开始卸载Subseek..."
-    echo ""
-
-    # 检查服务是否已安装
-    if [ ! -f "$INSTALL_DIR/$SERVICE_NAME" ]; then
-        echo_error "未检测到已安装的服务"
-        exit 1
-    fi
-
-    # 显示当前版本
-    if [ -f "$DATA_DIR/.version" ]; then
-        CURRENT_VERSION=$(cat "$DATA_DIR/.version")
-        echo_info "当前版本: $CURRENT_VERSION"
-        echo ""
-    fi
-
-    # 停止并禁用服务
-    echo_info "停止并禁用服务..."
-    systemctl stop ${SERVICE_NAME}.service || true
-    systemctl disable ${SERVICE_NAME}.service || true
-    echo_info "✓ 服务已停止"
-    echo ""
-
-    # 询问是否保留配置和数据
-    KEEP_DATA=false
+prompt_port() {
+    local default_port="$1"
+    local input=""
     if [ -t 0 ]; then
-        # 交互式环境
-        echo "是否保留配置和数据？"
-        echo "  1) 完全删除（删除所有文件和数据）"
-        echo "  2) 保留数据（保留 $DATA_DIR 和 $CONFIG_DIR 目录）"
-        read -p "请选择 (1/2，默认 2): " CHOICE
+        read -r -p "请输入监听端口（默认 ${default_port}）: " input || true
+    fi
+    if [ -z "$input" ]; then
+        input="${PORT:-$default_port}"
+    fi
+    validate_port "$input"
+    echo "$input"
+}
 
-        if [ "$CHOICE" = "1" ]; then
-            KEEP_DATA=false
-        else
-            KEEP_DATA=true
-        fi
+install_service() {
+    check_root
+    detect_arch
+    install_deps
+    local port
+    port="$(prompt_port "8080")"
+    download_and_verify
+    write_systemd_unit "$port"
+    printf '%s\n' "$VERSION" > "${DATA_DIR}/.version"
+    systemctl enable --now "${SERVICE_NAME}.service"
+    sleep 2
+    show_status
+}
+
+upgrade_service() {
+    check_root
+    detect_arch
+    if [ ! -f "${INSTALL_DIR}/${SERVICE_NAME}" ]; then
+        echo_error "未检测到已安装的 ${SERVICE_NAME}，请先执行安装"
+        exit 1
+    fi
+    local cur_port
+    cur_port="$(read_configured_port)"
+    cur_port="${cur_port:-8080}"
+
+    echo_info "停止旧服务并备份..."
+    systemctl stop "${SERVICE_NAME}.service" || true
+    cp -f -- "${INSTALL_DIR}/${SERVICE_NAME}" "${INSTALL_DIR}/${SERVICE_NAME}.bak"
+
+    if ! download_and_verify; then
+        echo_error "下载失败，已恢复备份"
+        mv -f -- "${INSTALL_DIR}/${SERVICE_NAME}.bak" "${INSTALL_DIR}/${SERVICE_NAME}"
+        systemctl start "${SERVICE_NAME}.service" || true
+        exit 1
+    fi
+
+    write_systemd_unit "$cur_port"
+    printf '%s\n' "$VERSION" > "${DATA_DIR}/.version"
+    if systemctl start "${SERVICE_NAME}.service"; then
+        sleep 2
+        show_status
     else
-        # 非交互式环境，检查环境变量
-        if [ "$KEEP_DATA" != "false" ]; then
-            KEEP_DATA=true
-        fi
-        if [ "$KEEP_DATA" = "true" ]; then
-            echo_info "保留数据模式"
-        else
-            echo_info "完全删除模式"
+        echo_error "升级后启动失败，正在自动回滚..."
+        mv -f -- "${INSTALL_DIR}/${SERVICE_NAME}.bak" "${INSTALL_DIR}/${SERVICE_NAME}"
+        systemctl start "${SERVICE_NAME}.service" || true
+        exit 1
+    fi
+}
+
+uninstall_service() {
+    check_root
+    local keep_data="true"
+    if [ -t 0 ]; then
+        local choice=""
+        read -r -p "是否保留数据目录 ${DATA_DIR}？[Y/n]: " choice || true
+        if [[ "$choice" =~ ^[Nn]$ ]]; then
+            keep_data="false"
         fi
     fi
-    echo ""
 
-    # 删除 systemd 服务文件
-    echo_info "删除 systemd 服务..."
-    rm -f /etc/systemd/system/${SERVICE_NAME}.service
+    systemctl stop "${SERVICE_NAME}.service" || true
+    systemctl disable "${SERVICE_NAME}.service" || true
+    rm -f -- "/etc/systemd/system/${SERVICE_NAME}.service"
     systemctl daemon-reload
-    echo_info "✓ systemd 服务已删除"
-    echo ""
+    rm -f -- "${INSTALL_DIR}/${SERVICE_NAME}" "${INSTALL_DIR}/${SERVICE_NAME}.bak"
 
-    # 删除二进制文件
-    echo_info "删除程序文件..."
-    rm -f "$INSTALL_DIR/$SERVICE_NAME" "$INSTALL_DIR/${SERVICE_NAME}.bak"
-    echo_info "✓ 程序文件已删除"
-    echo ""
-
-    # 根据选择删除或保留数据
-    if [ "$KEEP_DATA" = "false" ]; then
-        echo_info "删除数据和配置..."
-        rm -rf "$DATA_DIR" "$CONFIG_DIR"
-        echo_info "✓ 数据和配置已删除"
-        echo ""
-        echo "======================================"
-        echo_info "卸载完成！所有文件已删除"
-        echo "======================================"
+    if [ "$keep_data" = "false" ]; then
+        rm -rf -- "$DATA_DIR"
+        echo_info "已彻底卸载并删除数据目录"
     else
-        echo_info "保留数据目录: $DATA_DIR"
-        echo_info "保留配置目录: $CONFIG_DIR"
-        echo ""
-        echo "======================================"
-        echo_info "卸载完成！配置和数据已保留"
-        echo "======================================"
-        echo ""
-        echo "如需重新安装:"
-        echo "  curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/install.sh | sudo bash"
+        echo_info "已卸载程序，数据已保留于 ${DATA_DIR}"
     fi
+}
+
+show_status() {
+    local port ip
+    port="$(read_configured_port)"
+    port="${port:-8080}"
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")"
+    echo ""
+    echo "========================================"
+    echo_info "Subseek 服务状态"
+    echo "========================================"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active "${SERVICE_NAME}.service" && echo_info "状态: 运行中" || echo_warn "状态: 未运行"
+    fi
+    echo "  程序路径: ${INSTALL_DIR}/${SERVICE_NAME}"
+    echo "  数据目录: ${DATA_DIR}"
+    echo "  访问地址: http://${ip}:${port}"
+    echo "  常用日志: journalctl -u ${SERVICE_NAME} -f"
+    echo "========================================"
     echo ""
 }
 
-# 主函数
+show_menu() {
+    echo "=============================="
+    echo "   Subseek 主控管理脚本"
+    echo "=============================="
+    echo "  1) 安装 Subseek"
+    echo "  2) 升级 Subseek"
+    echo "  3) 查看状态"
+    echo "  4) 卸载 Subseek"
+    echo "  0) 退出"
+    echo "=============================="
+    read -r -p "请选择操作 [0-4]: " sel
+    case "$sel" in
+        1) install_service ;;
+        2) upgrade_service ;;
+        3) show_status ;;
+        4) uninstall_service ;;
+        0) exit 0 ;;
+        *) echo_error "无效选项: ${sel}"; exit 1 ;;
+    esac
+}
+
 main() {
-    # 检查命令行参数
-    if [ "$1" = "update" ]; then
-        echo_info "进入更新模式..."
-        check_root
-        check_architecture
-        install_dependencies
-        update_service
-    elif [ "$1" = "uninstall" ]; then
-        echo_info "进入卸载模式..."
-        check_root
-        uninstall_service
-    else
-        echo_info "开始安装Subseek个人Clash订阅管理系统..."
-        echo ""
-
-        check_root
-        check_architecture
-        install_dependencies
-        download_binary
-        install_binary
-        create_directories
-        create_systemd_service
-
-        # 保存版本信息
-        echo "$VERSION" > "$DATA_DIR/.version"
-
-        if start_service; then
-            show_status
-        else
-            echo_error "安装过程中出现错误，请查看日志: journalctl -u $SERVICE_NAME -n 50"
+    local action="${1:-}"
+    case "$action" in
+        install)   install_service ;;
+        update|upgrade) upgrade_service ;;
+        uninstall) uninstall_service ;;
+        status)    show_status ;;
+        "")
+            if [ -t 0 ]; then
+                show_menu
+            else
+                install_service
+            fi
+            ;;
+        *)
+            echo "用法: $0 [install|upgrade|update|status|uninstall]"
             exit 1
-        fi
-    fi
+            ;;
+    esac
 }
 
-# 运行主函数
 main "$@"

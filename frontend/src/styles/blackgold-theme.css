@@ -1,0 +1,263 @@
+/* 高级黑金主题 (Luxury Black-Gold) —— 深曜石黑底色 + 拉丝香槟金描边与微光渐变 + 高对比度克制圆角 */
+
+:root.theme-blackgold,
+:root.theme-blackgold.dark,
+:root.theme-blackgold.light {
+  color-scheme: dark;
+  --radius: 0.125rem;
+  --radius-sm: 0.125rem;
+  --radius-md: 0.1875rem;
+  --radius-lg: 0.25rem;
+  --radius-xl: 0.375rem;
+
+  /* 品牌色：拉丝香槟金 */
+  --brand-50: #fcf8e8;
+  --brand-100: #f7ecc4;
+  --brand-200: #eed88c;
+  --brand-300: #e5c667;
+  --brand-400: #d4af37;
+  --brand-500: #c39a2a;
+  --brand-600: #a47e1d;
+  --brand-700: #826217;
+  --brand-800: #5f4712;
+  --brand-900: #3d2d0b;
+  --brand: var(--brand-400);
+  --brand-light: var(--brand-300);
+  --brand-dark: var(--brand-600);
+
+  /* 深曜石黑阶与高对比象牙白文本 */
+  --background: #09090b;
+  --foreground: #f6f2e9;
+  --card: #121114;
+  --card-foreground: #f6f2e9;
+  --popover: #161419;
+  --popover-foreground: #f6f2e9;
+  --primary: #d4af37;
+  --primary-foreground: #120f06;
+  --secondary: #1e1b18;
+  --secondary-foreground: #ebd696;
+  --muted: #191716;
+  --muted-foreground: #a89f8d;
+  --accent: rgba(212, 175, 55, 0.14);
+  --accent-foreground: #f0db98;
+  --destructive: #d9534f;
+  --border: rgba(212, 175, 55, 0.24);
+  --input: rgba(212, 175, 55, 0.3);
+  --ring: rgba(230, 200, 110, 0.65);
+
+  --chart-1: #d4af37;
+  --chart-2: #e9d291;
+  --chart-3: #8c7335;
+  --chart-4: #4fa88f;
+  --chart-5: #b87368;
+
+  --sidebar: #0d0c0f;
+  --sidebar-foreground: #f2ede1;
+  --sidebar-primary: #d4af37;
+  --sidebar-primary-foreground: #120f06;
+  --sidebar-accent: rgba(212, 175, 55, 0.12);
+  --sidebar-accent-foreground: #f0db98;
+  --sidebar-border: rgba(212, 175, 55, 0.18);
+  --sidebar-ring: rgba(212, 175, 55, 0.55);
+
+  /* 黑金专用微光参数 + 壁纸透明度/模糊变量联动 */
+  --bg-gold-hairline: linear-gradient(
+    135deg,
+    rgba(240, 219, 152, 0.42),
+    rgba(212, 175, 55, 0.14) 45%,
+    rgba(164, 126, 29, 0.32)
+  );
+  --bg-gold-sheen: linear-gradient(
+    120deg,
+    rgba(235, 210, 134, 0.08) 0%,
+    rgba(212, 175, 55, 0.02) 40%,
+    rgba(0, 0, 0, 0) 65%
+  );
+  --bg-gold-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 rgba(240, 219, 152, 0.2);
+}
+
+:root.theme-blackgold body {
+  background-color: #09090b;
+  background-image:
+    radial-gradient(
+      980px circle at 12% -8%,
+      rgba(212, 175, 55, 0.14),
+      transparent 58%
+    ),
+    radial-gradient(
+      760px circle at 88% 4%,
+      rgba(164, 126, 29, 0.1),
+      transparent 62%
+    ),
+    radial-gradient(
+      1100px circle at 50% 110%,
+      rgba(89, 68, 22, 0.12),
+      transparent 65%
+    ),
+    linear-gradient(180deg, #0b0a0d 0%, #070709 100%);
+  background-attachment: fixed;
+  color: var(--foreground);
+}
+
+/* Tailwind rounded-* 构建期内联覆写：高级黑金采用 2px 克制建筑感切角 */
+:root.theme-blackgold .rounded-xs { border-radius: 1px; }
+:root.theme-blackgold .rounded-sm { border-radius: 2px; }
+:root.theme-blackgold .rounded,
+:root.theme-blackgold .rounded-md { border-radius: 3px; }
+:root.theme-blackgold .rounded-lg { border-radius: 4px; }
+:root.theme-blackgold .rounded-xl { border-radius: 6px; }
+:root.theme-blackgold .rounded-full { border-radius: 9999px; }
+
+/* 卡片与边框：拉丝金细线 + 顶部微光折射 */
+:root.theme-blackgold .pixel-card,
+:root.theme-blackgold [data-slot='card'] {
+  position: relative;
+  border: 1px solid rgba(212, 175, 55, 0.24);
+  background:
+    var(--bg-gold-sheen),
+    linear-gradient(180deg, rgba(22, 20, 19, 0.94) 0%, rgba(14, 13, 15, 0.97) 100%);
+  box-shadow: var(--bg-gold-shadow);
+  backdrop-filter: blur(var(--subseek-glass-blur, 14px))
+    saturate(var(--subseek-glass-saturate, 130%));
+  transition:
+    border-color 0.22s ease,
+    box-shadow 0.22s ease,
+    transform 0.22s ease;
+}
+
+:root.theme-blackgold .pixel-card::before {
+  display: none;
+}
+
+:root.theme-blackgold .pixel-card:hover,
+:root.theme-blackgold [data-slot='card']:hover {
+  transform: translateY(-1px);
+  border-color: rgba(235, 210, 134, 0.48);
+  box-shadow:
+    0 22px 48px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(212, 175, 55, 0.14),
+    inset 0 1px 0 rgba(247, 236, 196, 0.34);
+}
+
+:root.theme-blackgold .pixel-border {
+  border: 1px solid rgba(212, 175, 55, 0.32);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(240, 219, 152, 0.16);
+}
+
+/* 按钮与胶囊 */
+:root.theme-blackgold .pixel-button {
+  border-width: 1px;
+  border-color: rgba(212, 175, 55, 0.42);
+  border-radius: 3px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+:root.theme-blackgold .pixel-button::before,
+:root.theme-blackgold .pixel-button::after {
+  display: none;
+}
+
+:root.theme-blackgold [data-slot='button'][data-variant='default'],
+:root.theme-blackgold .bg-primary {
+  background-image: linear-gradient(135deg, #e7c96f 0%, #c89f2e 55%, #a8821d 100%);
+  color: #120f06;
+  border-color: rgba(247, 236, 196, 0.45);
+}
+
+:root.theme-blackgold .pixel-pill {
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  border-radius: 3px;
+  background: rgba(24, 21, 17, 0.85);
+  box-shadow: inset 0 1px 0 rgba(240, 219, 152, 0.08);
+}
+
+:root.theme-blackgold .pixel-pill:hover,
+:root.theme-blackgold .pixel-pill[aria-current='page'] {
+  background: rgba(212, 175, 55, 0.16);
+  border-color: rgba(235, 210, 134, 0.65);
+  box-shadow: 0 0 14px rgba(212, 175, 55, 0.14);
+}
+
+/* 表格精致分隔线 */
+:root.theme-blackgold table thead tr {
+  background: linear-gradient(90deg, rgba(212, 175, 55, 0.12), rgba(212, 175, 55, 0.03));
+  border-bottom: 1px solid rgba(212, 175, 55, 0.3);
+}
+
+:root.theme-blackgold table tbody tr {
+  border-bottom: 1px solid rgba(212, 175, 55, 0.1);
+}
+
+:root.theme-blackgold table tbody tr:hover {
+  background: rgba(212, 175, 55, 0.06);
+}
+
+/* 输入框与文本 */
+:root.theme-blackgold input,
+:root.theme-blackgold textarea,
+:root.theme-blackgold select {
+  background-color: rgba(11, 10, 12, 0.9);
+  border-color: rgba(212, 175, 55, 0.24);
+  color: var(--foreground);
+}
+
+:root.theme-blackgold input:focus,
+:root.theme-blackgold textarea:focus,
+:root.theme-blackgold select:focus {
+  border-color: rgba(235, 210, 134, 0.72);
+  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.18);
+}
+
+:root.theme-blackgold .pixel-badge {
+  border-width: 1px;
+  border-radius: 2px;
+  border-color: rgba(212, 175, 55, 0.38);
+  background: rgba(212, 175, 55, 0.11);
+  color: #f0db98;
+  text-transform: none;
+  letter-spacing: 0.02em;
+}
+
+:root.theme-blackgold .pixel-text {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 12px rgba(212, 175, 55, 0.22);
+}
+
+/* Toast 黑金微光风格 */
+:root.theme-blackgold [data-sonner-toast] {
+  border-radius: 3px !important;
+  border: 1px solid rgba(212, 175, 55, 0.42) !important;
+  background: linear-gradient(180deg, rgba(24, 21, 19, 0.96), rgba(14, 13, 15, 0.98)) !important;
+  color: #f6f2e9 !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(240, 219, 152, 0.2) !important;
+}
+
+/* 独立黑金预览卡片样式（供 /branding 主题切换页实时展示） */
+.blackgold-preview-surface {
+  background:
+    radial-gradient(420px circle at 10% 0%, rgba(212, 175, 55, 0.18), transparent 62%),
+    linear-gradient(155deg, #161414 0%, #0b0a0c 100%);
+  border: 1px solid rgba(212, 175, 55, 0.35);
+  box-shadow:
+    0 18px 36px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(247, 236, 196, 0.28);
+  color: #f6f2e9;
+}
+
+/* 全局液态玻璃可调变量衔接（兼容 theme-glass） */
+:root.theme-glass {
+  --g-shell-blur: calc(var(--subseek-glass-blur, 22px) + 6px);
+  --g-card-blur: var(--subseek-glass-blur, 22px);
+  --g-inset-blur: max(0px, calc(var(--subseek-glass-blur, 22px) - 8px));
+}
+
+:root.theme-glass .glass,
+:root.theme-glass [data-slot='card'] {
+  backdrop-filter: blur(var(--subseek-glass-blur, 22px))
+    saturate(var(--subseek-glass-saturate, 150%));
+}
