@@ -9,7 +9,7 @@ import React, {
   useRef,
 } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect, useSearch } from '@tanstack/react-router'
+import { createFileRoute, Link, redirect, useSearch } from '@tanstack/react-router'
 import {
   DndContext,
   closestCenter,
@@ -57,6 +57,7 @@ import {
   ArrowDown,
   ArrowUpDown,
   Gauge,
+  Route as RouteIcon,
 } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
@@ -150,6 +151,22 @@ import { NodeProbeDialog } from '@/components/node-probe-dialog'
 import { SpeedTestDialog } from '@/components/speedtest-dialog'
 import { SpeedtestWorkbenchDock } from '@/features/speedbench'
 import { Twemoji } from '@/components/twemoji'
+import { AddNodeMenu } from '@/components/nodes/add-node-menu'
+import {
+  EnhancedFilterBar,
+  type NodeStatusFilter,
+} from '@/components/nodes/enhanced-filter-bar'
+import { RoutedOutboundDialog } from '@/components/nodes/routed-outbound-dialog'
+import { TailscaleImportCard } from '@/components/nodes/tailscale-import-card'
+import { UriManagerDialog } from '@/components/nodes/uri-manager-dialog'
+import { InboundWizardDialog } from '@/components/xray-servers/inbound-wizard-dialog'
+import {
+  listAdminPackages,
+  listLoadBalancers,
+  listPackageNodes,
+  listServers,
+} from '@/lib/subseek-api'
+import type { InboundRecord } from '@/lib/subseek-types'
 
 const CLASH_DRAFT_KEY_PREFIX = 'subseek_clash_config_draft_'
 
@@ -182,6 +199,11 @@ type ParsedNode = {
   chain_proxy_node_id?: number | null
   relay_group_name?: string
   relay_group_node_ids?: number[]
+  managed_server_id?: number | null
+  managed_inbound_id?: number | null
+  routed_parent_inbound_id?: number | null
+  routed_user_exit_id?: number | null
+  probe_enabled?: boolean
   created_at: string
   updated_at: string
 }
@@ -744,6 +766,16 @@ function NodesPage() {
   const [tagFilter, setTagFilter] = useState<string>(
     () => getStoredFilterState().tag
   )
+  // Phase 3: enhanced filters & workflow dialogs
+  const [packageFilter, setPackageFilter] = useState<string>('all')
+  const [serverFilter, setServerFilter] = useState<string>('all')
+  const [statusFilter, setStatusFilter] = useState<NodeStatusFilter>('all')
+  const [workbenchOpen, setWorkbenchOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [editingInbound, setEditingInbound] = useState<InboundRecord | null>(null)
+  const [routedDialogOpen, setRoutedDialogOpen] = useState(false)
+  const [uriMatrixOpen, setUriMatrixOpen] = useState(false)
+  const importCardRef = useRef<HTMLDivElement>(null)
   const [editingNode, setEditingNode] = useState<{
     id: string
     value: string
@@ -1135,6 +1167,70 @@ function NodesPage() {
   })
 
   const savedNodes = useMemo(() => nodesData?.nodes ?? [], [nodesData?.nodes])
+
+  // Phase 3: servers, loadBalancers, packages, package bound inbounds, probe status
+  const { data: managedServers = [] } = useQuery({
+    queryKey: ['servers'],
+    queryFn: listServers,
+    enabled: Boolean(auth.accessToken),
+    staleTime: 30_000,
+  })
+  const { data: loadBalancers = [] } = useQuery({
+    queryKey: ['xray-load-balancers'],
+    queryFn: listLoadBalancers,
+    enabled: Boolean(auth.accessToken),
+    staleTime: 60_000,
+  })
+  const { data: adminPackages = [] } = useQuery({
+    queryKey: ['admin-packages'],
+    queryFn: () => listAdminPackages(true),
+    enabled: Boolean(auth.accessToken),
+    staleTime: 60_000,
+  })
+  const { data: selectedPkgNodes = [] } = useQuery({
+    queryKey: ['package-nodes', packageFilter],
+    queryFn: () => listPackageNodes(Number(packageFilter)),
+    enabled: Boolean(auth.accessToken && packageFilter !== 'all'),
+  })
+  const { data: probeStatusData } = useQuery({
+    queryKey: ['node-probe'],
+    queryFn: async () =>
+      (await api.get('/api/admin/node-probe')).data as {
+        states?: Record<
+          string,
+          {
+            fail_streak?: number
+            removed?: boolean
+            samples?: Array<{ ok: boolean }> | null
+          }
+        > | null
+      },
+    enabled: Boolean(auth.accessToken),
+    staleTime: 30_000,
+  })
+  const blockedNodeIds = useMemo(() => {
+    const set = new Set<number>()
+    const states = probeStatusData?.states ?? {}
+    for (const [idStr, st] of Object.entries(states)) {
+      const id = Number(idStr)
+      if (!Number.isFinite(id)) continue
+      const samples = st.samples ?? []
+      const recentFail =
+        samples.length > 0 && samples.slice(-3).every((s) => !s.ok)
+      if (st.removed || (st.fail_streak ?? 0) >= 3 || recentFail) {
+        set.add(id)
+      }
+    }
+    return set
+  }, [probeStatusData])
+  const selectedPkgInboundIds = useMemo(() => {
+    if (packageFilter === 'all') return null
+    const pkgObj = adminPackages.find((p) => String(p.id) === packageFilter) as
+      | ((typeof adminPackages)[number] & { bind_all_nodes?: boolean })
+      | undefined
+    if (pkgObj?.bind_all_nodes) return 'ALL' as const
+    return new Set(selectedPkgNodes.map((n) => n.inbound_id))
+  }, [packageFilter, adminPackages, selectedPkgNodes])
   const nodeIdToName = useMemo(() => {
     const map = new Map<number, string>()
     for (const n of savedNodes) map.set(n.id, n.node_name)
@@ -3315,12 +3411,12 @@ function NodesPage() {
   const [hideDialogOpen, setHideDialogOpen] = useState(false)
   const listNodes = useMemo(
     () =>
-      showHiddenNodes || hiddenNodeIds.size === 0
+      statusFilter === 'hidden' || showHiddenNodes || hiddenNodeIds.size === 0
         ? displayNodes
         : displayNodes.filter(
             (n) => !(n.isSaved && n.dbId && hiddenNodeIds.has(n.dbId))
           ),
-    [displayNodes, hiddenNodeIds, showHiddenNodes]
+    [displayNodes, hiddenNodeIds, showHiddenNodes, statusFilter]
   )
   const hiddenCount = useMemo(
     () => savedNodes.filter((n) => hiddenNodeIds.has(n.id)).length,
@@ -3363,6 +3459,35 @@ function NodesPage() {
     }
   }
 
+  const nodeStatusCounts = useMemo<Record<NodeStatusFilter, number>>(() => {
+    let blocked = 0
+    let hidden = 0
+    let relayed = 0
+    let routed = 0
+    for (const node of displayNodes) {
+      const db = node.dbNode
+      const id = node.dbId
+      if (id && blockedNodeIds.has(id)) blocked++
+      if (id && hiddenNodeIds.has(id)) hidden++
+      if (
+        db?.chain_proxy_node_id ||
+        (db?.relay_group_node_ids && db.relay_group_node_ids.length > 0)
+      ) {
+        relayed++
+      }
+      if (db?.routed_user_exit_id || db?.routed_parent_inbound_id) {
+        routed++
+      }
+    }
+    return {
+      all: displayNodes.length,
+      blocked,
+      hidden,
+      relayed,
+      routed,
+    }
+  }, [displayNodes, blockedNodeIds, hiddenNodeIds])
+
   const filteredNodes = useMemo(() => {
     let nodes = listNodes
 
@@ -3379,15 +3504,83 @@ function NodesPage() {
       )
     }
 
+    // 按套餐筛选
+    if (packageFilter !== 'all' && selectedPkgInboundIds !== 'ALL') {
+      nodes = nodes.filter(
+        (node) =>
+          Boolean(node.dbNode?.managed_inbound_id) &&
+          Boolean(selectedPkgInboundIds?.has(node.dbNode!.managed_inbound_id!))
+      )
+    }
+
+    // 按服务器筛选
+    if (serverFilter !== 'all') {
+      const srv = managedServers.find((s) => String(s.id) === serverFilter)
+      const srvHost = srv?.host?.toLowerCase() ?? ''
+      nodes = nodes.filter((node) => {
+        if (String(node.dbNode?.managed_server_id ?? '') === serverFilter) {
+          return true
+        }
+        if (
+          srvHost &&
+          ((node.dbNode?.original_server ?? '').toLowerCase() === srvHost ||
+            (node.parsed?.server ?? '').toLowerCase() === srvHost)
+        ) {
+          return true
+        }
+        return false
+      })
+    }
+
+    // 按状态筛选
+    if (statusFilter === 'blocked') {
+      nodes = nodes.filter((node) => node.dbId && blockedNodeIds.has(node.dbId))
+    } else if (statusFilter === 'hidden') {
+      nodes = nodes.filter((node) => node.dbId && hiddenNodeIds.has(node.dbId))
+    } else if (statusFilter === 'relayed') {
+      nodes = nodes.filter(
+        (node) =>
+          Boolean(node.dbNode?.chain_proxy_node_id) ||
+          Boolean(
+            node.dbNode?.relay_group_node_ids &&
+              node.dbNode.relay_group_node_ids.length > 0
+          )
+      )
+    } else if (statusFilter === 'routed') {
+      nodes = nodes.filter(
+        (node) =>
+          Boolean(node.dbNode?.routed_user_exit_id) ||
+          Boolean(node.dbNode?.routed_parent_inbound_id)
+      )
+    }
+
     return nodes
-  }, [listNodes, selectedProtocol, tagFilter])
+  }, [
+    listNodes,
+    selectedProtocol,
+    tagFilter,
+    packageFilter,
+    selectedPkgInboundIds,
+    serverFilter,
+    managedServers,
+    statusFilter,
+    blockedNodeIds,
+    hiddenNodeIds,
+  ])
 
   const deferredFilteredNodes = useDeferredValue(filteredNodes)
 
   // 筛选变化时回到第 1 页
   useEffect(() => {
     setNodePage(1)
-  }, [selectedProtocol, tagFilter, displayNodes.length])
+  }, [
+    selectedProtocol,
+    tagFilter,
+    packageFilter,
+    serverFilter,
+    statusFilter,
+    displayNodes.length,
+  ])
 
   const totalFilteredNodes = deferredFilteredNodes.length
   const totalNodePages = Math.max(
@@ -3616,15 +3809,77 @@ function NodesPage() {
     <div className='bg-background min-h-svh'>
       <main className='mx-auto w-full max-w-7xl px-4 py-8 pt-24 sm:px-6'>
         <section className='space-y-4'>
-          <div>
-            <h1 className='text-3xl font-semibold tracking-tight'>节点管理</h1>
-            <p className='text-muted-foreground mt-2'>
-              输入代理节点信息，每行一个节点，支持
-              VMess、VLESS、Trojan、Shadowsocks、Hysteria、Socks、TUIC、AnyTLS、WireGuard、Snell
-              协议。
-            </p>
+          <div className='flex flex-wrap items-end justify-between gap-3'>
+            <div>
+              <h1 className='text-3xl font-semibold tracking-tight'>节点管理</h1>
+              <p className='text-muted-foreground mt-2'>
+                输入代理节点信息，每行一个节点，支持
+                VMess、VLESS、Trojan、Shadowsocks、Hysteria、Socks、TUIC、AnyTLS、WireGuard、Snell
+                协议。
+              </p>
+            </div>
+            <div className='flex flex-wrap items-center gap-2'>
+              <AddNodeMenu
+                onOpenInboundWizard={() => {
+                  setEditingInbound(null)
+                  setWizardOpen(true)
+                }}
+                onOpenManualImport={() => {
+                  setImportTab('manual')
+                  setIsInputCardExpanded(true)
+                  setTimeout(() => {
+                    importCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }, 80)
+                }}
+              />
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => setRoutedDialogOpen(true)}
+              >
+                <RouteIcon className='mr-1 size-4' />
+                路由出站
+              </Button>
+              <Button variant='outline' size='sm' asChild>
+                <Link to='/forward'>
+                  <Link2 className='mr-1 size-4' />
+                  Tunnel 管理
+                </Link>
+              </Button>
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => setUriMatrixOpen(true)}
+              >
+                <Copy className='mr-1 size-4' />
+                URI 管理
+              </Button>
+              <Button
+                variant={workbenchOpen ? 'default' : 'outline'}
+                size='sm'
+                onClick={() => setWorkbenchOpen((v) => !v)}
+              >
+                <Gauge className='mr-1 size-4' />
+                节点测速
+              </Button>
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => setNodeProbeOpen(true)}
+              >
+                <Activity className='mr-1 size-4' />
+                外部节点探测
+              </Button>
+            </div>
           </div>
 
+          <TailscaleImportCard
+            onImported={() =>
+              void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+            }
+          />
+
+          <div ref={importCardRef}>
           <Collapsible
             open={isInputCardExpanded}
             onOpenChange={setIsInputCardExpanded}
@@ -4020,6 +4275,7 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
               </CollapsibleContent>
             </Card>
           </Collapsible>
+          </div>
 
           {displayNodes.length > 0 && (
             <Card>
@@ -4070,7 +4326,15 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
                       }}
                     >
                       <Gauge className='mr-1 size-4' />
-                      节点测速
+                      旧版测速弹窗
+                    </Button>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={() => setWorkbenchOpen((v) => !v)}
+                    >
+                      <Gauge className='mr-1 size-4' />
+                      测速工作台
                     </Button>
                     <Button
                       variant='outline'
@@ -4302,6 +4566,17 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
                 </div>
               </CardHeader>
               <CardContent className='space-y-4'>
+                <EnhancedFilterBar
+                  packages={adminPackages}
+                  servers={managedServers}
+                  packageFilter={packageFilter}
+                  onPackageFilterChange={setPackageFilter}
+                  serverFilter={serverFilter}
+                  onServerFilterChange={setServerFilter}
+                  statusFilter={statusFilter}
+                  onStatusFilterChange={setStatusFilter}
+                  statusCounts={nodeStatusCounts}
+                />
                 {/* 协议筛选按钮 */}
                 <div className='space-y-3'>
                   <div>
@@ -10029,7 +10304,41 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
         }}
         nodes={savedNodes}
       />
-      <SpeedtestWorkbenchDock />
+      <SpeedtestWorkbenchDock
+        open={workbenchOpen}
+        onOpenChange={setWorkbenchOpen}
+        selectedNodeIds={Array.from(selectedNodeIds)}
+        nodes={savedNodes.map((n) => ({
+          id: n.id,
+          name: n.node_name,
+          protocol: n.protocol,
+        }))}
+      />
+      <InboundWizardDialog
+        open={wizardOpen}
+        onOpenChange={setWizardOpen}
+        servers={managedServers}
+        loadBalancers={loadBalancers}
+        defaultServerId={managedServers[0]?.id ?? null}
+        editing={editingInbound}
+        onSaved={() => {
+          void queryClient.invalidateQueries({ queryKey: ['xray-inbounds'] })
+          void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+        }}
+      />
+      <RoutedOutboundDialog
+        open={routedDialogOpen}
+        onOpenChange={setRoutedDialogOpen}
+        onOpenInboundWizard={(inb) => {
+          setRoutedDialogOpen(false)
+          setEditingInbound(inb)
+          setWizardOpen(true)
+        }}
+      />
+      <UriManagerDialog
+        open={uriMatrixOpen}
+        onOpenChange={setUriMatrixOpen}
+      />
       <ExternalSyncNodeDialog
         selection={externalSyncSelection.selection}
         saving={externalSyncSelection.confirming}

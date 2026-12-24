@@ -1,10 +1,35 @@
 // @ts-nocheck
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute, Link, redirect } from '@tanstack/react-router'
+import {
+  CalendarClock,
+  LayoutList,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Ticket,
+  Wrench,
+} from 'lucide-react'
 import { toast } from 'sonner'
-import { DataTable } from '@/components/data-table'
-import type { DataTableColumn } from '@/components/data-table'
+import { api } from '@/lib/api'
+import { handleServerError } from '@/lib/handle-server-error'
+import {
+  fetchUsersOverview,
+  fixUserBillingCycles,
+  resetAdminUserPackageCredentials,
+  rotateUserSubscriptionToken,
+  type UserOverviewRow,
+} from '@/lib/phase3-workflows-api'
+import { profileQueryFn } from '@/lib/profile'
+import { bindUserPackage, listAdminPackages } from '@/lib/subseek-api'
+import { useAuthStore } from '@/stores/auth-store'
+import { RenewalUsersView } from '@/components/users/renewal-users-view'
+import { UserOverrideDialog } from '@/components/users/user-override-dialog'
+import { UserPackagesDialog } from '@/components/users/user-packages-dialog'
+import { UserSubLinksDialog } from '@/components/users/user-sub-links-dialog'
+import { UsersOverviewTable } from '@/components/users/users-overview-table'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -13,6 +38,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogClose,
@@ -23,18 +49,17 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Switch } from '@/components/ui/switch'
-import { Checkbox } from '@/components/ui/checkbox'
-import { Badge } from '@/components/ui/badge'
-import { api } from '@/lib/api'
-import { handleServerError } from '@/lib/handle-server-error'
-import { profileQueryFn } from '@/lib/profile'
-import { useAuthStore } from '@/stores/auth-store'
-import { Pencil } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
-// @ts-ignore - retained simple route definition
 export const Route = createFileRoute('/users')({
   beforeLoad: () => {
     const token = useAuthStore.getState().auth.accessToken
@@ -45,18 +70,7 @@ export const Route = createFileRoute('/users')({
   component: UsersPage,
 })
 
-type UserRow = {
-  username: string
-  email: string
-  nickname: string
-  role: string
-  is_active: boolean
-  remark: string
-  custom_user_short_code?: string
-  // 订阅获取开关:on / off;限时打开时 subscription_fetch_until 为到期时刻(unix 秒)
-  subscription_fetch?: string
-  subscription_fetch_until?: number
-}
+const STORAGE_USERS_VIEW = 'subseek_users_view_mode'
 
 type SubscriptionFetchPayload = {
   username: string
@@ -76,6 +90,8 @@ type CreateState = {
   password: string
   remark: string
   subscriptionIds: number[]
+  initialPackageId: string
+  initialPackageDays: string
 }
 
 type SubscriptionManageState = {
@@ -84,18 +100,6 @@ type SubscriptionManageState = {
   initialized: boolean
 }
 
-type SubscribeFile = {
-  id: number
-  name: string
-  description?: string
-  type: string
-  filename: string
-  url: string
-  created_at?: string
-  updated_at?: string
-}
-
-// 限时打开可选时长,后端限制 60 秒 ~ 7 天
 const SUBSCRIPTION_FETCH_DURATIONS = [
   { label: '10 分钟', seconds: 600 },
   { label: '1 小时', seconds: 3600 },
@@ -104,15 +108,19 @@ const SUBSCRIPTION_FETCH_DURATIONS = [
 ]
 
 const formatFetchUntil = (until: number) =>
-  new Date(until * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  new Date(until * 1000).toLocaleString('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
 
-// 订阅获取开关:关掉后该用户的所有订阅链接一律 403;限时打开到期自动回到关闭。
 function SubscriptionFetchControl({
   user,
   pending,
   onChange,
 }: {
-  user: UserRow
+  user: UserOverviewRow
   pending: boolean
   onChange: (payload: SubscriptionFetchPayload) => void
 }) {
@@ -120,7 +128,7 @@ function SubscriptionFetchControl({
   const enabled = user.subscription_fetch !== 'off'
   const until = user.subscription_fetch_until ?? 0
   return (
-    <div className='flex items-center gap-2'>
+    <div className='flex items-center gap-1.5'>
       <Switch
         checked={enabled}
         disabled={pending}
@@ -128,11 +136,11 @@ function SubscriptionFetchControl({
       />
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={pending}>
+          <Button variant='ghost' size='sm' className='h-7 px-1.5 text-[11px]' disabled={pending}>
             {enabled && until > 0 ? (
-              <span className='text-muted-foreground'>{formatFetchUntil(until)} 自动关</span>
+              <span className='text-muted-foreground'>{formatFetchUntil(until)} 关</span>
             ) : (
-              '限时打开'
+              '限时'
             )}
           </Button>
         </PopoverTrigger>
@@ -147,7 +155,11 @@ function SubscriptionFetchControl({
                 className='h-7 w-full text-xs'
                 disabled={pending}
                 onClick={() => {
-                  onChange({ username: user.username, enabled: true, duration_seconds: item.seconds })
+                  onChange({
+                    username: user.username,
+                    enabled: true,
+                    duration_seconds: item.seconds,
+                  })
                   setOpen(false)
                 }}
               >
@@ -163,12 +175,33 @@ function SubscriptionFetchControl({
 
 const generatePassword = (length = 12) => {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
-  return Array.from({ length }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('')
+  return Array.from(
+    { length },
+    () => alphabet[Math.floor(Math.random() * alphabet.length)]
+  ).join('')
+}
+
+function getInitialUsersView(): 'full' | 'renewal' {
+  try {
+    return localStorage.getItem(STORAGE_USERS_VIEW) === 'renewal' ? 'renewal' : 'full'
+  } catch {
+    return 'full'
+  }
 }
 
 function UsersPage() {
   const { auth } = useAuthStore()
   const queryClient = useQueryClient()
+
+  const [viewMode, setViewMode] = useState<'full' | 'renewal'>(getInitialUsersView)
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_USERS_VIEW, viewMode)
+    } catch {
+      // ignore
+    }
+  }, [viewMode])
+
   const [resetState, setResetState] = useState<ResetState | null>(null)
   const [deleteUsername, setDeleteUsername] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
@@ -179,13 +212,29 @@ function UsersPage() {
     password: generatePassword(),
     remark: '',
     subscriptionIds: [],
+    initialPackageId: 'none',
+    initialPackageDays: '30',
   })
-  const [subscriptionManageState, setSubscriptionManageState] = useState<SubscriptionManageState | null>(null)
-  const [remarkEditState, setRemarkEditState] = useState<{ username: string; remark: string } | null>(null)
+  const [subscriptionManageState, setSubscriptionManageState] =
+    useState<SubscriptionManageState | null>(null)
+  const [remarkEditState, setRemarkEditState] = useState<{
+    username: string
+    remark: string
+  } | null>(null)
   const [customCodeEditUser, setCustomCodeEditUser] = useState<string | null>(null)
   const [customCodeInput, setCustomCodeInput] = useState('')
+  const [searchKeyword, setSearchKeyword] = useState('')
 
-  const { data: profile, isLoading: profileLoading, isError: profileError } = useQuery({
+  // Phase 3 dialogs
+  const [pkgManageUser, setPkgManageUser] = useState<string | null>(null)
+  const [overrideUser, setOverrideUser] = useState<string | null>(null)
+  const [subLinksUser, setSubLinksUser] = useState<UserOverviewRow | null>(null)
+
+  const {
+    data: profile,
+    isLoading: profileLoading,
+    isError: profileError,
+  } = useQuery({
     queryKey: ['profile'],
     queryFn: profileQueryFn,
     enabled: Boolean(auth.accessToken),
@@ -194,14 +243,19 @@ function UsersPage() {
 
   const isAdmin = Boolean(profile?.is_admin)
 
-  const usersQuery = useQuery({
-    queryKey: ['admin-users'],
-    queryFn: async () => {
-      const response = await api.get('/api/admin/users')
-      return response.data as { users: UserRow[] }
-    },
+  const overviewQuery = useQuery({
+    queryKey: ['admin-users-overview'],
+    queryFn: fetchUsersOverview,
     enabled: Boolean(isAdmin && auth.accessToken),
-    staleTime: 30 * 1000,
+    staleTime: 20 * 1000,
+    refetchInterval: 30 * 1000,
+  })
+
+  const packagesQuery = useQuery({
+    queryKey: ['admin-packages'],
+    queryFn: () => listAdminPackages(false),
+    enabled: Boolean(isAdmin && auth.accessToken),
+    staleTime: 60 * 1000,
   })
 
   const subscriptionsQuery = useQuery({
@@ -218,11 +272,30 @@ function UsersPage() {
     queryKey: ['user-subscriptions', subscriptionManageState?.username],
     queryFn: async () => {
       if (!subscriptionManageState?.username) return { subscription_ids: [] }
-      const response = await api.get(`/api/admin/users/${subscriptionManageState.username}/subscriptions`)
+      const response = await api.get(
+        `/api/admin/users/${subscriptionManageState.username}/subscriptions`
+      )
       return response.data as { subscription_ids: number[] }
     },
     enabled: Boolean(subscriptionManageState?.username && isAdmin && auth.accessToken),
     staleTime: 30 * 1000,
+  })
+
+  const invalidateUsers = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin-users-overview'] })
+    void queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+  }
+
+  const fixCyclesMutation = useMutation({
+    mutationFn: fixUserBillingCycles,
+    onSuccess: (res) => {
+      toast.success(
+        res.message ||
+          `计费周期修复完成（检查 ${res.checked ?? 0}，修复 ${res.fixed ?? 0}）`
+      )
+      invalidateUsers()
+    },
+    onError: handleServerError,
   })
 
   const statusMutation = useMutation({
@@ -230,7 +303,7 @@ function UsersPage() {
       await api.post('/api/admin/users/status', payload)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      invalidateUsers()
       toast.success('用户状态已更新')
     },
     onError: handleServerError,
@@ -245,17 +318,14 @@ function UsersPage() {
       return response.data as { username: string; password: string }
     },
     onSuccess: (data) => {
-      toast.success('密码已重置')
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      toast.success('密码已重置并已复制')
+      invalidateUsers()
       setResetState(null)
-
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(data.password).catch(() => null)
       }
     },
-    onError: (error) => {
-      handleServerError(error)
-    },
+    onError: handleServerError,
   })
 
   const deleteMutation = useMutation({
@@ -264,48 +334,77 @@ function UsersPage() {
     },
     onSuccess: () => {
       toast.success('用户已删除')
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      invalidateUsers()
       setDeleteUsername(null)
     },
-    onError: (error) => {
-      handleServerError(error)
-    },
+    onError: handleServerError,
   })
 
   const createMutation = useMutation({
     mutationFn: async (payload: CreateState) => {
-      // 创建用户
+      const pkgId =
+        payload.initialPackageId !== 'none' ? Number(payload.initialPackageId) : undefined
       const response = await api.post('/api/admin/users/create', {
         username: payload.username,
         email: payload.email,
         nickname: payload.nickname,
         password: payload.password,
         remark: payload.remark,
+        ...(pkgId ? { initial_package_id: pkgId } : {}),
       })
-      const userData = response.data as { username: string; email: string; nickname: string; role: string; password: string }
+      const userData = response.data as {
+        username: string
+        email: string
+        nickname: string
+        role: string
+        password: string
+        initial_package_bound?: boolean
+      }
 
-      // 如果选择了订阅，分配给用户
       if (payload.subscriptionIds.length > 0) {
         await api.put(`/api/admin/users/${userData.username}/subscriptions`, {
           subscription_ids: payload.subscriptionIds,
         })
       }
 
+      // Ensure initial package binding even if backend /users/create does not process initial_package_id
+      if (pkgId && !userData.initial_package_bound) {
+        try {
+          const days = Number(payload.initialPackageDays)
+          await bindUserPackage({
+            username: userData.username,
+            package_id: pkgId,
+            label: '初始套餐',
+            traffic_limit_bytes: 0,
+            duration_days: Number.isFinite(days) && days > 0 ? days : undefined,
+          })
+        } catch {
+          // Ignore duplicate bind error if backend already auto-bound it
+        }
+      }
+
       return userData
     },
     onSuccess: (data) => {
       toast.success('用户已创建，初始密码已复制')
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      invalidateUsers()
+      void queryClient.invalidateQueries({ queryKey: ['admin-user-packages'] })
       setCreateOpen(false)
-      setCreateState({ username: '', email: '', nickname: '', password: generatePassword(), remark: '', subscriptionIds: [] })
-
+      setCreateState({
+        username: '',
+        email: '',
+        nickname: '',
+        password: generatePassword(),
+        remark: '',
+        subscriptionIds: [],
+        initialPackageId: 'none',
+        initialPackageDays: '30',
+      })
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(data.password).catch(() => null)
       }
     },
-    onError: (error) => {
-      handleServerError(error)
-    },
+    onError: handleServerError,
   })
 
   const updateSubscriptionsMutation = useMutation({
@@ -315,8 +414,8 @@ function UsersPage() {
       })
     },
     onSuccess: (_, variables) => {
-      toast.success('订阅已更新')
-      queryClient.invalidateQueries({ queryKey: ['user-subscriptions', variables.username] })
+      toast.success('静态订阅已更新')
+      void queryClient.invalidateQueries({ queryKey: ['user-subscriptions', variables.username] })
       setSubscriptionManageState(null)
     },
     onError: handleServerError,
@@ -327,7 +426,7 @@ function UsersPage() {
       await api.post('/api/admin/users/remark', payload)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      invalidateUsers()
       toast.success('备注已更新')
       setRemarkEditState(null)
     },
@@ -339,9 +438,9 @@ function UsersPage() {
       await api.post('/api/admin/users/custom-short-code', payload)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
-      queryClient.invalidateQueries({ queryKey: ['user-subscriptions'] })
-      toast.success('自定义连接已更新')
+      invalidateUsers()
+      void queryClient.invalidateQueries({ queryKey: ['user-subscriptions'] })
+      toast.success('自定义短链已更新')
       setCustomCodeEditUser(null)
       setCustomCodeInput('')
     },
@@ -353,8 +452,37 @@ function UsersPage() {
       await api.post('/api/admin/users/subscription-fetch', payload)
     },
     onSuccess: (_, payload) => {
-      queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+      invalidateUsers()
       toast.success(payload.enabled ? '订阅获取已打开' : '订阅获取已关闭，该用户的订阅链接将被拒绝')
+    },
+    onError: handleServerError,
+  })
+
+  const resetCredentialsMutation = useMutation({
+    mutationFn: async (user: UserOverviewRow) => {
+      let tokenRotated = false
+      let pkgCount = 0
+      try {
+        await rotateUserSubscriptionToken(user.username)
+        tokenRotated = true
+      } catch {
+        // Endpoint may not be supported on older backend build
+      }
+      for (const pkg of user.packages ?? []) {
+        await resetAdminUserPackageCredentials(pkg.id)
+        pkgCount++
+      }
+      if (!tokenRotated && pkgCount === 0) {
+        throw new Error('该用户暂无可轮换的套餐子账户凭据')
+      }
+      return { tokenRotated, pkgCount }
+    },
+    onSuccess: (res) => {
+      toast.success(
+        `已轮换凭据：${res.tokenRotated ? '个人订阅 Token + ' : ''}${res.pkgCount} 个套餐子账户凭据`
+      )
+      invalidateUsers()
+      void queryClient.invalidateQueries({ queryKey: ['admin-user-packages'] })
     },
     onError: handleServerError,
   })
@@ -365,9 +493,7 @@ function UsersPage() {
       const alreadySelected = prev.selectedIds.includes(id)
       const shouldSelect = typeof nextState === 'boolean' ? nextState : !alreadySelected
       if (shouldSelect === alreadySelected) {
-        if (!prev.initialized) {
-          return { ...prev, initialized: true }
-        }
+        if (!prev.initialized) return { ...prev, initialized: true }
         return prev
       }
       const selectedIds = shouldSelect
@@ -377,7 +503,20 @@ function UsersPage() {
     })
   }
 
-  const users = useMemo(() => usersQuery.data?.users ?? [], [usersQuery.data])
+  const allUsers = useMemo(() => overviewQuery.data?.users ?? [], [overviewQuery.data])
+  const filteredUsers = useMemo(() => {
+    const q = searchKeyword.trim().toLowerCase()
+    if (!q) return allUsers
+    return allUsers.filter(
+      (u) =>
+        u.username.toLowerCase().includes(q) ||
+        (u.nickname ?? '').toLowerCase().includes(q) ||
+        (u.email ?? '').toLowerCase().includes(q) ||
+        (u.remark ?? '').toLowerCase().includes(q) ||
+        (u.telegram_username ?? '').toLowerCase().includes(q) ||
+        (u.primary_package_name ?? '').toLowerCase().includes(q)
+    )
+  }, [allUsers, searchKeyword])
 
   useEffect(() => {
     if (!subscriptionManageState || subscriptionManageState.initialized) return
@@ -393,20 +532,13 @@ function UsersPage() {
 
   if (profileLoading) {
     return (
-      <div className='min-h-svh bg-background'>
-        <main className='mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 pt-24'>
-          <Card className='shadow-none border-dashed'>
+      <div className='bg-background min-h-svh'>
+        <main className='mx-auto w-full max-w-6xl px-4 py-8 pt-24 sm:px-6'>
+          <Card className='border-dashed shadow-none'>
             <CardHeader>
               <CardTitle>加载中…</CardTitle>
               <CardDescription>正在获取管理员信息，请稍候。</CardDescription>
             </CardHeader>
-            <CardContent>
-              <div className='space-y-3'>
-                <div className='h-10 w-full rounded-md bg-muted animate-pulse' />
-                <div className='h-10 w-full rounded-md bg-muted animate-pulse' />
-                <div className='h-10 w-full rounded-md bg-muted animate-pulse' />
-              </div>
-            </CardContent>
           </Card>
         </main>
       </div>
@@ -415,9 +547,9 @@ function UsersPage() {
 
   if (!isAdmin || profileError) {
     return (
-      <div className='min-h-svh bg-background'>
-        <main className='mx-auto flex w-full max-w-3xl flex-col items-center justify-center gap-4 px-4 py-20 text-center sm:px-6 pt-24'>
-          <Card className='w-full shadow-none border-dashed'>
+      <div className='bg-background min-h-svh'>
+        <main className='mx-auto flex w-full max-w-3xl flex-col items-center justify-center gap-4 px-4 py-20 pt-24 text-center sm:px-6'>
+          <Card className='w-full border-dashed shadow-none'>
             <CardHeader>
               <CardTitle>权限不足</CardTitle>
               <CardDescription>只有管理员可以访问用户管理页面。</CardDescription>
@@ -429,380 +561,292 @@ function UsersPage() {
   }
 
   return (
-    <div className='min-h-svh bg-background'>
-      <main className='mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 pt-24'>
-        <section className='space-y-3'>
-          <h1 className='text-3xl font-semibold tracking-tight'>用户管理</h1>
-          <p className='text-muted-foreground'>查看系统用户，调整启用状态并重置密码。</p>
-        </section>
+    <div className='bg-background min-h-svh'>
+      <main className='mx-auto w-full max-w-7xl space-y-6 px-4 py-8 pt-24 sm:px-6'>
+        <section className='flex flex-wrap items-end justify-between gap-3'>
+          <div>
+            <h1 className='text-3xl font-semibold tracking-tight'>用户管理</h1>
+            <p className='text-muted-foreground mt-1 text-sm'>
+              管理账号状态、Telegram 绑定、套餐流量进度、到期续费、限速覆写及子账户凭据轮换。
+            </p>
+          </div>
 
-        <Card className='mt-8'>
-          <CardHeader>
-            <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-              <div>
-                <CardTitle>账号列表</CardTitle>
-                <CardDescription>仅管理员可更改用户状态或重置密码。</CardDescription>
-              </div>
+          <div className='flex flex-wrap items-center gap-2'>
+            <div className='flex rounded-md border p-0.5'>
               <Button
                 size='sm'
-                onClick={() => {
-                  setCreateState({ username: '', email: '', nickname: '', password: generatePassword(), subscriptionIds: [] })
-                  setCreateOpen(true)
-                }}
+                variant={viewMode === 'full' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => setViewMode('full')}
               >
-                新增用户
+                <LayoutList className='mr-1 size-3.5' />
+                完整视图
+              </Button>
+              <Button
+                size='sm'
+                variant={viewMode === 'renewal' ? 'default' : 'ghost'}
+                className='h-7 px-2.5 text-xs'
+                onClick={() => setViewMode('renewal')}
+              >
+                <CalendarClock className='mr-1 size-3.5' />
+                续费视图
               </Button>
             </div>
-          </CardHeader>
-          <CardContent>
-            <DataTable
-              data={users}
-              getRowKey={(user) => user.username}
-              emptyText='当前没有可显示的用户'
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={fixCyclesMutation.isPending}
+              onClick={() => fixCyclesMutation.mutate()}
+            >
+              <Wrench className='mr-1.5 size-4' />
+              {fixCyclesMutation.isPending ? '修复中...' : '修复周期'}
+            </Button>
+            <Button size='sm' variant='outline' asChild>
+              <Link to='/redeem-codes'>
+                <Ticket className='mr-1.5 size-4' />
+                兑换码
+              </Link>
+            </Button>
+            <Button
+              size='sm'
+              onClick={() => {
+                setCreateState({
+                  username: '',
+                  email: '',
+                  nickname: '',
+                  password: generatePassword(),
+                  remark: '',
+                  subscriptionIds: [],
+                  initialPackageId: 'none',
+                  initialPackageDays: '30',
+                })
+                setCreateOpen(true)
+              }}
+            >
+              <Plus className='mr-1.5 size-4' />
+              新增用户
+            </Button>
+          </div>
+        </section>
 
-              columns={[
-                {
-                  header: '用户名',
-                  cell: (user) => user.username,
-                  cellClassName: 'font-medium',
-                  width: '160px'
-                },
-                {
-                  header: '昵称',
-                  cell: (user) => user.nickname || '—',
-                  width: '160px'
-                },
-                {
-                  header: '邮箱',
-                  cell: (user) => user.email || '—',
-                  cellClassName: 'text-muted-foreground',
-                  width: '200px'
-                },
-                {
-                  header: '备注',
-                  cell: (user) => (
-                    <div className='flex items-center gap-2'>
-                      <span className='truncate max-w-[150px]' title={user.remark}>{user.remark || '—'}</span>
-                      <Button
-                        variant='ghost'
-                        size='icon'
-                        className='h-6 w-6 shrink-0'
-                        onClick={() => setRemarkEditState({ username: user.username, remark: user.remark || '' })}
-                      >
-                        <Pencil className='h-3 w-3' />
-                      </Button>
-                    </div>
-                  ),
-                  width: '200px'
-                },
-                {
-                  header: '自定义连接',
-                  cell: (user) => {
-                    const code = user.custom_user_short_code || ''
-                    return (
-                      <Popover
-                        open={customCodeEditUser === user.username}
-                        onOpenChange={(open) => {
-                          if (open) {
-                            setCustomCodeEditUser(user.username)
-                            setCustomCodeInput(code)
-                          } else {
-                            setCustomCodeEditUser(null)
-                          }
-                        }}
-                      >
-                        <PopoverTrigger asChild>
-                          <Button variant='ghost' size='sm' className='h-7 px-2 font-mono text-xs'>
-                            {code ? (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span>{code.length > 6 ? code.slice(0, 6) + '…' : code}</span>
-                                </TooltipTrigger>
-                                {code.length > 6 && <TooltipContent>{code}</TooltipContent>}
-                              </Tooltip>
-                            ) : (
-                              <span className='text-muted-foreground'>设置</span>
-                            )}
-                          </Button>
-                        </PopoverTrigger>
-                        <PopoverContent className='w-64 p-3' align='start'>
-                          <div className='space-y-2'>
-                            <Label className='text-xs'>自定义用户连接</Label>
-                            <Input
-                              value={customCodeInput}
-                              onChange={(e) => setCustomCodeInput(e.target.value.replace(/[^a-zA-Z0-9]/g, ''))}
-                              placeholder='仅字母数字，留空清除'
-                              className='h-8 text-xs font-mono'
-                            />
-                            <div className='flex gap-2'>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <Input
+            placeholder='搜索用户名 / 昵称 / 备注 / Telegram / 套餐...'
+            value={searchKeyword}
+            onChange={(e) => setSearchKeyword(e.target.value)}
+            className='max-w-sm'
+          />
+          <div className='flex items-center gap-2'>
+            {overviewQuery.data?.fromFallback && (
+              <Badge variant='outline' className='text-[11px]'>
+                兼容聚合视图
+              </Badge>
+            )}
+            <Button
+              size='sm'
+              variant='ghost'
+              onClick={() => void overviewQuery.refetch()}
+            >
+              <RefreshCw className='mr-1.5 size-3.5' />
+              刷新
+            </Button>
+          </div>
+        </div>
+
+        {viewMode === 'renewal' ? (
+          <RenewalUsersView
+            users={filteredUsers}
+            onOpenManagePackages={(u) => setPkgManageUser(u)}
+          />
+        ) : (
+          <Card>
+            <CardHeader className='pb-3'>
+              <CardTitle>账号列表 ({filteredUsers.length})</CardTitle>
+              <CardDescription>
+                点击「套餐 / 已用流量」「比例」「到期时间」「实时网速」表头可升降序排列。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className='p-0'>
+              <UsersOverviewTable
+                users={filteredUsers}
+                currentUsername={profile?.username}
+                statusPending={statusMutation.isPending}
+                onToggleStatus={(username, is_active) =>
+                  statusMutation.mutate({ username, is_active })
+                }
+                onRenderSubFetch={(user) => (
+                  <SubscriptionFetchControl
+                    user={user}
+                    pending={subscriptionFetchMutation.isPending}
+                    onChange={(payload) => subscriptionFetchMutation.mutate(payload)}
+                  />
+                )}
+                onRenderCustomCode={(user) => {
+                  const code = user.custom_user_short_code || ''
+                  return (
+                    <Popover
+                      open={customCodeEditUser === user.username}
+                      onOpenChange={(open) => {
+                        if (open) {
+                          setCustomCodeEditUser(user.username)
+                          setCustomCodeInput(code)
+                        } else {
+                          setCustomCodeEditUser(null)
+                        }
+                      }}
+                    >
+                      <PopoverTrigger asChild>
+                        <Button variant='ghost' size='sm' className='h-7 px-2 font-mono text-xs'>
+                          {code ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span>{code.length > 6 ? `${code.slice(0, 6)}…` : code}</span>
+                              </TooltipTrigger>
+                              {code.length > 6 && <TooltipContent>{code}</TooltipContent>}
+                            </Tooltip>
+                          ) : (
+                            <span className='text-muted-foreground'>设置</span>
+                          )}
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent className='w-64 p-3' align='start'>
+                        <div className='space-y-2'>
+                          <Label className='text-xs'>自定义用户短链</Label>
+                          <Input
+                            value={customCodeInput}
+                            onChange={(e) =>
+                              setCustomCodeInput(e.target.value.replace(/[^a-zA-Z0-9]/g, ''))
+                            }
+                            placeholder='仅字母数字，留空清除'
+                            className='h-8 font-mono text-xs'
+                          />
+                          <div className='flex gap-2'>
+                            <Button
+                              size='sm'
+                              className='h-7 flex-1 text-xs'
+                              disabled={customCodeMutation.isPending}
+                              onClick={() =>
+                                customCodeMutation.mutate({
+                                  username: user.username,
+                                  custom_short_code: customCodeInput,
+                                })
+                              }
+                            >
+                              保存
+                            </Button>
+                            {code && (
                               <Button
                                 size='sm'
-                                className='h-7 flex-1 text-xs'
+                                variant='outline'
+                                className='h-7 text-xs'
                                 disabled={customCodeMutation.isPending}
-                                onClick={() => customCodeMutation.mutate({ username: user.username, custom_short_code: customCodeInput })}
+                                onClick={() =>
+                                  customCodeMutation.mutate({
+                                    username: user.username,
+                                    custom_short_code: '',
+                                  })
+                                }
                               >
-                                保存
+                                清除
                               </Button>
-                              {code && (
-                                <Button
-                                  size='sm'
-                                  variant='outline'
-                                  className='h-7 text-xs'
-                                  disabled={customCodeMutation.isPending}
-                                  onClick={() => customCodeMutation.mutate({ username: user.username, custom_short_code: '' })}
-                                >
-                                  清除
-                                </Button>
-                              )}
-                            </div>
+                            )}
                           </div>
-                        </PopoverContent>
-                      </Popover>
-                    )
-                  },
-                  width: '140px'
-                },
-                {
-                  header: '角色',
-                  cell: (user) => {
-                    const isAdminRow = user.role === 'admin'
-                    return <span className='text-sm font-medium'>{isAdminRow ? '管理员' : '普通用户'}</span>
-                  },
-                  headerClassName: 'text-center',
-                  cellClassName: 'text-center',
-                  width: '100px'
-                },
-                {
-                  header: '状态',
-                  cell: (user) => {
-                    const isSelf = user.username === profile?.username
-                    const isAdminRow = user.role === 'admin'
-                    return (
-                      <Switch
-                        checked={user.is_active}
-                        disabled={statusMutation.isPending || isSelf || isAdminRow}
-                        onCheckedChange={(checked) =>
-                          statusMutation.mutate({
-                            username: user.username,
-                            is_active: checked,
-                          })
-                        }
-                      />
-                    )
-                  },
-                  headerClassName: 'text-center',
-                  cellClassName: 'text-center',
-                  width: '100px'
-                },
-                {
-                  header: '订阅获取',
-                  cell: (user) => (
-                    <SubscriptionFetchControl
-                      user={user}
-                      pending={subscriptionFetchMutation.isPending}
-                      onChange={(payload) => subscriptionFetchMutation.mutate(payload)}
-                    />
-                  ),
-                  width: '180px'
-                },
-                {
-                  header: '操作',
-                  cell: (user) => {
-                    const isAdminRow = user.role === 'admin'
-                    return isAdminRow ? (
-                      <span className='text-sm text-muted-foreground'>—</span>
-                    ) : (
-                      <div className='flex items-center justify-end gap-2'>
-                        <Button
-                          size='sm'
-                          variant='outline'
-                          disabled={resetMutation.isPending}
-                          onClick={() =>
-                            setResetState({
-                              username: user.username,
-                              password: generatePassword(),
-                            })
-                          }
-                        >
-                          重置密码
-                        </Button>
-                        <Button
-                          size='sm'
-                          variant='outline'
-                          onClick={() =>
-                            setSubscriptionManageState({
-                              username: user.username,
-                              selectedIds: [],
-                              initialized: false,
-                            })
-                          }
-                        >
-                          管理订阅
-                        </Button>
-                        <Button
-                          size='sm'
-                          variant='destructive'
-                          disabled={deleteMutation.isPending}
-                          onClick={() => setDeleteUsername(user.username)}
-                        >
-                          删除
-                        </Button>
-                      </div>
-                    )
-                  },
-                  headerClassName: 'text-right',
-                  cellClassName: 'text-right',
-                  width: '360px'
-                }
-              ] as DataTableColumn<UserRow>[]}
-
-              mobileCard={{
-                header: (user) => {
-                  const isAdminRow = user.role === 'admin'
-                  return (
-                    <div>
-                      <div className='flex items-center justify-between mb-1'>
-                        <div className='font-medium text-sm'>{user.username}</div>
-                        <Badge variant={isAdminRow ? 'default' : 'secondary'} className='text-xs'>
-                          {isAdminRow ? '管理员' : '普通用户'}
-                        </Badge>
-                      </div>
-                      {user.nickname && (
-                        <div className='text-xs text-muted-foreground line-clamp-1'>{user.nickname}</div>
-                      )}
-                    </div>
-                  )
-                },
-                fields: [
-                  {
-                    label: '邮箱',
-                    value: (user) => <span className='break-all'>{user.email || '—'}</span>
-                  },
-                  {
-                    label: '备注',
-                    value: (user) => (
-                      <div className='flex items-center gap-2'>
-                        <span className='truncate'>{user.remark || '—'}</span>
-                        <Button
-                          variant='ghost'
-                          size='icon'
-                          className='h-6 w-6 shrink-0'
-                          onClick={() => setRemarkEditState({ username: user.username, remark: user.remark || '' })}
-                        >
-                          <Pencil className='h-3 w-3' />
-                        </Button>
-                      </div>
-                    )
-                  },
-                  {
-                    label: '状态',
-                    value: (user) => {
-                      const isSelf = user.username === profile?.username
-                      const isAdminRow = user.role === 'admin'
-                      return (
-                        <div className='flex items-center gap-2'>
-                          <Switch
-                            checked={user.is_active}
-                            disabled={statusMutation.isPending || isSelf || isAdminRow}
-                            onCheckedChange={(checked) =>
-                              statusMutation.mutate({
-                                username: user.username,
-                                is_active: checked,
-                              })
-                            }
-                          />
-                          <span>{user.is_active ? '启用' : '禁用'}</span>
                         </div>
-                      )
-                    }
-                  },
-                  {
-                    label: '订阅获取',
-                    value: (user) => (
-                      <SubscriptionFetchControl
-                        user={user}
-                        pending={subscriptionFetchMutation.isPending}
-                        onChange={(payload) => subscriptionFetchMutation.mutate(payload)}
-                      />
-                    )
-                  }
-                ],
-                actions: (user) => {
-                  const isAdminRow = user.role === 'admin'
-                  return isAdminRow ? null : (
-                    <>
-                      <Button
-                        variant='outline'
-                        size='sm'
-                        className='flex-1'
-                        disabled={resetMutation.isPending}
-                        onClick={() =>
-                          setResetState({
-                            username: user.username,
-                            password: generatePassword(),
-                          })
-                        }
-                      >
-                        重置密码
-                      </Button>
-                      <Button
-                        variant='outline'
-                        size='sm'
-                        className='flex-1'
-                        onClick={() =>
-                          setSubscriptionManageState({
-                            username: user.username,
-                            selectedIds: [],
-                            initialized: false,
-                          })
-                        }
-                      >
-                        管理订阅
-                      </Button>
-                      <Button
-                        variant='destructive'
-                        size='sm'
-                        className='flex-1'
-                        disabled={deleteMutation.isPending}
-                        onClick={() => setDeleteUsername(user.username)}
-                      >
-                        删除
-                      </Button>
-                    </>
+                      </PopoverContent>
+                    </Popover>
                   )
+                }}
+                onManagePackages={(u) => setPkgManageUser(u)}
+                onManageOverrides={(u) => setOverrideUser(u)}
+                onResetCredentials={(u) => resetCredentialsMutation.mutate(u)}
+                onCopySubLinks={(u) => setSubLinksUser(u)}
+                onManageStaticSubs={(username) =>
+                  setSubscriptionManageState({
+                    username,
+                    selectedIds: [],
+                    initialized: false,
+                  })
                 }
-              }}
-            />
-          </CardContent>
-        </Card>
+                onEditRemark={(username, remark) =>
+                  setRemarkEditState({ username, remark })
+                }
+                onResetPassword={(username) =>
+                  setResetState({
+                    username,
+                    password: generatePassword(),
+                  })
+                }
+                onDeleteUser={(u) => setDeleteUsername(u)}
+              />
+            </CardContent>
+          </Card>
+        )}
       </main>
 
+      {/* Phase 3 Modals */}
+      <UserPackagesDialog
+        open={Boolean(pkgManageUser)}
+        onOpenChange={(open) => {
+          if (!open) setPkgManageUser(null)
+        }}
+        username={pkgManageUser}
+      />
+      <UserOverrideDialog
+        open={Boolean(overrideUser)}
+        onOpenChange={(open) => {
+          if (!open) setOverrideUser(null)
+        }}
+        username={overrideUser}
+      />
+      <UserSubLinksDialog
+        open={Boolean(subLinksUser)}
+        onOpenChange={(open) => {
+          if (!open) setSubLinksUser(null)
+        }}
+        user={subLinksUser}
+      />
+
+      {/* Create User Dialog (with initial package binding!) */}
       <Dialog open={createOpen} onOpenChange={(open) => setCreateOpen(open)}>
-        <DialogContent className='sm:max-w-lg max-h-[90vh] overflow-y-auto'>
+        <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-lg'>
           <DialogHeader>
             <DialogTitle>新增用户</DialogTitle>
           </DialogHeader>
           <div className='space-y-4'>
-            <div className='space-y-2'>
-              <Label htmlFor='create-username'>用户名</Label>
-              <Input
-                id='create-username'
-                value={createState.username}
-                autoComplete='off'
-                onChange={(event) =>
-                  setCreateState((prev) => {
-                    const value = event.target.value
-                    const shouldSyncNickname = prev.nickname === '' || prev.nickname === prev.username
-                    return {
-                      ...prev,
-                      username: value,
-                      nickname: shouldSyncNickname ? value : prev.nickname,
-                    }
-                  })
-                }
-              />
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <div className='space-y-1.5'>
+                <Label htmlFor='create-username'>用户名 *</Label>
+                <Input
+                  id='create-username'
+                  value={createState.username}
+                  autoComplete='off'
+                  onChange={(event) =>
+                    setCreateState((prev) => {
+                      const value = event.target.value
+                      const shouldSyncNickname =
+                        prev.nickname === '' || prev.nickname === prev.username
+                      return {
+                        ...prev,
+                        username: value,
+                        nickname: shouldSyncNickname ? value : prev.nickname,
+                      }
+                    })
+                  }
+                />
+              </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='create-nickname'>昵称</Label>
+                <Input
+                  id='create-nickname'
+                  value={createState.nickname}
+                  autoComplete='off'
+                  onChange={(event) =>
+                    setCreateState((prev) => ({ ...prev, nickname: event.target.value }))
+                  }
+                />
+              </div>
             </div>
-            <div className='space-y-2'>
+            <div className='space-y-1.5'>
               <Label htmlFor='create-email'>邮箱</Label>
               <Input
                 id='create-email'
@@ -814,18 +858,7 @@ function UsersPage() {
                 }
               />
             </div>
-            <div className='space-y-2'>
-              <Label htmlFor='create-nickname'>昵称</Label>
-              <Input
-                id='create-nickname'
-                value={createState.nickname}
-                autoComplete='off'
-                onChange={(event) =>
-                  setCreateState((prev) => ({ ...prev, nickname: event.target.value }))
-                }
-              />
-            </div>
-            <div className='space-y-2'>
+            <div className='space-y-1.5'>
               <Label htmlFor='create-password'>初始密码</Label>
               <Input
                 id='create-password'
@@ -835,9 +868,9 @@ function UsersPage() {
                   setCreateState((prev) => ({ ...prev, password: event.target.value }))
                 }
               />
-              <p className='text-xs text-muted-foreground'>默认生成随机密码，可在创建前自行调整。</p>
+              <p className='text-muted-foreground text-xs'>默认生成随机密码，可在创建前调整。</p>
             </div>
-            <div className='space-y-2'>
+            <div className='space-y-1.5'>
               <Label htmlFor='create-remark'>备注（可选）</Label>
               <Input
                 id='create-remark'
@@ -849,14 +882,56 @@ function UsersPage() {
                 }
               />
             </div>
-            <div className='space-y-3'>
-              <Label>分配订阅（可选）</Label>
+
+            {/* Direct initial package binding */}
+            <div className='bg-muted/30 grid gap-3 rounded-md border p-3 sm:grid-cols-3'>
+              <div className='space-y-1.5 sm:col-span-2'>
+                <Label>初始绑定套餐（可选）</Label>
+                <Select
+                  value={createState.initialPackageId}
+                  onValueChange={(v) =>
+                    setCreateState((prev) => ({ ...prev, initialPackageId: v }))
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder='不绑定套餐' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='none'>暂不绑定套餐</SelectItem>
+                    {(packagesQuery.data ?? []).map((p) => (
+                      <SelectItem key={p.id} value={String(p.id)}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='create-pkg-days'>有效天数</Label>
+                <Input
+                  id='create-pkg-days'
+                  type='number'
+                  min={0}
+                  disabled={createState.initialPackageId === 'none'}
+                  value={createState.initialPackageDays}
+                  onChange={(e) =>
+                    setCreateState((prev) => ({
+                      ...prev,
+                      initialPackageDays: e.target.value,
+                    }))
+                  }
+                />
+              </div>
+            </div>
+
+            <div className='space-y-2'>
+              <Label>分配静态订阅（可选）</Label>
               {subscriptionsQuery.isLoading ? (
-                <div className='text-sm text-muted-foreground'>加载订阅列表...</div>
+                <div className='text-muted-foreground text-sm'>加载订阅列表...</div>
               ) : subscriptionsQuery.data && subscriptionsQuery.data.length > 0 ? (
-                <div className='space-y-2 max-h-60 overflow-y-auto border rounded-md p-3'>
+                <div className='max-h-48 space-y-2 overflow-y-auto rounded-md border p-3'>
                   {subscriptionsQuery.data.map((sub) => (
-                    <div key={sub.id} className='flex items-start space-x-3 py-2'>
+                    <div key={sub.id} className='flex items-start space-x-3 py-1'>
                       <Checkbox
                         id={`create-sub-${sub.id}`}
                         checked={createState.subscriptionIds.includes(sub.id)}
@@ -869,22 +944,22 @@ function UsersPage() {
                           })
                         }}
                       />
-                      <div className='grid gap-1.5 leading-none flex-1'>
+                      <div className='grid flex-1 gap-1 leading-none'>
                         <label
                           htmlFor={`create-sub-${sub.id}`}
-                          className='text-sm font-medium leading-none cursor-pointer'
+                          className='cursor-pointer text-sm font-medium leading-none'
                         >
                           {sub.name}
                         </label>
                         {sub.description && (
-                          <p className='text-sm text-muted-foreground'>{sub.description}</p>
+                          <p className='text-muted-foreground text-xs'>{sub.description}</p>
                         )}
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className='text-sm text-muted-foreground'>暂无可用订阅</div>
+                <div className='text-muted-foreground text-sm'>暂无可用静态订阅</div>
               )}
             </div>
           </div>
@@ -905,6 +980,7 @@ function UsersPage() {
         </DialogContent>
       </Dialog>
 
+      {/* Reset Password Dialog */}
       <Dialog open={Boolean(resetState)} onOpenChange={(open) => (open ? null : setResetState(null))}>
         <DialogContent className='sm:max-w-md'>
           <DialogHeader>
@@ -923,16 +999,10 @@ function UsersPage() {
                 value={resetState?.password ?? ''}
                 onChange={(event) =>
                   setResetState((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          password: event.target.value,
-                        }
-                      : prev
+                    prev ? { ...prev, password: event.target.value } : prev
                   )
                 }
               />
-              <p className='text-xs text-muted-foreground'>默认生成随机密码，可自行修改后确认。</p>
             </div>
           </div>
           <DialogFooter className='gap-2'>
@@ -952,26 +1022,16 @@ function UsersPage() {
         </DialogContent>
       </Dialog>
 
+      {/* Manage Static Subscriptions Dialog */}
       <Dialog
         open={Boolean(subscriptionManageState)}
         onOpenChange={(open) => {
-          if (!open) {
-            setSubscriptionManageState(null)
-          } else if (subscriptionManageState && userSubscriptionsQuery.data) {
-            setSubscriptionManageState((prev) => {
-              if (!prev) return prev
-              return {
-                ...prev,
-                selectedIds: userSubscriptionsQuery.data?.subscription_ids ?? [],
-                initialized: true,
-              }
-            })
-          }
+          if (!open) setSubscriptionManageState(null)
         }}
       >
         <DialogContent className='sm:max-w-lg'>
           <DialogHeader>
-            <DialogTitle>管理订阅</DialogTitle>
+            <DialogTitle>管理静态订阅</DialogTitle>
           </DialogHeader>
           <div className='space-y-4'>
             <div className='space-y-2'>
@@ -981,46 +1041,39 @@ function UsersPage() {
             <div className='space-y-3'>
               <Label>可用订阅</Label>
               {subscriptionsQuery.isLoading ? (
-                <div className='text-sm text-muted-foreground'>加载订阅列表...</div>
+                <div className='text-muted-foreground text-sm'>加载订阅列表...</div>
               ) : subscriptionsQuery.data && subscriptionsQuery.data.length > 0 ? (
-                <div className='space-y-2 max-h-80 overflow-y-auto border rounded-md p-3'>
+                <div className='max-h-80 space-y-2 overflow-y-auto rounded-md border p-3'>
                   {subscriptionsQuery.data.map((sub) => {
-                    const isChecked = subscriptionManageState?.selectedIds.includes(sub.id) ?? false
+                    const isChecked =
+                      subscriptionManageState?.selectedIds.includes(sub.id) ?? false
                     return (
                       <div
                         key={sub.id}
                         role='checkbox'
                         tabIndex={0}
                         aria-checked={isChecked}
-                        aria-labelledby={`sub-${sub.id}-label`}
-                        className='flex cursor-pointer items-start space-x-3 rounded-md px-3 py-2 transition hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background'
+                        className='hover:bg-muted flex cursor-pointer items-start space-x-3 rounded-md px-3 py-2 transition'
                         onClick={() => toggleSubscriptionSelection(sub.id)}
-                        onKeyDown={(event) => {
-                          if (event.target !== event.currentTarget) {
-                            return
-                          }
-                          if (event.key === ' ' || event.key === 'Enter') {
-                            event.preventDefault()
-                            toggleSubscriptionSelection(sub.id)
-                          }
-                        }}
                       >
                         <div onClick={(event) => event.stopPropagation()} className='pt-0.5'>
                           <Checkbox
                             id={`sub-${sub.id}`}
                             checked={isChecked}
-                            onCheckedChange={(checked) => toggleSubscriptionSelection(sub.id, checked === true)}
+                            onCheckedChange={(checked) =>
+                              toggleSubscriptionSelection(sub.id, checked === true)
+                            }
                           />
                         </div>
-                        <div className='grid gap-1.5 leading-none flex-1'>
+                        <div className='grid flex-1 gap-1 leading-none'>
                           <label
-                            id={`sub-${sub.id}-label`}
-                            className='text-sm font-medium leading-none cursor-pointer'
+                            htmlFor={`sub-${sub.id}`}
+                            className='cursor-pointer text-sm font-medium leading-none'
                           >
                             {sub.name}
                           </label>
                           {sub.description && (
-                            <p className='text-sm text-muted-foreground'>{sub.description}</p>
+                            <p className='text-muted-foreground text-xs'>{sub.description}</p>
                           )}
                         </div>
                       </div>
@@ -1028,13 +1081,17 @@ function UsersPage() {
                   })}
                 </div>
               ) : (
-                <div className='text-sm text-muted-foreground'>暂无可用订阅</div>
+                <div className='text-muted-foreground text-sm'>暂无可用订阅</div>
               )}
             </div>
           </div>
           <DialogFooter className='gap-2'>
             <DialogClose asChild>
-              <Button type='button' variant='outline' disabled={updateSubscriptionsMutation.isPending}>
+              <Button
+                type='button'
+                variant='outline'
+                disabled={updateSubscriptionsMutation.isPending}
+              >
                 取消
               </Button>
             </DialogClose>
@@ -1056,23 +1113,20 @@ function UsersPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(deleteUsername)} onOpenChange={(open) => !open && setDeleteUsername(null)}>
+      {/* Delete User Dialog */}
+      <Dialog
+        open={Boolean(deleteUsername)}
+        onOpenChange={(open) => !open && setDeleteUsername(null)}
+      >
         <DialogContent className='sm:max-w-md'>
           <DialogHeader>
             <DialogTitle>确认删除用户</DialogTitle>
           </DialogHeader>
           <div className='space-y-4'>
-            <p className='text-sm text-muted-foreground'>
-              确定要删除用户 <strong>{deleteUsername}</strong> 吗？此操作将删除该用户的所有数据，包括：
+            <p className='text-muted-foreground text-sm'>
+              确定要删除用户 <strong>{deleteUsername}</strong> 吗？此操作将删除该用户的所有数据，包括账号信息、订阅绑定、套餐实例、节点及用户设置。
             </p>
-            <ul className='list-disc list-inside text-sm text-muted-foreground space-y-1'>
-              <li>用户账号信息</li>
-              <li>订阅绑定关系</li>
-              <li>保存的节点</li>
-              <li>外部订阅</li>
-              <li>用户设置</li>
-            </ul>
-            <p className='text-sm text-destructive font-medium'>此操作不可撤销！</p>
+            <p className='text-destructive text-sm font-medium'>此操作不可撤销！</p>
           </div>
           <DialogFooter className='gap-2'>
             <DialogClose asChild>
@@ -1092,7 +1146,11 @@ function UsersPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(remarkEditState)} onOpenChange={(open) => !open && setRemarkEditState(null)}>
+      {/* Edit Remark Dialog */}
+      <Dialog
+        open={Boolean(remarkEditState)}
+        onOpenChange={(open) => !open && setRemarkEditState(null)}
+      >
         <DialogContent className='sm:max-w-md'>
           <DialogHeader>
             <DialogTitle>编辑备注</DialogTitle>
