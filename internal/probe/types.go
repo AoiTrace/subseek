@@ -52,6 +52,7 @@ const (
 	DefaultPingRetention       = 14 * 24 * time.Hour
 	DefaultEventRetention      = 30 * 24 * time.Hour
 	DefaultWSPushInterval      = 5 * time.Second
+	DefaultMaxWSClients        = 256
 )
 
 // UnlockItemSpec defines one canonical entry in the 24-item media/AI/exchange unlock catalog.
@@ -234,6 +235,7 @@ type Deps struct {
 	PingRetention   time.Duration
 	EventRetention  time.Duration
 	WSPushInterval  time.Duration
+	MaxWSClients    int
 	WSCheckOrigin   func(r *http.Request) bool
 }
 

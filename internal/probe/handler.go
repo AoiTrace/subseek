@@ -89,6 +89,13 @@ func (s *Service) handlePublicServers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func seriesWindowFromQuery(r *http.Request) string {
+	if w := strings.TrimSpace(r.URL.Query().Get("window")); w != "" {
+		return w
+	}
+	return strings.TrimSpace(r.URL.Query().Get("range"))
+}
+
 func (s *Service) handlePublicSeries(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authorizePublic(w, r, false); !ok {
 		return
@@ -98,8 +105,7 @@ func (s *Service) handlePublicSeries(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "valid server_id is required")
 		return
 	}
-	window := r.URL.Query().Get("window")
-	series, err := s.GetSeries(r.Context(), serverID, window)
+	series, err := s.GetSeries(r.Context(), serverID, seriesWindowFromQuery(r))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -110,6 +116,10 @@ func (s *Service) handlePublicSeries(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	subproto, ok := s.authorizePublic(w, r, true)
 	if !ok {
+		return
+	}
+	if !s.wsHub.reserve() {
+		writeJSONError(w, http.StatusServiceUnavailable, "probe websocket connection limit reached")
 		return
 	}
 
@@ -129,6 +139,7 @@ func (s *Service) handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn, err := upgrader.Upgrade(w, r, respHeader)
 	if err != nil {
+		s.wsHub.releaseReservation()
 		return
 	}
 
@@ -138,7 +149,11 @@ func (s *Service) handlePublicWS(w http.ResponseWriter, r *http.Request) {
 		return conn.SetReadDeadline(time.Now().Add(65 * time.Second))
 	})
 
-	client := s.wsHub.add(conn)
+	client := s.wsHub.attachReserved(conn)
+	if client == nil {
+		_ = conn.Close()
+		return
+	}
 	defer s.wsHub.remove(client)
 
 	for {
@@ -216,7 +231,7 @@ func (s *Service) handleAdminSeries(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "valid server_id is required")
 		return
 	}
-	series, err := s.GetSeries(r.Context(), serverID, r.URL.Query().Get("window"))
+	series, err := s.GetSeries(r.Context(), serverID, seriesWindowFromQuery(r))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

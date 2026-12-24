@@ -564,15 +564,28 @@ func (s *Store) UpsertMediaUnlocks(ctx context.Context, serverID int64, items []
 			cat = CategoryStreaming
 		}
 		status := strings.ToLower(strings.TrimSpace(it.Status))
+		detail := strings.TrimSpace(it.Detail)
 		switch status {
 		case UnlockYes, UnlockNo, UnlockPartial, UnlockUnknown:
+		case "org_only":
+			status = UnlockPartial
+			if detail == "" {
+				detail = "Originals Only"
+			}
+		case "idc":
+			status = UnlockNo
+			if detail == "" {
+				detail = "IDC IP Restricted"
+			}
+		case "error":
+			status = UnlockUnknown
 		default:
 			status = UnlockUnknown
 		}
 		region := normalizeRegionCode(it.Region)
 		if _, err := stmt.ExecContext(
 			ctx, serverID, id, name, cat, status, region,
-			it.LatencyMs, strings.TrimSpace(it.Detail), ts,
+			it.LatencyMs, detail, ts,
 		); err != nil {
 			return err
 		}

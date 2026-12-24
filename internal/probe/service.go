@@ -77,6 +77,10 @@ func NewService(deps Deps) *Service {
 	if wsInterval <= 0 {
 		wsInterval = DefaultWSPushInterval
 	}
+	maxWSClients := deps.MaxWSClients
+	if maxWSClients <= 0 {
+		maxWSClients = DefaultMaxWSClients
+	}
 
 	svc := &Service{
 		store:           store,
@@ -92,7 +96,7 @@ func NewService(deps Deps) *Service {
 		wsCheckOrigin:   deps.WSCheckOrigin,
 		baseCtx:         context.Background(),
 	}
-	svc.wsHub = newWSHub(wsInterval, svc.buildWSPayload)
+	svc.wsHub = newWSHub(wsInterval, maxWSClients, svc.buildWSPayload)
 	return svc
 }
 
@@ -793,23 +797,30 @@ func (c *wsClient) close() {
 }
 
 type wsHub struct {
-	interval time.Duration
-	snapshot func(ctx context.Context) ([]byte, error)
+	interval   time.Duration
+	maxClients int
+	snapshot   func(ctx context.Context) ([]byte, error)
 
 	mu          sync.Mutex
 	clients     map[*wsClient]struct{}
+	reserved    int
+	closed      bool
 	loopRunning bool
 	loopCancel  context.CancelFunc
 	loopWG      sync.WaitGroup
 	dirtyCh     chan struct{}
 }
 
-func newWSHub(interval time.Duration, snapshot func(ctx context.Context) ([]byte, error)) *wsHub {
+func newWSHub(interval time.Duration, maxClients int, snapshot func(ctx context.Context) ([]byte, error)) *wsHub {
+	if maxClients <= 0 {
+		maxClients = DefaultMaxWSClients
+	}
 	return &wsHub{
-		interval: interval,
-		snapshot: snapshot,
-		clients:  make(map[*wsClient]struct{}),
-		dirtyCh:  make(chan struct{}, 1),
+		interval:   interval,
+		maxClients: maxClients,
+		snapshot:   snapshot,
+		clients:    make(map[*wsClient]struct{}),
+		dirtyCh:    make(chan struct{}, 1),
 	}
 }
 
@@ -819,7 +830,28 @@ func (h *wsHub) clientCount() int {
 	return len(h.clients)
 }
 
-func (h *wsHub) add(conn *websocket.Conn) *wsClient {
+// reserve claims a connection slot before HTTP->WebSocket upgrade so excess clients receive 503.
+func (h *wsHub) reserve() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || len(h.clients)+h.reserved >= h.maxClients {
+		return false
+	}
+	h.reserved++
+	return true
+}
+
+func (h *wsHub) releaseReservation() {
+	h.mu.Lock()
+	if h.reserved > 0 {
+		h.reserved--
+	}
+	h.mu.Unlock()
+}
+
+// attachReserved promotes a reserved slot into an active WebSocket client.
+// Returns nil if the hub was closed concurrently during upgrade (caller must close conn).
+func (h *wsHub) attachReserved(conn *websocket.Conn) *wsClient {
 	c := &wsClient{
 		conn: conn,
 		send: make(chan []byte, 8),
@@ -827,6 +859,13 @@ func (h *wsHub) add(conn *websocket.Conn) *wsClient {
 	}
 
 	h.mu.Lock()
+	if h.reserved > 0 {
+		h.reserved--
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
 	h.clients[c] = struct{}{}
 	shouldStart := !h.loopRunning
 	if shouldStart {
@@ -855,6 +894,13 @@ func (h *wsHub) add(conn *websocket.Conn) *wsClient {
 	return c
 }
 
+func (h *wsHub) add(conn *websocket.Conn) *wsClient {
+	if !h.reserve() {
+		return nil
+	}
+	return h.attachReserved(conn)
+}
+
 func (h *wsHub) remove(c *wsClient) {
 	c.close()
 	h.mu.Lock()
@@ -873,11 +919,13 @@ func (h *wsHub) remove(c *wsClient) {
 
 func (h *wsHub) closeAll() {
 	h.mu.Lock()
+	h.closed = true
 	clients := make([]*wsClient, 0, len(h.clients))
 	for c := range h.clients {
 		clients = append(clients, c)
 	}
 	h.clients = make(map[*wsClient]struct{})
+	h.reserved = 0
 	cancel := h.loopCancel
 	h.loopCancel = nil
 	h.loopRunning = false

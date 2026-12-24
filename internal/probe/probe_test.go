@@ -355,6 +355,21 @@ func TestPublicWSAndSeries(t *testing.T) {
 	if len(s7.Telemetry) != 2 {
 		t.Fatalf("expected 2 points in 7d window, got %d", len(s7.Telemetry))
 	}
+	// Verify ?range= query alias compatibility on both public and admin series endpoints.
+	rRangePub := env.doJSON("GET", "/api/public/probe-series?server_id=7&range=1h", "", rawTok, nil)
+	var sRangePub ProbeSeriesResponse
+	_ = json.NewDecoder(rRangePub.Body).Decode(&sRangePub)
+	_ = rRangePub.Body.Close()
+	if sRangePub.Window != "1h" || len(sRangePub.Telemetry) != 1 {
+		t.Fatalf("expected range=1h public alias to return 1 point, got %+v", sRangePub)
+	}
+	rRangeAdm := env.doJSON("GET", "/api/admin/probe-center/series?server_id=7&range=7d", env.adminTok, "", nil)
+	var sRangeAdm ProbeSeriesResponse
+	_ = json.NewDecoder(rRangeAdm.Body).Decode(&sRangeAdm)
+	_ = rRangeAdm.Body.Close()
+	if sRangeAdm.Window != "7d" || len(sRangeAdm.Telemetry) != 2 {
+		t.Fatalf("expected range=7d admin alias to return 2 points, got %+v", sRangeAdm)
+	}
 
 	// WebSocket via Sec-WebSocket-Protocol (Cloudflare Workers / Browser style).
 	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/public/probe-ws"
@@ -483,12 +498,23 @@ func TestPingAlerts24UnlocksAndPro7Insights(t *testing.T) {
 	}
 
 	// Re-ingest same alert inside cooldown -> deduplicated (0 new alerts).
-	// Also flip ChatGPT from yes -> no to verify unlock_drop detection.
+	// Also flip ChatGPT from yes -> no to verify unlock_drop detection,
+	// and verify cross-repo agent statuses: org_only -> partial, idc -> no, error -> unknown.
 	unlocksRun2 := make([]MediaUnlockResult, len(unlocksRun1))
 	copy(unlocksRun2, unlocksRun1)
 	for i := range unlocksRun2 {
-		if unlocksRun2[i].ID == "chatgpt" {
+		switch unlocksRun2[i].ID {
+		case "chatgpt":
 			unlocksRun2[i].Status = UnlockNo
+		case "disney_plus":
+			unlocksRun2[i].Status = "org_only"
+			unlocksRun2[i].Detail = ""
+		case "claude":
+			unlocksRun2[i].Status = "idc"
+			unlocksRun2[i].Detail = ""
+		case "sora":
+			unlocksRun2[i].Status = "error"
+			unlocksRun2[i].Detail = "timeout"
 		}
 	}
 	alerts2, _, err := env.svc.IngestNetcheckResult(ctx, 1, "HK-Entry", "agent:1", NetcheckResult{
@@ -503,6 +529,23 @@ func TestPingAlerts24UnlocksAndPro7Insights(t *testing.T) {
 	}
 	if alerts2 != 0 {
 		t.Fatalf("expected alert dedup inside cooldown (0 alerts), got %d", alerts2)
+	}
+	storedUnlocks, err := env.svc.store.ListMediaUnlocks(ctx, 1)
+	if err != nil {
+		t.Fatalf("list media unlocks: %v", err)
+	}
+	byID := make(map[string]MediaUnlockRecord, len(storedUnlocks))
+	for _, u := range storedUnlocks {
+		byID[u.ItemID] = u
+	}
+	if byID["disney_plus"].Status != UnlockPartial || byID["disney_plus"].Detail != "Originals Only" {
+		t.Fatalf("expected org_only -> partial/Originals Only, got %+v", byID["disney_plus"])
+	}
+	if byID["claude"].Status != UnlockNo || byID["claude"].Detail != "IDC IP Restricted" {
+		t.Fatalf("expected idc -> no/IDC IP Restricted, got %+v", byID["claude"])
+	}
+	if byID["sora"].Status != UnlockUnknown || byID["sora"].Detail != "timeout" {
+		t.Fatalf("expected error -> unknown/timeout, got %+v", byID["sora"])
 	}
 
 	// Acknowledge first alert via API.
@@ -549,8 +592,9 @@ func TestPingAlerts24UnlocksAndPro7Insights(t *testing.T) {
 	if ins.ReturnRouteMatrix.TierCounts["premium"] != 1 || ins.ReturnRouteMatrix.TierCounts["optimized"] != 1 || ins.ReturnRouteMatrix.TierCounts["standard"] != 1 {
 		t.Fatalf("unexpected return route tiers: %+v", ins.ReturnRouteMatrix.TierCounts)
 	}
-	// 5. Unlock insights: 23/24 on server 1, region_drift on netflix, unlock_drop on chatgpt.
-	if ins.UnlockInsights.TotalItems != 24 || ins.UnlockInsights.Servers[0].Unlocked != 23 {
+	// 5. Unlock insights: 20/24 fully unlocked on server 1 (chatgpt=no, disney_plus=partial, claude=no, sora=unknown),
+	//    region_drift on netflix, unlock_drop on chatgpt.
+	if ins.UnlockInsights.TotalItems != 24 || ins.UnlockInsights.Servers[0].Unlocked != 20 || ins.UnlockInsights.Servers[0].Partial != 1 {
 		t.Fatalf("unexpected unlock coverage: %+v", ins.UnlockInsights)
 	}
 	var hasDrift, hasDrop bool
@@ -687,5 +731,75 @@ func TestZeroIdleSchedulerLifecycle(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if after := runtime.NumGoroutine(); after > before+1 {
 		t.Fatalf("scheduler goroutine leaked (before=%d after=%d)", before, after)
+	}
+}
+
+func TestWSMaxClientsAndCloseRace(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := EnsureSchema(context.Background(), db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	svc := NewService(Deps{
+		DB:             db,
+		MaxWSClients:   2,
+		WSPushInterval: 50 * time.Millisecond,
+	})
+	rawTok, _, err := svc.RotateToken(context.Background())
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	userRepo := stubUserRepo{users: map[string]auth.User{"admin": {Username: "admin", Role: "admin"}}}
+	tokenStore := auth.NewTokenStore(time.Hour)
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, tokenStore, userRepo, svc)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/public/probe-ws"
+	hdr := http.Header{}
+	hdr.Set(HeaderProbeToken, rawTok)
+
+	c1, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	defer c1.Close()
+	c2, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	defer c2.Close()
+
+	// Third connection must be rejected with 503 Service Unavailable.
+	c3, resp, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err == nil {
+		_ = c3.Close()
+		t.Fatalf("expected 3rd ws connection to be rejected at MaxWSClients=2")
+	}
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected HTTP 503 at WS cap, got resp=%v err=%v", resp, err)
+	}
+
+	// Concurrent Stop() and reserve() attempts must not race or panic.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if svc.wsHub.reserve() {
+				svc.wsHub.releaseReservation()
+			}
+		}()
+	}
+	svc.Stop()
+	wg.Wait()
+	if svc.wsHub.reserve() {
+		t.Fatalf("expected reserve() to return false after Stop()")
 	}
 }

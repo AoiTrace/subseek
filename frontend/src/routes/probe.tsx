@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import {
   Activity,
   AlertTriangle,
@@ -26,7 +26,9 @@ import {
   getProbeInsights,
   getProbeOverview,
   runProbeNetcheck,
+  useProbeModeQuery,
 } from '@/features/probe/api'
+import { DisguiseProbeView } from '@/features/probe/disguise-probe-view'
 import { ExternalProbeTab } from '@/features/probe/external-probe-tab'
 import { ProbeGlobe } from '@/features/probe/probe-globe'
 import { ProbeInsights } from '@/features/probe/probe-insights'
@@ -36,26 +38,31 @@ import { ProbeUnlockMatrix } from '@/features/probe/probe-unlock-matrix'
 import { formatByteSize, formatSpeed, formatUptime } from '@/features/probe/types'
 
 export const Route = createFileRoute('/probe')({
-  beforeLoad: () => {
-    const token = useAuthStore.getState().auth.accessToken
-    if (!token) {
-      throw redirect({ to: '/' })
-    }
-  },
   component: ProbeCenterPage,
 })
 
 function ProbeCenterPage() {
   const { auth } = useAuthStore()
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [selectedServerId, setSelectedServerId] = useState<number | null>(null)
   const [activeTab, setActiveTab] = useState('overview')
 
+  const isAuthenticated = Boolean(auth.accessToken)
+  const { data: probeMode, isLoading: probeModeLoading } = useProbeModeQuery()
+
+  useEffect(() => {
+    if (isAuthenticated || probeModeLoading) return
+    if (!(probeMode?.enabled && probeMode?.disguise_mode)) {
+      void navigate({ to: '/login', replace: true })
+    }
+  }, [isAuthenticated, probeModeLoading, probeMode, navigate])
+
   const { data: profile, isLoading: profileLoading } = useQuery({
     queryKey: ['profile'],
     queryFn: profileQueryFn,
-    enabled: Boolean(auth.accessToken),
+    enabled: isAuthenticated,
     staleTime: 5 * 60 * 1000,
   })
   const isAdmin = Boolean(profile?.is_admin)
@@ -67,7 +74,7 @@ function ProbeCenterPage() {
   } = useQuery({
     queryKey: ['probe-center-overview'],
     queryFn: getProbeOverview,
-    enabled: Boolean(auth.accessToken && isAdmin),
+    enabled: Boolean(isAuthenticated && isAdmin),
     refetchInterval: 20_000,
   })
 
@@ -78,7 +85,7 @@ function ProbeCenterPage() {
   } = useQuery({
     queryKey: ['probe-center-insights'],
     queryFn: getProbeInsights,
-    enabled: Boolean(auth.accessToken && isAdmin),
+    enabled: Boolean(isAuthenticated && isAdmin),
     refetchInterval: 30_000,
   })
 
@@ -109,6 +116,35 @@ function ProbeCenterPage() {
       queryClient.invalidateQueries({ queryKey: ['probe-center-overview'] })
     },
   })
+
+  if (!isAuthenticated) {
+    if (probeModeLoading) {
+      return (
+        <div className='bg-background min-h-svh'>
+          <main className='mx-auto w-full max-w-7xl px-4 pt-24 pb-10 sm:px-6'>
+            <Card className='border-dashed shadow-none'>
+              <CardHeader>
+                <CardTitle>加载中…</CardTitle>
+                <CardDescription>正在检查探针门户状态。</CardDescription>
+              </CardHeader>
+            </Card>
+          </main>
+        </div>
+      )
+    }
+    if (probeMode?.enabled && probeMode?.disguise_mode) {
+      return (
+        <DisguiseProbeView
+          title={probeMode.site_title || probeMode.title}
+          globeEnabled={probeMode.globe_enabled}
+          onUnlockLogin={() => {
+            void navigate({ to: '/login', search: { unlock: '1' } as any })
+          }}
+        />
+      )
+    }
+    return null
+  }
 
   if (profileLoading || (isAdmin && overviewLoading && !overview)) {
     return (
