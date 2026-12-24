@@ -39,6 +39,10 @@ import {
   InputOTPSlot,
 } from '@/components/ui/input-otp'
 import { Label } from '@/components/ui/label'
+import { APITokensCard } from '@/components/settings/api-tokens-card'
+import { DefaultTemplatesCard } from '@/components/settings/default-templates-card'
+import { IPWhitelistCard } from '@/components/settings/ip-whitelist-card'
+import { SubscriptionCredentialsCard } from '@/components/settings/subscription-credentials-card'
 
 type ProfileFormValues = {
   username: string
@@ -67,21 +71,12 @@ function SettingsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { auth } = useAuthStore()
+  const isAuthed = Boolean(auth.accessToken)
 
   const { data: profile, isLoading: loadingProfile } = useQuery({
     queryKey: ['profile'],
     queryFn: profileQueryFn,
-    enabled: Boolean(auth.accessToken),
-    staleTime: 5 * 60 * 1000,
-  })
-
-  const { data: tokenData, isLoading: loadingToken } = useQuery({
-    queryKey: ['user-token'],
-    queryFn: async () => {
-      const response = await api.get('/api/user/token')
-      return response.data as { token: string }
-    },
-    enabled: Boolean(auth.accessToken),
+    enabled: isAuthed,
     staleTime: 5 * 60 * 1000,
   })
 
@@ -126,44 +121,13 @@ function SettingsPage() {
     },
   })
 
-  const resetTokenMutation = useMutation({
-    mutationFn: async () => {
-      const response = await api.post('/api/user/token')
-      return response.data as { token: string }
-    },
-    onSuccess: (payload) => {
-      queryClient.setQueryData(['user-token'], payload)
-      toast.success('Token 已重置')
-    },
-    onError: (error) => {
-      handleServerError(error)
-      toast.error('重置 Token 失败')
-    },
-  })
-
-  const resetShortLinkMutation = useMutation({
-    mutationFn: async () => {
-      const response = await api.post('/api/user/short-link')
-      return response.data as { message: string }
-    },
-    onSuccess: () => {
-      // Invalidate subscriptions to refresh short URLs
-      queryClient.invalidateQueries({ queryKey: ['user-subscriptions'] })
-      toast.success('所有订阅的短链接已重置')
-    },
-    onError: (error) => {
-      handleServerError(error)
-      toast.error('重置短链接失败')
-    },
-  })
-
   const { data: shortCodeData } = useQuery({
     queryKey: ['user-custom-short-code'],
     queryFn: async () => {
       const response = await api.get('/api/user/custom-short-code')
       return response.data as { custom_short_code: string }
     },
-    enabled: Boolean(auth.accessToken),
+    enabled: isAuthed,
     staleTime: 5 * 60 * 1000,
   })
 
@@ -254,17 +218,21 @@ function SettingsPage() {
     ? profile.avatar_url.trim()
     : fallbackAvatar
   const avatarFallback = displayName.slice(0, 2) || '用户'
-  const tokenValue = tokenData?.token ?? ''
 
   return (
     <div className='bg-background min-h-svh'>
-      <main className='mx-auto w-full max-w-4xl px-4 py-8 pt-24 sm:px-6'>
-        <section className='space-y-2'>
+      <main className='mx-auto w-full max-w-6xl space-y-8 px-4 py-8 pt-24 pb-14 sm:px-6'>
+        <section className='space-y-1.5'>
           <h1 className='text-3xl font-semibold tracking-tight'>个人设置</h1>
+          <p className='text-muted-foreground text-sm'>
+            管理个人资料、登录安全（2FA / Passkey）、多客户端默认模板、订阅凭据、AI
+            Agent API 令牌与客户端动态 IP 白名单。
+          </p>
         </section>
 
-        <div className='mt-8 grid gap-6 lg:grid-cols-2'>
-          {/* 左侧：个人资料 */}
+        {/* 基础资料与登录安全 */}
+        <div className='grid gap-6 lg:grid-cols-2'>
+          {/* 左侧：个人资料 + 界面风格 + 自定义短码 + 默认模板 */}
           <div className='space-y-6'>
             <Card>
               <CardHeader>
@@ -415,9 +383,11 @@ function SettingsPage() {
                 </Button>
               </CardContent>
             </Card>
+
+            <DefaultTemplatesCard enabled={isAuthed} />
           </div>
 
-          {/* 右侧：修改密码和订阅Token */}
+          {/* 右侧：修改密码 + 两步验证 + Passkey */}
           <div className='space-y-6'>
             <Card>
               <CardHeader>
@@ -475,76 +445,16 @@ function SettingsPage() {
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader>
-                <CardTitle>订阅 Token</CardTitle>
-                <CardDescription>
-                  <p className='text-destructive mt-2 text-sm font-semibold'>
-                    token用于客户端订阅，发生泄露后重置token只会影响更新订阅，为防止盗用，还需要修改服务器各个节点的鉴权凭证。
-                  </p>
-                </CardDescription>
-              </CardHeader>
-              <CardContent className='space-y-4'>
-                <div className='bg-muted/40 rounded-md border p-3 font-mono text-xs break-all shadow-inner sm:text-sm'>
-                  {loadingToken ? '加载中…' : tokenValue || '尚未生成'}
-                </div>
-                <div className='flex flex-wrap gap-2'>
-                  <Button
-                    size='sm'
-                    variant='secondary'
-                    disabled={!tokenValue || resetTokenMutation.isPending}
-                    onClick={async () => {
-                      if (!tokenValue) return
-                      if (
-                        typeof navigator !== 'undefined' &&
-                        navigator.clipboard?.writeText
-                      ) {
-                        try {
-                          await navigator.clipboard.writeText(tokenValue)
-                          toast.success('Token 已复制')
-                          return
-                        } catch (error) {
-                          console.error('copy token failed', error)
-                        }
-                      }
-                      toast.error('复制失败(需要https)，请手动复制')
-                    }}
-                  >
-                    复制 Token
-                  </Button>
-                  <Button
-                    size='sm'
-                    variant='outline'
-                    disabled={resetTokenMutation.isPending}
-                    onClick={() => resetTokenMutation.mutate()}
-                  >
-                    {resetTokenMutation.isPending ? '重置中…' : '重置 Token'}
-                  </Button>
-                </div>
-
-                <div className='space-y-2 border-t pt-4'>
-                  <Label>订阅短链接</Label>
-                  <p className='text-muted-foreground text-xs'>
-                    重置所有订阅的短链接。短链接在订阅链接页面显示。
-                  </p>
-                  <Button
-                    size='sm'
-                    variant='outline'
-                    disabled={resetShortLinkMutation.isPending}
-                    onClick={() => resetShortLinkMutation.mutate()}
-                    className='w-full'
-                  >
-                    {resetShortLinkMutation.isPending
-                      ? '重置中…'
-                      : '重置所有订阅短链接'}
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-
             <TwoFactorCard />
             <PasskeyCard />
           </div>
+        </div>
+
+        {/* Phase 3 三大安全与接入板块 */}
+        <div className='space-y-6'>
+          <SubscriptionCredentialsCard enabled={isAuthed} />
+          <APITokensCard enabled={isAuthed} />
+          <IPWhitelistCard enabled={isAuthed} />
         </div>
       </main>
     </div>
@@ -887,8 +797,6 @@ function TwoFactorCard() {
   )
 }
 
-// passkey(WebAuthn)管理。与 2FA 并列而非取代:passkey 绑定当前域名,换域名后全部失效,
-// 密码 + 2FA 必须留着兜底。
 function PasskeyCard() {
   const queryClient = useQueryClient()
   const [newName, setNewName] = useState('')
@@ -907,7 +815,6 @@ function PasskeyCard() {
       toast.success('passkey 添加成功')
     },
     onError: (error) => {
-      // 用户在系统弹窗点了取消,不算错误。
       if (error instanceof Error && error.name === 'NotAllowedError') return
       handleServerError(error)
       toast.error('passkey 添加失败')
@@ -923,8 +830,6 @@ function PasskeyCard() {
     onError: handleServerError,
   })
 
-  // 非安全上下文(裸 IP / http)下浏览器没有 navigator.credentials,直接说明原因,
-  // 免得用户对着一个永远失败的按钮反复试。
   if (!passkeySupported()) {
     return (
       <Card>
@@ -932,7 +837,7 @@ function PasskeyCard() {
           <CardTitle>Passkey</CardTitle>
           <CardDescription>
             passkey 需要通过域名 + HTTPS 访问面板才能使用。当前是 IP 直连或
-            HTTP,浏览器不提供该能力。
+            HTTP，浏览器不提供该能力。
           </CardDescription>
         </CardHeader>
       </Card>
@@ -946,9 +851,8 @@ function PasskeyCard() {
       <CardHeader>
         <CardTitle>Passkey</CardTitle>
         <CardDescription>
-          用指纹、面容或设备 PIN 登录,不必再输密码。支持 iCloud 钥匙串、Google
-          密码管理器、Windows Hello、1Password 等 ——
-          它们都是同一个标准,无需分别设置。
+          用指纹、面容或设备 PIN 登录，不必再输密码。支持 iCloud 钥匙串、Google
+          密码管理器、Windows Hello、1Password 等。
         </CardDescription>
       </CardHeader>
       <CardContent className='space-y-4'>
