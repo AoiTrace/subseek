@@ -8,6 +8,9 @@ import (
 func TestExternalSubscriptionNamePrefixRoundTrip(t *testing.T) {
 	repo := newTestRepo(t)
 	ctx := context.Background()
+	if err := repo.CreateUser(ctx, "alice", "alice@example.com", "Alice", "hash", RoleUser, ""); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 
 	id, err := repo.CreateExternalSubscription(ctx, ExternalSubscription{
 		Username:              "alice",

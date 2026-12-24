@@ -21,7 +21,7 @@ func mkProbeNode(t *testing.T, repo *TrafficRepository, name, originalServer str
 
 // 待探测清单的筛选:勾选了 + 启用中。
 //
-// **不能**按 original_server 过滤。妙妙屋X 那边用 original_server=” 筛外部节点,
+// **不能**按 original_server 过滤。Subseek 早期衍生版本 那边用 original_server=” 筛外部节点,
 // 因为它那里存的是自建服务器名;本项目里这一列是「手动改地址前的旧地址备份」,
 // 照抄会把改过地址的节点莫名排除。这条用例专门钉住这个差异。
 func TestListProbeEnabledNodesFiltering(t *testing.T) {

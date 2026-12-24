@@ -28,7 +28,7 @@ type ProbeTargetNode struct {
 
 // ListProbeEnabledNodes 取所有勾选了探测的节点。
 //
-// 不按 original_server 过滤 —— 妙妙屋X 那边用 original_server=” 筛「外部节点」,
+// 不按 original_server 过滤 —— Subseek 早期衍生版本 那边用 original_server=” 筛「外部节点」,
 // 因为它那里该列存的是自建服务器名。**本项目里 original_server 语义完全不同**:
 // 它是「手动改节点服务器地址时备份的旧地址」(见 handler/nodes.go handleUpdateServer),
 // 照抄过来会把所有手动改过地址的节点莫名排除掉。

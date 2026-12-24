@@ -12,6 +12,9 @@ func TestListProxyProviderConfigsBySubscriptionScopedToOwner(t *testing.T) {
 	ctx := context.Background()
 
 	mk := func(user, name string) int64 {
+		if err := repo.CreateUser(ctx, user, user+"@example.com", user, "hash", RoleUser, ""); err != nil {
+			t.Fatalf("建用户 %s: %v", user, err)
+		}
 		subID, err := repo.CreateExternalSubscription(ctx, ExternalSubscription{
 			Username: user, Name: name, URL: "https://example.com/" + name,
 		})
