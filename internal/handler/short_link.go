@@ -45,50 +45,85 @@ func (h *shortLinkHandler) TryServe(w http.ResponseWriter, r *http.Request) bool
 
 	ctx := r.Context()
 
-	fileCodes, err := h.repo.GetAllFileShortCodes(ctx)
-	if err != nil || len(fileCodes) == 0 {
-		return false
-	}
-	userCodes, err := h.repo.GetAllUserShortCodes(ctx)
-	if err != nil || len(userCodes) == 0 {
-		return false
-	}
+	fileCodes, fErr := h.repo.GetAllFileShortCodes(ctx)
+	userCodes, uErr := h.repo.GetAllUserShortCodes(ctx)
 
-	// 因为自定义短链接没有分隔符, 此处使用模糊匹配
-	// TODO: 如果用户体验不佳改为缓存加hash匹配
+	// 1. 优先匹配原有 <fileCode><userCode> 复合短码（100% 兼容存量静态/模板短链）
 	var filename, username string
 	matched := false
-	for i := len(compositeCode) - 1; i >= 1; i-- {
-		fileCode := compositeCode[:i]
-		userCode := compositeCode[i:]
-		fn, fOk := fileCodes[fileCode]
-		un, uOk := userCodes[userCode]
-		if fOk && uOk {
-			filename = fn
-			username = un
-			matched = true
-			break
+	if fErr == nil && uErr == nil && len(fileCodes) > 0 && len(userCodes) > 0 {
+		for i := len(compositeCode) - 1; i >= 1; i-- {
+			fileCode := compositeCode[:i]
+			userCode := compositeCode[i:]
+			fn, fOk := fileCodes[fileCode]
+			un, uOk := userCodes[userCode]
+			if fOk && uOk {
+				filename = fn
+				username = un
+				matched = true
+				break
+			}
 		}
 	}
 
-	if !matched {
-		return false
+	if matched {
+		newURL := *r.URL
+		q := newURL.Query()
+		q.Set("filename", filename)
+		if clientType := r.URL.Query().Get("t"); clientType != "" {
+			q.Set("t", clientType)
+		}
+		newURL.RawQuery = q.Encode()
+
+		newCtx := auth.ContextWithUsername(ctx, username)
+		newRequest := r.Clone(newCtx)
+		newRequest.URL = &newURL
+		h.subscriptionHandler.ServeHTTP(w, newRequest)
+		return true
 	}
 
-	// 使用真实文件与用户token转发订阅请求
-	newURL := *r.URL
-	q := newURL.Query()
-	q.Set("filename", filename)
-	if clientType := r.URL.Query().Get("t"); clientType != "" {
-		q.Set("t", clientType)
-	}
-	newURL.RawQuery = q.Encode()
+	// 2. 匹配单套餐独立短码 user_packages.sub_short_code
+	if bSvc := h.subscriptionHandler.getBillingService(); bSvc != nil {
+		if up, err := bSvc.GetUserPackageByShortCode(ctx, compositeCode); err == nil && up.ID > 0 {
+			newURL := *r.URL
+			q := newURL.Query()
+			q.Set("pkg", compositeCode)
+			if clientType := r.URL.Query().Get("t"); clientType != "" {
+				q.Set("t", clientType)
+			}
+			newURL.RawQuery = q.Encode()
 
-	newCtx := auth.ContextWithUsername(ctx, username)
-	newRequest := r.Clone(newCtx)
-	newRequest.URL = &newURL
-	h.subscriptionHandler.ServeHTTP(w, newRequest)
-	return true
+			newCtx := auth.ContextWithUsername(ctx, up.Username)
+			newRequest := r.Clone(newCtx)
+			newRequest.URL = &newURL
+			h.subscriptionHandler.ServeHTTP(w, newRequest)
+			return true
+		}
+	}
+
+	// 3. 匹配用户直连短码 /<userShortCode>?t=...（仅当用户拥有 user_packages 时无需拼文件短码）
+	if uErr == nil && len(userCodes) > 0 {
+		if un, ok := userCodes[compositeCode]; ok && un != "" {
+			if bSvc := h.subscriptionHandler.getBillingService(); bSvc != nil {
+				if ups, err := bSvc.ListUserPackages(ctx, un); err == nil && len(ups) > 0 {
+					newURL := *r.URL
+					q := newURL.Query()
+					if clientType := r.URL.Query().Get("t"); clientType != "" {
+						q.Set("t", clientType)
+					}
+					newURL.RawQuery = q.Encode()
+
+					newCtx := auth.ContextWithUsername(ctx, un)
+					newRequest := r.Clone(newCtx)
+					newRequest.URL = &newURL
+					h.subscriptionHandler.ServeHTTP(w, newRequest)
+					return true
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 // ServeHTTP implements http.Handler for backward compatibility.

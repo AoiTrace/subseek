@@ -122,17 +122,37 @@ type APIToken struct {
 	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
 	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
 	LastUsedIP  string     `json:"last_used_ip,omitempty"`
-	CreatedBy   string     `json:"created_by"`
-	CreatedAt   time.Time  `json:"created_at"`
+	CreatedBy     string     `json:"created_by"`
+	OwnerUsername string     `json:"owner_username,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // CreateTokenRequest defines inputs to mint a new ssk_* scoped token.
 type CreateTokenRequest struct {
-	Name        string   `json:"name"`
-	Scopes      []string `json:"scopes"`
-	AllowedIPs  []string `json:"allowed_ips"`
-	ExpiryDays  int      `json:"expiry_days"`
-	CreatedBy   string   `json:"created_by"`
+	Name          string   `json:"name"`
+	Scopes        []string `json:"scopes"`
+	AllowedIPs    []string `json:"allowed_ips"`
+	ExpiryDays    int      `json:"expiry_days"`
+	CreatedBy     string   `json:"created_by"`
+	OwnerUsername string   `json:"owner_username,omitempty"`
+}
+
+// UserSafeReadOnlyScopes lists the only scopes a non-admin user may request for personal API tokens.
+var UserSafeReadOnlyScopes = []string{
+	ScopeMCPConnect,
+	ScopePackagesRead,
+	ScopeLedgerRead,
+	ScopeForwardRead,
+}
+
+// IsUserSafeScope returns true only for personal read-only scopes (never *:write or global admin scopes).
+func IsUserSafeScope(scope string) bool {
+	switch strings.TrimSpace(scope) {
+	case ScopeMCPConnect, ScopePackagesRead, ScopeLedgerRead, ScopeForwardRead:
+		return true
+	default:
+		return false
+	}
 }
 
 // CreateTokenResponse returns token metadata plus the raw ssk_* token exactly once.

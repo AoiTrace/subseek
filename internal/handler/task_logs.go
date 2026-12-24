@@ -9,8 +9,10 @@ import (
 
 // TaskLogHandler 提供定时任务运行记录查询，admin 专用。
 //
-//	GET /api/admin/tasks/runs?task=&status=&limit=&offset=  运行记录（后端分页）
-//	GET /api/admin/tasks/types                              任务类型清单（下拉筛选用）
+//	GET    /api/admin/tasks/runs?task=&status=&limit=&offset=  运行记录（后端分页）
+//	POST   /api/admin/tasks/runs/clear                         清理已完成（非 running）任务记录
+//	DELETE /api/admin/tasks/runs                               同上
+//	GET    /api/admin/tasks/types                              任务类型清单（下拉筛选用）
 type TaskLogHandler struct {
 	repo *storage.TrafficRepository
 }
@@ -42,15 +44,29 @@ var taskTypes = []taskType{
 }
 
 func (h *TaskLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/admin/tasks/")
 	switch path {
 	case "types":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		respondJSON(w, http.StatusOK, map[string]any{"types": taskTypes})
+	case "runs/clear":
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleClearCompleted(w, r)
 	case "runs":
+		if r.Method == http.MethodDelete {
+			h.handleClearCompleted(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		task := strings.TrimSpace(r.URL.Query().Get("task"))
 		status := strings.TrimSpace(r.URL.Query().Get("status"))
 		limit := atoiDefault(r.URL.Query().Get("limit"), 200)
@@ -67,4 +83,22 @@ func (h *TaskLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Not found", http.StatusNotFound)
 	}
+}
+
+func (h *TaskLogHandler) handleClearCompleted(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil || h.repo.DB() == nil {
+		respondJSON(w, http.StatusOK, map[string]any{"deleted": 0})
+		return
+	}
+	res, err := h.repo.DB().ExecContext(r.Context(), `DELETE FROM task_runs WHERE LOWER(COALESCE(status, '')) != 'running'`)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			respondJSON(w, http.StatusOK, map[string]any{"deleted": 0})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	deleted, _ := res.RowsAffected()
+	respondJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }

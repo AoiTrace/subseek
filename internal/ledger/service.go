@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -74,6 +75,14 @@ func NewService(store LedgerStore, resolver *IPRegionResolver, opts ...Option) *
 
 func (s *Service) now() time.Time {
 	return s.nowFn().UTC()
+}
+
+// DB exposes the underlying *sql.DB when backed by SQLStore.
+func (s *Service) DB() *sql.DB {
+	if ds, ok := s.store.(interface{ DB() *sql.DB }); ok {
+		return ds.DB()
+	}
+	return nil
 }
 
 // VerifyUserPackageOwner enforces ownership checks for non-admin ledger queries.
@@ -158,6 +167,22 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 			PeakDownBPS:    maxInt64(0, d.PeakDownBPS),
 		}); err != nil {
 			return err
+		}
+		if hs, ok := s.store.(interface {
+			UpsertHourlyLedger(context.Context, HourlyLedgerUpsert) error
+		}); ok {
+			_ = hs.UpsertHourlyLedger(ctx, HourlyLedgerUpsert{
+				LedgerHour:    hourKey,
+				ServerID:      report.ServerID,
+				Username:      username,
+				UserPackageID: upID,
+				InboundID:     inboundID,
+				UplinkBytes:   up,
+				DownlinkBytes: down,
+				BilledBytes:   billed,
+				PeakUpBPS:     maxInt64(0, d.PeakUpBPS),
+				PeakDownBPS:   maxInt64(0, d.PeakDownBPS),
+			})
 		}
 		hourUp += up
 		hourDown += down
@@ -492,10 +517,22 @@ func (s *Service) GetRenewalCalendar(ctx context.Context, days int) (*RenewalCal
 
 	for i := range calendar {
 		d := start.AddDate(0, 0, i)
+		dateKey := calendar[i].Date
 		for _, srv := range servers {
 			if serverResetsOnDate(srv.ResetCycle, srv.ResetDay, d) {
 				calendar[i].ResetServerCount++
 				calendar[i].ResetServerNames = append(calendar[i].ResetServerNames, srv.ServerName)
+			}
+			if srv.ExpiresAt != nil && srv.ExpiresAt.UTC().Format(dateLayout) == dateKey {
+				calendar[i].RenewServerCount++
+				calendar[i].RenewingServers = append(calendar[i].RenewingServers, CalendarRenewingServer{
+					ServerID:        srv.ServerID,
+					ServerName:      srv.ServerName,
+					ExpiresAt:       srv.ExpiresAt.UTC().Format(time.RFC3339),
+					RenewalPrice:    srv.RenewalPrice,
+					RenewalCurrency: srv.RenewalCurrency,
+					RenewalCycle:    srv.RenewalCycle,
+				})
 			}
 		}
 	}
@@ -596,7 +633,11 @@ func (s *Service) WriteLedgerCSV(ctx context.Context, w io.Writer, f Filter, inc
 		dim = DimServer
 	}
 
+	hourly := dim == DimPeakSpeed && strings.EqualFold(strings.TrimSpace(f.Granularity), "hourly")
 	header := csvHeaderForDimension(dim)
+	if hourly {
+		header = []string{"ledger_hour", "server_id", "server_name", "username", "user_package_id", "inbound_id", "inbound_tag", "peak_up_bps", "peak_down_bps", "peak_bps", "uplink_bytes", "downlink_bytes", "billed_bytes"}
+	}
 	if header == nil {
 		return fmt.Errorf("%w: %q", ErrInvalidDimension, dim)
 	}
@@ -614,7 +655,11 @@ func (s *Service) WriteLedgerCSV(ctx context.Context, w io.Writer, f Filter, inc
 			return err
 		}
 		for _, row := range res.Rows {
-			if err := cw.Write(sanitizeCSVRow(csvValuesForRow(dim, row))); err != nil {
+			vals := csvValuesForRow(dim, row)
+			if hourly {
+				vals = []string{row.LedgerHour, i64(row.ServerID), row.ServerName, row.Username, i64(row.UserPackageID), i64(row.InboundID), row.InboundTag, i64(row.PeakUpBPS), i64(row.PeakDownBPS), i64(row.PeakBPS), i64(row.UplinkBytes), i64(row.DownlinkBytes), i64(row.BilledBytes)}
+			}
+			if err := cw.Write(sanitizeCSVRow(vals)); err != nil {
 				return err
 			}
 		}

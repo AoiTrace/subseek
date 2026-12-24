@@ -73,8 +73,13 @@ type Package struct {
 	MaxRoutedExits    int       `json:"max_routed_exits"`
 	AllowSelfForward  bool      `json:"allow_self_forward"`
 	MaxForwardRules   int       `json:"max_forward_rules"`
-	ForwardMultiplier float64   `json:"forward_multiplier"`
-	Enabled           bool      `json:"enabled"`
+	ForwardMultiplier    float64           `json:"forward_multiplier"`
+	ClientTemplates      map[string]string `json:"client_templates,omitempty"`
+	BindAllNodes         bool              `json:"bind_all_nodes"`
+	BillLandingNodes     bool              `json:"bill_landing_nodes"`
+	NaturalDayRenew      bool              `json:"natural_day_renew"`
+	AllowedForwardChains []string          `json:"allowed_forward_chains,omitempty"`
+	Enabled              bool              `json:"enabled"`
 	SortOrder         int       `json:"sort_order"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`

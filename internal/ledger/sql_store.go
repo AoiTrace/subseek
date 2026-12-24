@@ -7,20 +7,119 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 )
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
 
+const hourlyLedgerSchemaSQL = `
+CREATE TABLE IF NOT EXISTS traffic_ledger_hourly (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ledger_hour   TEXT NOT NULL,
+    server_id     INTEGER NOT NULL DEFAULT 0,
+    username      TEXT NOT NULL DEFAULT '',
+    user_package_id INTEGER NOT NULL DEFAULT 0,
+    inbound_id    INTEGER NOT NULL DEFAULT 0,
+    uplink_bytes  INTEGER NOT NULL DEFAULT 0,
+    downlink_bytes INTEGER NOT NULL DEFAULT 0,
+    billed_bytes  INTEGER NOT NULL DEFAULT 0,
+    peak_up_bps   INTEGER NOT NULL DEFAULT 0,
+    peak_down_bps INTEGER NOT NULL DEFAULT 0,
+    updated_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(ledger_hour, server_id, username, user_package_id, inbound_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_hourly_hour ON traffic_ledger_hourly(ledger_hour DESC);
+`
+
+// EnsureSchema idempotently creates traffic_ledger_hourly and adds optional server renewal
+// columns (expires_at, renewal_price, renewal_currency, renewal_cycle) when the servers table exists.
+func EnsureSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
+	}
+	if _, err := db.ExecContext(ctx, hourlyLedgerSchemaSQL); err != nil {
+		return fmt.Errorf("ledger: ensure traffic_ledger_hourly: %w", err)
+	}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(servers)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(existing) == 0 {
+		return nil
+	}
+	migrations := []struct {
+		col string
+		ddl string
+	}{
+		{"expires_at", `ALTER TABLE servers ADD COLUMN expires_at DATETIME`},
+		{"renewal_price", `ALTER TABLE servers ADD COLUMN renewal_price REAL NOT NULL DEFAULT 0`},
+		{"renewal_currency", `ALTER TABLE servers ADD COLUMN renewal_currency TEXT NOT NULL DEFAULT 'CNY'`},
+		{"renewal_cycle", `ALTER TABLE servers ADD COLUMN renewal_cycle TEXT NOT NULL DEFAULT 'monthly'`},
+	}
+	for _, m := range migrations {
+		if existing[m.col] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
+			return fmt.Errorf("ledger: migrate servers.%s: %w", m.col, err)
+		}
+	}
+	return nil
+}
+
 // SQLStore is a 100% parameterized *sql.DB adapter implementing LedgerStore
-// against traffic_ledger_daily and traffic_ledger_ip_hops in docs/ARCHITECTURE.md section 2.2.
+// against traffic_ledger_daily, traffic_ledger_hourly, and traffic_ledger_ip_hops.
 type SQLStore struct {
-	db *sql.DB
+	db       *sql.DB
+	schemaMu sync.Mutex
+	schemaOK bool
 }
 
 // NewSQLStore wraps an existing SQLite *sql.DB connection.
 func NewSQLStore(db *sql.DB) *SQLStore {
 	return &SQLStore{db: db}
+}
+
+// DB exposes the underlying *sql.DB for dashboard aggregation queries.
+func (s *SQLStore) DB() *sql.DB {
+	return s.db
+}
+
+func (s *SQLStore) ensureSchema(ctx context.Context) error {
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.schemaOK {
+		return nil
+	}
+	if err := EnsureSchema(ctx, s.db); err != nil {
+		return err
+	}
+	s.schemaOK = true
+	return nil
 }
 
 func formatTime(t time.Time) string {
@@ -113,6 +212,30 @@ func (s *SQLStore) UpsertDailyLedger(ctx context.Context, row DailyLedgerUpsert)
 			updated_at = excluded.updated_at`,
 		row.LedgerDate, row.ServerID, row.Username, row.UserPackageID, row.InboundID, row.ForwardChainID,
 		row.UplinkBytes, row.DownlinkBytes, row.BilledBytes, row.PeakUpBPS, row.PeakDownBPS, row.UnattributedBytes, now,
+	)
+	return err
+}
+
+func (s *SQLStore) UpsertHourlyLedger(ctx context.Context, row HourlyLedgerUpsert) error {
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
+	now := formatTime(time.Now().UTC())
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO traffic_ledger_hourly (
+			ledger_hour, server_id, username, user_package_id, inbound_id,
+			uplink_bytes, downlink_bytes, billed_bytes, peak_up_bps, peak_down_bps, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(ledger_hour, server_id, username, user_package_id, inbound_id)
+		DO UPDATE SET
+			uplink_bytes = uplink_bytes + excluded.uplink_bytes,
+			downlink_bytes = downlink_bytes + excluded.downlink_bytes,
+			billed_bytes = billed_bytes + excluded.billed_bytes,
+			peak_up_bps = MAX(peak_up_bps, excluded.peak_up_bps),
+			peak_down_bps = MAX(peak_down_bps, excluded.peak_down_bps),
+			updated_at = excluded.updated_at`,
+		row.LedgerHour, row.ServerID, row.Username, row.UserPackageID, row.InboundID,
+		row.UplinkBytes, row.DownlinkBytes, row.BilledBytes, row.PeakUpBPS, row.PeakDownBPS, now,
 	)
 	return err
 }
@@ -262,6 +385,11 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 	if dim == "" {
 		dim = DimServer
 	}
+	weighted := f.Weighted == nil || *f.Weighted
+	defaultTrafficSort := "billed_bytes DESC"
+	if !weighted {
+		defaultTrafficSort = "raw_bytes DESC"
+	}
 
 	var (
 		countSQL string
@@ -279,19 +407,21 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			"server_id": "d.server_id",
 			"uplink":    "up_bytes",
 			"downlink":  "down_bytes",
+			"raw":       "raw_bytes",
 			"billed":    "billed_bytes",
 			"peak_up":   "peak_up",
 			"peak_down": "peak_down",
-		}, "billed_bytes DESC, d.server_id ASC")
+		}, defaultTrafficSort+", d.server_id ASC")
 		dataSQL = `SELECT d.server_id, COALESCE(srv.name, ''), SUM(d.uplink_bytes) AS up_bytes,
-			SUM(d.downlink_bytes) AS down_bytes, SUM(d.billed_bytes) AS billed_bytes,
+			SUM(d.downlink_bytes) AS down_bytes, SUM(d.uplink_bytes + d.downlink_bytes) AS raw_bytes,
+			SUM(d.billed_bytes) AS billed_bytes,
 			MAX(d.peak_up_bps) AS peak_up, MAX(d.peak_down_bps) AS peak_down
 			FROM traffic_ledger_daily d
 			LEFT JOIN servers srv ON srv.id = d.server_id` + where + `
 			GROUP BY d.server_id, srv.name ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
-			err := rows.Scan(&r.ServerID, &r.ServerName, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
+			err := rows.Scan(&r.ServerID, &r.ServerName, &r.UplinkBytes, &r.DownlinkBytes, &r.RawTotalBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
 			return r, err
 		}
 
@@ -303,16 +433,18 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			"username": "d.username",
 			"uplink":   "up_bytes",
 			"downlink": "down_bytes",
+			"raw":      "raw_bytes",
 			"billed":   "billed_bytes",
-		}, "billed_bytes DESC, d.username ASC")
+		}, defaultTrafficSort+", d.username ASC")
 		dataSQL = `SELECT d.username, d.user_package_id, SUM(d.uplink_bytes) AS up_bytes,
-			SUM(d.downlink_bytes) AS down_bytes, SUM(d.billed_bytes) AS billed_bytes,
+			SUM(d.downlink_bytes) AS down_bytes, SUM(d.uplink_bytes + d.downlink_bytes) AS raw_bytes,
+			SUM(d.billed_bytes) AS billed_bytes,
 			MAX(d.peak_up_bps) AS peak_up, MAX(d.peak_down_bps) AS peak_down
 			FROM traffic_ledger_daily d` + where + `
 			GROUP BY d.username, d.user_package_id ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
-			err := rows.Scan(&r.Username, &r.UserPackageID, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
+			err := rows.Scan(&r.Username, &r.UserPackageID, &r.UplinkBytes, &r.DownlinkBytes, &r.RawTotalBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
 			return r, err
 		}
 
@@ -324,10 +456,12 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			"inbound_id": "d.inbound_id",
 			"uplink":     "up_bytes",
 			"downlink":   "down_bytes",
+			"raw":        "raw_bytes",
 			"billed":     "billed_bytes",
-		}, "billed_bytes DESC, d.server_id ASC, d.inbound_id ASC")
+		}, defaultTrafficSort+", d.server_id ASC, d.inbound_id ASC")
 		dataSQL = `SELECT d.server_id, COALESCE(srv.name, ''), d.inbound_id, COALESCE(xi.tag, ''),
 			SUM(d.uplink_bytes) AS up_bytes, SUM(d.downlink_bytes) AS down_bytes,
+			SUM(d.uplink_bytes + d.downlink_bytes) AS raw_bytes,
 			SUM(d.billed_bytes) AS billed_bytes, MAX(d.peak_up_bps) AS peak_up, MAX(d.peak_down_bps) AS peak_down
 			FROM traffic_ledger_daily d
 			LEFT JOIN servers srv ON srv.id = d.server_id
@@ -335,7 +469,7 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			GROUP BY d.server_id, srv.name, d.inbound_id, xi.tag ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
-			err := rows.Scan(&r.ServerID, &r.ServerName, &r.InboundID, &r.InboundTag, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
+			err := rows.Scan(&r.ServerID, &r.ServerName, &r.InboundID, &r.InboundTag, &r.UplinkBytes, &r.DownlinkBytes, &r.RawTotalBytes, &r.BilledBytes, &r.PeakUpBPS, &r.PeakDownBPS)
 			return r, err
 		}
 
@@ -358,10 +492,73 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
 			err := rows.Scan(&r.ClientIP, &r.IPRegion, &r.Username, &r.UserPackageID, &r.UplinkBytes, &r.DownlinkBytes, &r.ConnCount, &r.PeakBPS)
+			r.RawTotalBytes = r.UplinkBytes + r.DownlinkBytes
 			return r, err
 		}
 
 	case DimPeakSpeed:
+		if strings.EqualFold(strings.TrimSpace(f.Granularity), "hourly") {
+			if err := s.ensureSchema(ctx); err != nil {
+				return nil, err
+			}
+			hClauses := make([]string, 0, 6)
+			hArgs := make([]any, 0, 6)
+			if strings.TrimSpace(f.StartDate) != "" {
+				hClauses = append(hClauses, "substr(h.ledger_hour, 1, 10) >= ?")
+				hArgs = append(hArgs, strings.TrimSpace(f.StartDate))
+			}
+			if strings.TrimSpace(f.EndDate) != "" {
+				hClauses = append(hClauses, "substr(h.ledger_hour, 1, 10) <= ?")
+				hArgs = append(hArgs, strings.TrimSpace(f.EndDate))
+			}
+			if f.ServerID > 0 {
+				hClauses = append(hClauses, "h.server_id = ?")
+				hArgs = append(hArgs, f.ServerID)
+			}
+			if strings.TrimSpace(f.Username) != "" {
+				hClauses = append(hClauses, "h.username = ?")
+				hArgs = append(hArgs, strings.TrimSpace(f.Username))
+			}
+			if f.UserPackageID > 0 {
+				hClauses = append(hClauses, "h.user_package_id = ?")
+				hArgs = append(hArgs, f.UserPackageID)
+			}
+			if f.InboundID > 0 {
+				hClauses = append(hClauses, "h.inbound_id = ?")
+				hArgs = append(hArgs, f.InboundID)
+			}
+			where := ""
+			if len(hClauses) > 0 {
+				where = " WHERE " + strings.Join(hClauses, " AND ")
+			}
+			args = hArgs
+			countSQL = `SELECT COUNT(*) FROM (SELECT h.ledger_hour, h.server_id, h.username, h.user_package_id, h.inbound_id FROM traffic_ledger_hourly h` + where + ` GROUP BY h.ledger_hour, h.server_id, h.username, h.user_package_id, h.inbound_id)`
+			order := pickOrderBy(f.SortBy, f.SortDir, map[string]string{
+				"hour":      "h.ledger_hour",
+				"peak_up":   "peak_up",
+				"peak_down": "peak_down",
+				"peak":      "peak_any",
+			}, "h.ledger_hour DESC, peak_any DESC")
+			dataSQL = `SELECT h.ledger_hour, h.server_id, COALESCE(srv.name, ''), h.username, h.user_package_id, h.inbound_id, COALESCE(xi.tag, ''),
+				MAX(h.peak_up_bps) AS peak_up, MAX(h.peak_down_bps) AS peak_down,
+				MAX(CASE WHEN h.peak_up_bps >= h.peak_down_bps THEN h.peak_up_bps ELSE h.peak_down_bps END) AS peak_any,
+				SUM(h.uplink_bytes), SUM(h.downlink_bytes), SUM(h.billed_bytes)
+				FROM traffic_ledger_hourly h
+				LEFT JOIN servers srv ON srv.id = h.server_id
+				LEFT JOIN xray_inbounds xi ON xi.id = h.inbound_id` + where + `
+				GROUP BY h.ledger_hour, h.server_id, srv.name, h.username, h.user_package_id, h.inbound_id, xi.tag ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+			scanFn = func(rows *sql.Rows) (LedgerRow, error) {
+				var r LedgerRow
+				err := rows.Scan(&r.LedgerHour, &r.ServerID, &r.ServerName, &r.Username, &r.UserPackageID, &r.InboundID, &r.InboundTag,
+					&r.PeakUpBPS, &r.PeakDownBPS, &r.PeakBPS, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes)
+				if len(r.LedgerHour) >= 10 {
+					r.LedgerDate = r.LedgerHour[:10]
+				}
+				r.RawTotalBytes = r.UplinkBytes + r.DownlinkBytes
+				return r, err
+			}
+			break
+		}
 		where, wArgs := buildDailyWhere(f, true, "d")
 		args = wArgs
 		countSQL = `SELECT COUNT(*) FROM (SELECT d.server_id, d.username, d.user_package_id, d.inbound_id FROM traffic_ledger_daily d` + where + ` GROUP BY d.server_id, d.username, d.user_package_id, d.inbound_id)`
@@ -382,6 +579,7 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			var r LedgerRow
 			err := rows.Scan(&r.ServerID, &r.ServerName, &r.Username, &r.UserPackageID, &r.InboundID, &r.InboundTag,
 				&r.PeakUpBPS, &r.PeakDownBPS, &r.PeakBPS, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes)
+			r.RawTotalBytes = r.UplinkBytes + r.DownlinkBytes
 			return r, err
 		}
 
@@ -397,17 +595,19 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 		order := pickOrderBy(f.SortBy, f.SortDir, map[string]string{
 			"forward_chain_id": "d.forward_chain_id",
 			"billed":           "billed_bytes",
+			"raw":              "raw_bytes",
 			"uplink":           "up_bytes",
 			"downlink":         "down_bytes",
-		}, "billed_bytes DESC, d.forward_chain_id ASC")
+		}, defaultTrafficSort+", d.forward_chain_id ASC")
 		dataSQL = `SELECT d.forward_chain_id, d.server_id, COALESCE(srv.name, ''),
-			SUM(d.uplink_bytes) AS up_bytes, SUM(d.downlink_bytes) AS down_bytes, SUM(d.billed_bytes) AS billed_bytes
+			SUM(d.uplink_bytes) AS up_bytes, SUM(d.downlink_bytes) AS down_bytes,
+			SUM(d.uplink_bytes + d.downlink_bytes) AS raw_bytes, SUM(d.billed_bytes) AS billed_bytes
 			FROM traffic_ledger_daily d
 			LEFT JOIN servers srv ON srv.id = d.server_id` + where + `
 			GROUP BY d.forward_chain_id, d.server_id, srv.name ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
-			err := rows.Scan(&r.ForwardChainID, &r.ServerID, &r.ServerName, &r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes)
+			err := rows.Scan(&r.ForwardChainID, &r.ServerID, &r.ServerName, &r.UplinkBytes, &r.DownlinkBytes, &r.RawTotalBytes, &r.BilledBytes)
 			return r, err
 		}
 
@@ -559,8 +759,12 @@ func (s *SQLStore) ListDailyTrend(ctx context.Context, f Filter) ([]TrendPoint, 
 }
 
 func (s *SQLStore) ListServerQuotaRecords(ctx context.Context) ([]ServerQuotaRecord, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down, reset_cycle, reset_day
+		SELECT id, name, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down, reset_cycle, reset_day,
+		       expires_at, COALESCE(renewal_price, 0), COALESCE(renewal_currency, 'CNY'), COALESCE(renewal_cycle, 'monthly')
 		FROM servers ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -568,10 +772,19 @@ func (s *SQLStore) ListServerQuotaRecords(ctx context.Context) ([]ServerQuotaRec
 	defer rows.Close()
 	out := make([]ServerQuotaRecord, 0)
 	for rows.Next() {
-		var r ServerQuotaRecord
+		var (
+			r      ServerQuotaRecord
+			expRaw sql.NullString
+		)
 		if err := rows.Scan(&r.ServerID, &r.ServerName, &r.TrafficDirection, &r.LimitBytes,
-			&r.UsedUpBytes, &r.UsedDownBytes, &r.ResetCycle, &r.ResetDay); err != nil {
+			&r.UsedUpBytes, &r.UsedDownBytes, &r.ResetCycle, &r.ResetDay,
+			&expRaw, &r.RenewalPrice, &r.RenewalCurrency, &r.RenewalCycle); err != nil {
 			return nil, err
+		}
+		if expRaw.Valid {
+			if t := parseSQLiteTime(expRaw.String); !t.IsZero() {
+				r.ExpiresAt = &t
+			}
 		}
 		out = append(out, r)
 	}

@@ -117,6 +117,133 @@ func (s *Store) ListAuthorizedSelfForwardChains(ctx context.Context) ([]ChainRec
 	return out, rows.Err()
 }
 
+// ResolveInboundEntry finds an enabled forward chain targeting the given xray inbound
+// (by InboundID node or terminal hop matching serverHost:port) and returns the chain's
+// public entry host (EntryDomain preferred, else first-hop server host) and mapped entry port.
+func (s *Store) ResolveInboundEntry(ctx context.Context, inboundID int64, serverHost string, port int) (entryHost string, entryPort int, rewritten bool) {
+	if s == nil || s.db == nil {
+		return "", 0, false
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE enabled = 1 ORDER BY updated_at DESC, id ASC`)
+	if err != nil {
+		return "", 0, false
+	}
+	defer rows.Close()
+	var chains []ChainRecord
+	for rows.Next() {
+		c, err := scanChain(rows)
+		if err == nil {
+			chains = append(chains, c)
+		}
+	}
+	if len(chains) == 0 {
+		return "", 0, false
+	}
+
+	srvHostByID := make(map[int64]string)
+	if srvs, err := s.ListServersMeta(ctx); err == nil {
+		for _, srv := range srvs {
+			srvHostByID[srv.ID] = strings.TrimSpace(srv.Host)
+		}
+	}
+	normHost := strings.TrimSpace(serverHost)
+
+	for _, ch := range chains {
+		if len(ch.CompiledHops) == 0 {
+			continue
+		}
+		var (
+			matched    bool
+			targetNode string
+		)
+		if inboundID > 0 {
+			for _, n := range ch.Nodes {
+				if n.Type == NodeXrayInbound && n.InboundID == inboundID {
+					matched = true
+					targetNode = n.ID
+					break
+				}
+			}
+		}
+		var lastHop *CompiledHop
+		if matched {
+			for i := range ch.CompiledHops {
+				h := &ch.CompiledHops[i]
+				if h.TargetNodeID == targetNode {
+					lastHop = h
+					break
+				}
+			}
+		} else if normHost != "" && port > 0 {
+			// Match terminal hop by serverHost:port (including port range).
+			maxIdx := -1
+			for i := range ch.CompiledHops {
+				h := &ch.CompiledHops[i]
+				if h.HopIndex > maxIdx {
+					maxIdx = h.HopIndex
+				}
+			}
+			for i := range ch.CompiledHops {
+				h := &ch.CompiledHops[i]
+				if h.HopIndex != maxIdx {
+					continue
+				}
+				if !strings.EqualFold(strings.TrimSpace(h.TargetHost), normHost) {
+					continue
+				}
+				endPort := h.TargetPort
+				if h.TargetPortEnd > h.TargetPort {
+					endPort = h.TargetPortEnd
+				}
+				if port >= h.TargetPort && port <= endPort {
+					matched = true
+					lastHop = h
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		// Locate first hop (HopIndex == 0, or lowest HopIndex).
+		firstHop := &ch.CompiledHops[0]
+		for i := range ch.CompiledHops {
+			if ch.CompiledHops[i].HopIndex < firstHop.HopIndex {
+				firstHop = &ch.CompiledHops[i]
+			}
+		}
+		host := strings.TrimSpace(ch.EntryDomain)
+		if host == "" && firstHop.SourceServerID > 0 {
+			host = srvHostByID[firstHop.SourceServerID]
+		}
+		if host == "" {
+			for _, n := range ch.Nodes {
+				if n.Type == NodeEntryServer && n.ServerID > 0 {
+					if h := srvHostByID[n.ServerID]; h != "" {
+						host = h
+						break
+					}
+				}
+			}
+		}
+		mappedPort := firstHop.ListenPort
+		if mappedPort > 0 && firstHop.PortEnd > firstHop.ListenPort && lastHop != nil && lastHop.TargetPortEnd > lastHop.TargetPort {
+			if port >= lastHop.TargetPort && port <= lastHop.TargetPortEnd {
+				offset := port - lastHop.TargetPort
+				if cand := firstHop.ListenPort + offset; cand <= firstHop.PortEnd {
+					mappedPort = cand
+				}
+			}
+		}
+		if host == "" || mappedPort <= 0 {
+			continue
+		}
+		return host, mappedPort, true
+	}
+	return "", 0, false
+}
+
 func (s *Store) GetChain(ctx context.Context, id string) (*ChainRecord, error) {
 	c, err := scanChain(s.db.QueryRowContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {

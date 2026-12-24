@@ -60,13 +60,14 @@ func (s *Service) CreateToken(ctx context.Context, req CreateTokenRequest) (*Cre
 		expiresAt = &t
 	}
 	now := s.nowFn().UTC()
+	owner := strings.TrimSpace(req.OwnerUsername)
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO api_tokens (
 			name, token_hash, token_prefix, scopes_json, allowed_ips_json,
-			expires_at, created_by, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			expires_at, created_by, owner_username, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		name, hashHex, prefix, string(scopesJSON), string(ipsJSON),
-		expiresAt, strings.TrimSpace(req.CreatedBy), now)
+		expiresAt, strings.TrimSpace(req.CreatedBy), owner, now)
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +83,33 @@ func (s *Service) CreateToken(ctx context.Context, req CreateTokenRequest) (*Cre
 func (s *Service) ListTokens(ctx context.Context) ([]APIToken, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, token_prefix, scopes_json, allowed_ips_json,
-		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, created_at
+		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, owner_username, created_at
 		FROM api_tokens ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]APIToken, 0)
+	for rows.Next() {
+		tok, err := scanToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tok)
+	}
+	return out, rows.Err()
+}
+
+// ListTokensByOwner lists scoped API tokens owned by a specific user.
+func (s *Service) ListTokensByOwner(ctx context.Context, ownerUsername string) ([]APIToken, error) {
+	owner := strings.TrimSpace(ownerUsername)
+	if owner == "" {
+		return []APIToken{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, token_prefix, scopes_json, allowed_ips_json,
+		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, owner_username, created_at
+		FROM api_tokens WHERE owner_username = ? ORDER BY id DESC`, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +129,7 @@ func (s *Service) ListTokens(ctx context.Context) ([]APIToken, error) {
 func (s *Service) GetToken(ctx context.Context, id int64) (*APIToken, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, token_prefix, scopes_json, allowed_ips_json,
-		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, created_at
+		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, owner_username, created_at
 		FROM api_tokens WHERE id = ?`, id)
 	tok, err := scanToken(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -155,10 +181,10 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken, clientIP stri
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, name, token_hash, token_prefix, scopes_json, allowed_ips_json,
-		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, created_at
+		       expires_at, revoked_at, last_used_at, last_used_ip, created_by, owner_username, created_at
 		FROM api_tokens WHERE token_hash = ?`, wantHash).
 		Scan(&tok.ID, &tok.Name, &storedHash, &tok.TokenPrefix, &scopesRaw, &ipsRaw,
-			&expiresAt, &revokedAt, &used, &tok.LastUsedIP, &tok.CreatedBy, &tok.CreatedAt)
+			&expiresAt, &revokedAt, &used, &tok.LastUsedIP, &tok.CreatedBy, &tok.OwnerUsername, &tok.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
@@ -203,7 +229,7 @@ func scanToken(r rowScanner) (APIToken, error) {
 	)
 	err := r.Scan(
 		&tok.ID, &tok.Name, &tok.TokenPrefix, &scopesRaw, &ipsRaw,
-		&expiresAt, &revokedAt, &used, &tok.LastUsedIP, &tok.CreatedBy, &tok.CreatedAt,
+		&expiresAt, &revokedAt, &used, &tok.LastUsedIP, &tok.CreatedBy, &tok.OwnerUsername, &tok.CreatedAt,
 	)
 	if err != nil {
 		return APIToken{}, err
