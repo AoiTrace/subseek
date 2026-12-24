@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,7 +42,11 @@ type TrafficRecord struct {
 
 // TrafficRepository manages persistence of traffic usage snapshots.
 type TrafficRepository struct {
-	db *sql.DB
+	db        *sql.DB
+	dbPath    string
+	dataDir   string
+	cryptoMu  sync.RWMutex
+	masterKey []byte
 }
 
 // SubscriptionLink represents a configurable subscription entry exposed to clients.
@@ -396,7 +401,7 @@ type ProxyProviderConfig struct {
 	ExcludeType               string // 排除的协议类型，逗号分隔
 	GeoIPFilter               string // 地理位置过滤，国家代码如 "HK" 或 "HK,TW"（仅 MMW 模式生效）
 	Override                  string // JSON: 覆写配置
-	ProcessMode               string // 'client'=客户端处理, 'mmw'=妙妙屋处理
+	ProcessMode               string // 'client'=客户端处理, 'subseek'/'mmw'=Subseek 服务端处理
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
 }
@@ -451,13 +456,41 @@ func NewTrafficRepository(path string) (*TrafficRepository, error) {
 		return nil, fmt.Errorf("set sqlite journal size limit: %w", err)
 	}
 
-	repo := &TrafficRepository{db: db}
+	if _, err := db.Exec("PRAGMA foreign_keys=ON;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable sqlite foreign keys: %w", err)
+	}
+
+	dataDir := ""
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		dataDir = filepath.Dir(path)
+	}
+	masterKey, err := loadOrInitMasterKey(dataDir)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init master key: %w", err)
+	}
+
+	repo := &TrafficRepository{
+		db:        db,
+		dbPath:    path,
+		dataDir:   dataDir,
+		masterKey: masterKey,
+	}
 	if err := repo.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 
 	return repo, nil
+}
+
+// DB exposes the underlying SQLite *sql.DB handle for repositories sharing this connection.
+func (r *TrafficRepository) DB() *sql.DB {
+	if r == nil {
+		return nil
+	}
+	return r.db
 }
 
 // Close releases the underlying database resources.
@@ -1434,6 +1467,10 @@ CREATE TABLE IF NOT EXISTS rule_providers (
 	}
 
 	if err := r.migrateLogTables(); err != nil {
+		return err
+	}
+
+	if err := r.migrateSubseekSchema(); err != nil {
 		return err
 	}
 
@@ -4940,7 +4977,7 @@ func (r *TrafficRepository) ListProxyProviderConfigsBySubscription(ctx context.C
 	return configs, nil
 }
 
-// ListMMWProxyProviderConfigs 返回所有妙妙屋模式的代理集合配置
+// ListMMWProxyProviderConfigs 返回所有 Subseek 服务端模式（兼容 'subseek' 与旧值 'mmw'）的代理集合配置
 // 该方法用于定时同步器获取需要自动刷新的代理集合列表
 func (r *TrafficRepository) ListMMWProxyProviderConfigs(ctx context.Context) ([]ProxyProviderConfig, error) {
 	if r == nil || r.db == nil {
@@ -4954,7 +4991,7 @@ func (r *TrafficRepository) ListMMWProxyProviderConfigs(ctx context.Context) ([]
 			COALESCE(filter, ''), COALESCE(exclude_filter, ''), COALESCE(exclude_type, ''),
 			COALESCE(geo_ip_filter, ''), COALESCE(override, ''), process_mode, created_at, updated_at
 		FROM proxy_provider_configs
-		WHERE process_mode = 'mmw'
+		WHERE process_mode IN ('subseek', 'mmw')
 		ORDER BY id ASC
 	`)
 	if err != nil {

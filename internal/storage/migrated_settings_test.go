@@ -8,6 +8,9 @@ import (
 func TestMigratedDefaultTemplatesPersist(t *testing.T) {
 	repo := newTestRepo(t)
 	ctx := context.Background()
+	if err := repo.CreateUser(ctx, "alice", "alice@example.com", "Alice", "hash", RoleUser, ""); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	settings := UserSettings{
 		Username:                     "alice",
 		MatchRule:                    "node_name",
