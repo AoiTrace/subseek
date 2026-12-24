@@ -11,11 +11,22 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const defaultCloudflareAPIBase = "https://api.cloudflare.com/client/v4"
+
+var safeCloudflareIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validateCloudflareID(label, value string) error {
+	trimmed := strings.TrimSpace(value)
+	if !safeCloudflareIDRe.MatchString(trimmed) {
+		return fmt.Errorf("%w: invalid cloudflare %s", ErrInvalidInput, label)
+	}
+	return nil
+}
 
 type storedDNSConfig struct {
 	Provider      string `json:"provider"`
@@ -43,6 +54,9 @@ func (s *Service) normalizeAndEncryptDNS(ctx context.Context, req DNSBindRequest
 	case DNSProviderCloudflare:
 		if strings.TrimSpace(req.APIToken) == "" || strings.TrimSpace(req.ZoneID) == "" {
 			return "", "", "", fmt.Errorf("%w: cloudflare requires api_token and zone_id", ErrInvalidInput)
+		}
+		if err = validateCloudflareID("zone_id", req.ZoneID); err != nil {
+			return "", "", "", err
 		}
 	case DNSProviderWebhook:
 		if strings.TrimSpace(req.WebhookURL) == "" {
@@ -257,11 +271,18 @@ func (s *Service) syncCloudflareRecord(ctx context.Context, domain, value, exist
 		return "", err
 	}
 
+	zoneID := strings.TrimSpace(cfg.ZoneID)
+	if err := validateCloudflareID("zone_id", zoneID); err != nil {
+		return "", err
+	}
 	method := http.MethodPost
-	endpoint := fmt.Sprintf("%s/zones/%s/dns_records", baseURL, cfg.ZoneID)
-	if strings.TrimSpace(existingID) != "" {
+	endpoint := fmt.Sprintf("%s/zones/%s/dns_records", baseURL, zoneID)
+	if recID := strings.TrimSpace(existingID); recID != "" {
+		if err := validateCloudflareID("dns_record_id", recID); err != nil {
+			return "", err
+		}
 		method = http.MethodPut
-		endpoint = fmt.Sprintf("%s/zones/%s/dns_records/%s", baseURL, cfg.ZoneID, strings.TrimSpace(existingID))
+		endpoint = fmt.Sprintf("%s/zones/%s/dns_records/%s", baseURL, zoneID, recID)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))

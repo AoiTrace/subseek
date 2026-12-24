@@ -54,6 +54,7 @@ type Service struct {
 
 	statusMu      sync.RWMutex
 	activeEngines map[int64]string // serverID -> nftables|iptables|relay
+	hadTunnels    map[int64]bool   // serverID -> whether last tunnel.sync pushed >= 1 active tunnel
 }
 
 // NewService constructs a forward orchestration Service with zero background goroutines.
@@ -109,6 +110,7 @@ func NewService(deps Deps) (*Service, error) {
 		},
 		nowFn:         nowFn,
 		activeEngines: make(map[int64]string),
+		hadTunnels:    make(map[int64]bool),
 	}
 	s.versionCounter.Store(nowFn().UnixMilli())
 	return s, nil
@@ -370,6 +372,7 @@ func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpse
 		return nil, TopologyValidationReport{}, err
 	}
 	oldServers := collectChainServerIDs(ctx, s.store, chainID)
+	tunnelServerSet := collectChainTunnelServerIDs(ctx, s.store, chainID)
 
 	chain, report, rules, tunnels, err := s.prepareChainFromRequest(ctx, existing, req)
 	if err != nil {
@@ -388,13 +391,15 @@ func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpse
 		}
 		for _, t := range tunnels {
 			serverSet[t.EntryServerID] = struct{}{}
+			tunnelServerSet[t.EntryServerID] = true
 			if t.LandingServerID > 0 {
 				serverSet[t.LandingServerID] = struct{}{}
+				tunnelServerSet[t.LandingServerID] = true
 			}
 		}
 		var firstErr error
 		for sid := range serverSet {
-			if err := s.SyncServer(ctx, sid); err != nil && firstErr == nil {
+			if err := s.syncServer(ctx, sid, tunnelServerSet[sid]); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -409,15 +414,17 @@ func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpse
 	return out, report, err
 }
 
-// DeleteChain removes a chain, its rules, tunnels, and link tests, then re-syncs affected servers.
+// DeleteChain removes a chain, its rules, tunnels, and link tests, then re-syncs affected servers
+// (forcing an empty tunnel.sync teardown on servers that hosted tunnels for this chain).
 func (s *Service) DeleteChain(ctx context.Context, chainID string) error {
+	tunnelServerSet := collectChainTunnelServerIDs(ctx, s.store, chainID)
 	affected, err := s.store.DeleteChain(ctx, chainID)
 	if err != nil {
 		return err
 	}
 	if s.dispatcher != nil {
 		for _, sid := range affected {
-			_ = s.SyncServer(ctx, sid)
+			_ = s.syncServer(ctx, sid, tunnelServerSet[sid])
 		}
 	}
 	return nil
@@ -558,8 +565,29 @@ func (s *Service) BuildServerTunnelPayload(ctx context.Context, serverID int64) 
 	return payload, nil
 }
 
-// SyncServer pushes both forward.sync and tunnel.sync (when tunnels exist) for serverID.
+// SyncServer pushes forward.sync and tunnel.sync (including empty teardown snapshots when
+// previously active tunnels on serverID were removed or disabled).
 func (s *Service) SyncServer(ctx context.Context, serverID int64) error {
+	return s.syncServer(ctx, serverID, false)
+}
+
+func (s *Service) getHadTunnels(serverID int64) bool {
+	s.statusMu.RLock()
+	defer s.statusMu.RUnlock()
+	return s.hadTunnels[serverID]
+}
+
+func (s *Service) setHadTunnels(serverID int64, active bool) {
+	s.statusMu.Lock()
+	if active {
+		s.hadTunnels[serverID] = true
+	} else {
+		delete(s.hadTunnels, serverID)
+	}
+	s.statusMu.Unlock()
+}
+
+func (s *Service) syncServer(ctx context.Context, serverID int64, forceTunnelSync bool) error {
 	if s.dispatcher == nil {
 		return ErrDispatcherUnset
 	}
@@ -577,10 +605,18 @@ func (s *Service) SyncServer(ctx context.Context, serverID int64) error {
 	if err != nil {
 		return err
 	}
-	if len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0 {
+	hasActive := len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0
+	shouldSyncTunnel := hasActive || forceTunnelSync || s.getHadTunnels(serverID)
+	if !shouldSyncTunnel {
+		if hasAny, herr := s.store.HasAnyTunnelOnServer(ctx, serverID); herr == nil && hasAny {
+			shouldSyncTunnel = true
+		}
+	}
+	if shouldSyncTunnel {
 		if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgTunnelSync, tunPayload); err != nil {
 			return err
 		}
+		s.setHadTunnels(serverID, hasActive)
 	}
 	return nil
 }
@@ -595,9 +631,10 @@ func (s *Service) SyncChain(ctx context.Context, chainID string) (*ChainRecord, 
 		return nil, err
 	}
 	serverIDs := collectChainServerIDs(ctx, s.store, chainID)
+	tunnelServerSet := collectChainTunnelServerIDs(ctx, s.store, chainID)
 	var firstErr error
 	for _, sid := range serverIDs {
-		if err := s.SyncServer(ctx, sid); err != nil && firstErr == nil {
+		if err := s.syncServer(ctx, sid, tunnelServerSet[sid]); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -613,6 +650,21 @@ func (s *Service) SyncChain(ctx context.Context, chainID string) (*ChainRecord, 
 	}
 	_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, status, "", ver, &now)
 	return s.GetChain(ctx, chain.ID)
+}
+
+func collectChainTunnelServerIDs(ctx context.Context, store *Store, chainID string) map[int64]bool {
+	set := make(map[int64]bool)
+	if tunnels, err := store.ListTunnels(ctx, chainID); err == nil {
+		for _, t := range tunnels {
+			if t.EntryServerID > 0 {
+				set[t.EntryServerID] = true
+			}
+			if t.LandingServerID > 0 {
+				set[t.LandingServerID] = true
+			}
+		}
+	}
+	return set
 }
 
 func collectChainServerIDs(ctx context.Context, store *Store, chainID string) []int64 {

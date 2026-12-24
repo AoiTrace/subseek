@@ -705,6 +705,14 @@ func (s *Store) UpdateTunnelStatus(ctx context.Context, tunnelID, status, errMsg
 	return err
 }
 
+func (s *Store) HasAnyTunnelOnServer(ctx context.Context, serverID int64) (bool, error) {
+	var cnt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM forward_tunnels
+		WHERE entry_server_id = ? OR landing_server_id = ?`, serverID, serverID).Scan(&cnt)
+	return cnt > 0, err
+}
+
 // --- Link tests ---
 
 func (s *Store) InsertLinkTest(ctx context.Context, rec LinkTestRecord) error {

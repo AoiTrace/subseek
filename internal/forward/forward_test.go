@@ -743,3 +743,189 @@ func TestUserSelfForward_QuotaIDORSSRFAndBillingCutoff(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteAndDisableChain_SendsEmptyTunnelSync(t *testing.T) {
+	db := setupTestDB(t)
+	disp := &mockDispatcher{}
+	enc := newTestEncryptor()
+	svc, err := NewService(Deps{DB: db, Encryptor: enc, Dispatcher: disp})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	disabled := false
+	req := ChainUpsertRequest{
+		Name:     "Tunnel-Teardown-Chain",
+		Mode:     ModeClassic,
+		AutoSync: true,
+		Classic: &ClassicForwardSpec{
+			EntryServerID:    1,
+			TargetType:       NodeLiteLanding,
+			TargetServerID:   3,
+			ListenPort:       26000,
+			TargetPort:       1080,
+			Protocol:         ProtoBoth,
+			UseReverseTunnel: true,
+		},
+	}
+	chain, _, err := svc.CreateChain(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateChain: %v", err)
+	}
+
+	// Verify initial active tunnel.sync was sent to entry (1) and lite_landing (3).
+	var initEntry, initLite bool
+	for _, c := range disp.snapshotCalls() {
+		if c.MsgType != MsgTunnelSync {
+			continue
+		}
+		p := c.Payload.(AgentTunnelSyncPayload)
+		if c.ServerID == 1 && len(p.Servers) == 1 {
+			initEntry = true
+		}
+		if c.ServerID == 3 && len(p.Clients) == 1 {
+			initLite = true
+		}
+	}
+	if !initEntry || !initLite {
+		t.Fatalf("expected active tunnel.sync on create: entry=%v lite=%v", initEntry, initLite)
+	}
+
+	// 1. Disabling the chain must push empty tunnel.sync to both servers.
+	disp.mu.Lock()
+	disp.calls = nil
+	disp.mu.Unlock()
+
+	disableReq := req
+	disableReq.Enabled = &disabled
+	if _, _, err := svc.UpdateChain(context.Background(), chain.ID, disableReq); err != nil {
+		t.Fatalf("UpdateChain disable: %v", err)
+	}
+	var disEntryEmpty, disLiteEmpty bool
+	for _, c := range disp.snapshotCalls() {
+		if c.MsgType != MsgTunnelSync {
+			continue
+		}
+		p := c.Payload.(AgentTunnelSyncPayload)
+		if c.ServerID == 1 && len(p.Servers) == 0 && len(p.Clients) == 0 {
+			disEntryEmpty = true
+		}
+		if c.ServerID == 3 && len(p.Servers) == 0 && len(p.Clients) == 0 {
+			disLiteEmpty = true
+		}
+	}
+	if !disEntryEmpty || !disLiteEmpty {
+		t.Fatalf("expected empty tunnel.sync on disable: entry=%v lite=%v", disEntryEmpty, disLiteEmpty)
+	}
+
+	// 2. Re-enable, then delete the chain: both servers must receive empty tunnel.sync.
+	enabled := true
+	enableReq := req
+	enableReq.Enabled = &enabled
+	if _, _, err := svc.UpdateChain(context.Background(), chain.ID, enableReq); err != nil {
+		t.Fatalf("UpdateChain re-enable: %v", err)
+	}
+
+	disp.mu.Lock()
+	disp.calls = nil
+	disp.mu.Unlock()
+
+	if err := svc.DeleteChain(context.Background(), chain.ID); err != nil {
+		t.Fatalf("DeleteChain: %v", err)
+	}
+	var delEntryEmpty, delLiteEmpty bool
+	for _, c := range disp.snapshotCalls() {
+		if c.MsgType != MsgTunnelSync {
+			continue
+		}
+		p := c.Payload.(AgentTunnelSyncPayload)
+		if c.ServerID == 1 && len(p.Servers) == 0 && len(p.Clients) == 0 {
+			delEntryEmpty = true
+		}
+		if c.ServerID == 3 && len(p.Servers) == 0 && len(p.Clients) == 0 {
+			delLiteEmpty = true
+		}
+	}
+	if !delEntryEmpty || !delLiteEmpty {
+		t.Fatalf("expected empty tunnel.sync on delete: entry=%v lite=%v", delEntryEmpty, delLiteEmpty)
+	}
+
+	// 3. Subsequent unrelated SyncServer after teardown must NOT spam empty tunnel.sync.
+	disp.mu.Lock()
+	disp.calls = nil
+	disp.mu.Unlock()
+
+	if err := svc.SyncServer(context.Background(), 3); err != nil {
+		t.Fatalf("SyncServer after delete: %v", err)
+	}
+	for _, c := range disp.snapshotCalls() {
+		if c.MsgType == MsgTunnelSync {
+			t.Fatalf("unexpected spurious tunnel.sync after teardown on server %d", c.ServerID)
+		}
+	}
+}
+
+func TestDNS_CloudflarePathInjectionRejected(t *testing.T) {
+	db := setupTestDB(t)
+	hits := 0
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"success":true,"result":{"id":"ok-id"}}`))
+	}))
+	defer cfSrv.Close()
+
+	svc, err := NewService(Deps{
+		DB: db, Encryptor: newTestEncryptor(),
+		CloudflareAPIBase: cfSrv.URL, AllowPrivateTargets: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	chain, _, err := svc.CreateChain(context.Background(), ChainUpsertRequest{
+		Name: "CF-Safe-Chain", Mode: ModeClassic,
+		Classic: &ClassicForwardSpec{
+			EntryServerID: 1, TargetType: NodeExternalTarget, TargetHost: "93.184.216.34",
+			TargetPort: 443, ListenPort: 27000, Protocol: ProtoTCP,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateChain: %v", err)
+	}
+
+	badIDs := []string{
+		"../accounts",
+		"zone/extra",
+		"zone?x=1",
+		"zone#frag",
+		"zone%2f123",
+		"bad space",
+		strings.Repeat("a", 65),
+	}
+	for _, bad := range badIDs {
+		if _, err := svc.BindChainDNS(context.Background(), chain.ID, DNSBindRequest{
+			EntryDomain: "hk.example.com", DNSProvider: DNSProviderCloudflare,
+			APIToken: "tok", ZoneID: bad,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("BindChainDNS expected ErrInvalidInput for zone_id %q, got %v", bad, err)
+		}
+	}
+
+	// Bind valid zone_id, then poison dns_record_id directly in SQLite and verify SyncChainDNS rejects it.
+	if _, err := svc.BindChainDNS(context.Background(), chain.ID, DNSBindRequest{
+		EntryDomain: "hk.example.com", DNSProvider: DNSProviderCloudflare,
+		APIToken: "tok", ZoneID: "valid_zone-01",
+	}); err != nil {
+		t.Fatalf("BindChainDNS valid: %v", err)
+	}
+	for _, badRec := range badIDs {
+		if _, err := db.Exec(`UPDATE forward_chains SET dns_record_id = ? WHERE id = ?`, badRec, chain.ID); err != nil {
+			t.Fatalf("poison dns_record_id: %v", err)
+		}
+		if _, err := svc.SyncChainDNS(context.Background(), chain.ID); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("SyncChainDNS expected ErrInvalidInput for dns_record_id %q, got %v", badRec, err)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 outbound HTTP calls for injected IDs, got %d", hits)
+	}
+}
