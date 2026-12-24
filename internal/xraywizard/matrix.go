@@ -80,7 +80,7 @@ var supportedCombinations = []CombinationSpec{
 
 	// AnyTLS (2 combinations)
 	{ID: "anytls+raw+tls", Protocol: "anytls", Transport: "raw", Security: "tls", DisplayName: "AnyTLS TLS"},
-	{ID: "anytls+raw+reality", Protocol: "anytls", Transport: "raw", Security: "reality", DisplayName: "AnyTLS REALITY", SelfStealOK: true, Notes: "Client support: sing-box / Xray-core-mmwx"},
+	{ID: "anytls+raw+reality", Protocol: "anytls", Transport: "raw", Security: "reality", DisplayName: "AnyTLS REALITY", SelfStealOK: true, Notes: "Client support: sing-box / embedded Xray core"},
 
 	// Snell v4/v5/v6 (2 combinations)
 	{ID: "snell+raw+none", Protocol: "snell", Transport: "raw", Security: "none", DisplayName: "Snell v4/v5/v6 (Optional obfs)"},

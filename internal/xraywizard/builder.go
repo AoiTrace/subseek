@@ -179,7 +179,7 @@ func ValidateCombination(protocol, transport, security string) (CombinationSpec,
 	return spec, nil
 }
 
-// PreviewInboundJSON validates a 3-step inbound request and renders full Xray-core-mmwx JSON plus client previews.
+// PreviewInboundJSON validates a 3-step inbound request and renders full embedded Xray core JSON plus client previews.
 func PreviewInboundJSON(req BuildRequest) (*BuildResult, error) {
 	spec, err := ValidateCombination(req.Protocol, req.Transport, req.Security)
 	if err != nil {
@@ -544,7 +544,7 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 				"level":   u.Level,
 				"version": opts.SnellVersion,
 			}
-			// Match Xray-core-mmwx SnellServerConfig.fillInboundFields():
+			// Match embedded Xray core SnellServerConfig.fillInboundFields():
 			// the FIRST user must carry all inbound-level fields so subsequent users inherit accurately.
 			if i == 0 || opts.ObfsMode != "" {
 				if opts.ObfsMode != "" {

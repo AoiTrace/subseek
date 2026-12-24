@@ -54,7 +54,7 @@ type MigrationResult struct {
 	Warnings []string       `json:"warnings,omitempty"`
 }
 
-// LegacyMigrator abstracts lossless migration from a legacy miaomiaowu SQLite database.
+// LegacyMigrator abstracts lossless migration from a legacy v0.10.1 baseline SQLite database.
 type LegacyMigrator interface {
 	Preview(ctx context.Context, dbPath string) (*MigrationPreview, error)
 	Execute(ctx context.Context, dbPath string, req MigrationExecuteRequest) (*MigrationResult, error)
@@ -98,6 +98,10 @@ func ValidateLegacyDBPath(uploadDir, rawPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", ErrUnsafeDBPath
+	}
 	target := rawPath
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(absBase, target)
@@ -110,10 +114,18 @@ func ValidateLegacyDBPath(uploadDir, rawPath string) (string, error) {
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)+"..") {
 		return "", ErrUnsafeDBPath
 	}
-	if err := checkSQLiteMagic(absTarget); err != nil {
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return "", ErrUnsafeDBPath
+	}
+	realRel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || realRel == "." || strings.HasPrefix(realRel, "..") || strings.Contains(realRel, string(filepath.Separator)+"..") {
+		return "", ErrUnsafeDBPath
+	}
+	if err := checkSQLiteMagic(realTarget); err != nil {
 		return "", err
 	}
-	return absTarget, nil
+	return realTarget, nil
 }
 
 func checkSQLiteMagic(path string) error {

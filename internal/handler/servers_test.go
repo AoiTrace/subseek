@@ -312,7 +312,7 @@ func TestMigrateMMWUploadMagicTraversalAndAttach(t *testing.T) {
 	rawDB, _ := os.ReadFile(legacyPath)
 	var goodBuf bytes.Buffer
 	mw2 := multipart.NewWriter(&goodBuf)
-	fw2, _ := mw2.CreateFormFile("file", "miaomiaowu.db")
+	fw2, _ := mw2.CreateFormFile("file", "legacy-v0101.db")
 	_, _ = fw2.Write(rawDB)
 	_ = mw2.Close()
 	req2 := httptest.NewRequest(http.MethodPost, "/api/admin/migrate/mmw/upload", &goodBuf)
@@ -340,5 +340,19 @@ func TestMigrateMMWUploadMagicTraversalAndAttach(t *testing.T) {
 	if err := targetDB.QueryRow(`SELECT username FROM user_tokens WHERE token = 'SHORTCODE99'`).Scan(&tokOwner); err != nil || tokOwner != "legacy_user" {
 		t.Fatalf("expected SHORTCODE99 preserved for legacy_user, got %q err=%v", tokOwner, err)
 	}
-	_ = uploadDir
+	// Symlink inside uploadDir pointing to an external SQLite DB must be rejected.
+	linkPath := filepath.Join(uploadDir, "escape.db")
+	if err := os.Symlink(legacyPath, linkPath); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	if r := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/preview", adminTok, map[string]any{
+		"file_id": "escape.db",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on symlink escape preview, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := doJSONReq(mux, "POST", "/api/admin/migrate/mmw/execute", adminTok, map[string]any{
+		"db_path": linkPath,
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on symlink escape execute, got %d: %s", r.Code, r.Body.String())
+	}
 }
