@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func TestBruteForceBanPersistsAndRestores(t *testing.T) {

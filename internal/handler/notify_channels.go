@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 推送渠道管理:/api/admin/notify-channels

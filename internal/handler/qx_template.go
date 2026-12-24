@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
 )

@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 
 	"gopkg.in/yaml.v3"
 )

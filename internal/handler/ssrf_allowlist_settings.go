@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type SSRFAllowListSettingsHandler struct {

@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 内置 Telegram 渠道在多渠道里的设置与发送状态(system_settings)。它的 token / chat_id 仍是

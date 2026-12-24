@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type shortLinkHandler struct {

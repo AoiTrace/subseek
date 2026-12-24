@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 菜单排序与显示/隐藏。

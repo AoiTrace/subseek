@@ -12,7 +12,7 @@ import (
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
 	"gopkg.in/yaml.v3"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type templateRequest struct {

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 订阅获取开关(users.subscription_fetch,见 storage/subscription_fetch.go)。

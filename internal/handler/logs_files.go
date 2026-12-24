@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 // 日志文件管理:列出 data/logs 下的日志文件及占用空间,支持单个删除与一键清空。

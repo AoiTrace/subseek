@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // ruleTemplateSourceTestSetup 切到临时目录(处理器按相对路径读 rule_templates/),建库并造一个管理员和一个普通用户。

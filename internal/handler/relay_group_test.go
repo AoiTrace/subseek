@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // buildRelayData replicates the relay-group portion of generateFromTemplate for

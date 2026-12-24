@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"os"
 	"path/filepath"
 
-	"miaomiaowu/internal/util"
+	"github.com/AoiTrace/subseek/internal/util"
 
 	"gopkg.in/yaml.v3"
 )

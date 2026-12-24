@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type probeConfigHandler struct {

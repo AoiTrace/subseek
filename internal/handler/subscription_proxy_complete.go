@@ -5,7 +5,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 // clashProxyMissingFields 返回 clash proxy 缺的必填字段(name/type/server/port),齐全返回 nil。

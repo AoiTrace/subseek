@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 // SystemLogHandler 提供主控自身日志（data/logs/mmw.log）的只读查询，admin 专用。

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func NewTwoFactorLoginHandler(tokens *auth.TokenStore, repo *storage.TrafficRepository, tfStore *auth.TwoFactorPendingStore) http.Handler {

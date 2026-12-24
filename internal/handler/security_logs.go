@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // SecurityLogHandler 提供安全日志（探测/封禁事件流 + 当前封禁列表）查询与封禁管理，admin 专用。

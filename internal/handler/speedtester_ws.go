@@ -12,8 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
-	"miaomiaowu/internal/speedtest"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/speedtest"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type stWSMsg struct {

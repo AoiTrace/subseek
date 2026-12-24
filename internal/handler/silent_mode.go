@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 var globalSilentModeManager *SilentModeManager

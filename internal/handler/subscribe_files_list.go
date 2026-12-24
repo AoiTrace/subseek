@@ -3,7 +3,7 @@ package handler
 import (
 	"net/http"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type subscribeFilesListHandler struct {

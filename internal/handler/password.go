@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"miaomiaowu/internal/auth"
+	"github.com/AoiTrace/subseek/internal/auth"
 )
 
 type changePasswordRequest struct {

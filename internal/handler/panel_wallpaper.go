@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 面板壁纸:液态玻璃主题的背景层。

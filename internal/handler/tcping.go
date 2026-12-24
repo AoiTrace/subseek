@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 // TCPingRequest represents a TCP ping request

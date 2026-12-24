@@ -9,9 +9,9 @@ import (
 	"net/url"
 	"strings"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type userConfigRequest struct {

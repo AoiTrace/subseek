@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser"
 	"gopkg.in/yaml.v3"

@@ -1,4 +1,4 @@
-module miaomiaowu
+module github.com/AoiTrace/subseek
 
 go 1.26.0
 

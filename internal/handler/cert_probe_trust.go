@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/taskrun"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/taskrun"
 )
 
 // 节点证书 CA 校验任务:给「正规 CA 证书节点不固定证书指纹」(ca_cert_no_pin.go)提供握手结论。

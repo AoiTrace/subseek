@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"miaomiaowu/internal/auth"
+	"github.com/AoiTrace/subseek/internal/auth"
 )
 
 func TestOperationAuditRecordsAdminMutation(t *testing.T) {

@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/speedtest"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/speedtest"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type SpeedTestHandler struct {

@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/scriptengine"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/scriptengine"
+	"github.com/AoiTrace/subseek/internal/storage"
 
 	"gopkg.in/yaml.v3"
 )

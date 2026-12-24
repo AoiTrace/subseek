@@ -6,17 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/util"
-	"miaomiaowu/internal/validator"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/util"
+	"github.com/AoiTrace/subseek/internal/validator"
 
 	"gopkg.in/yaml.v3"
 )

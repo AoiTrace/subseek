@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"math"
 	"net/http"
 	"net/url"
@@ -17,7 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 type probeSyncHandler struct {

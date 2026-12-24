@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 没设过 = 开;PUT 存下来之后回调同步首屏注入(web.SetPWAEnabled)。

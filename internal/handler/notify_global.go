@@ -1,6 +1,6 @@
 package handler
 
-import "miaomiaowu/internal/notify"
+import "github.com/AoiTrace/subseek/internal/notify"
 
 var globalNotifier *notify.Notifier
 

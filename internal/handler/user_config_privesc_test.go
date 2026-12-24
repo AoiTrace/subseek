@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func putUserConfigAs(t *testing.T, h http.Handler, user, body string) *httptest.ResponseRecorder {

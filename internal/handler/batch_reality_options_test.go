@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 批量开关 VLESS REALITY 节点的 reality-opts.support-x25519mlkem768。

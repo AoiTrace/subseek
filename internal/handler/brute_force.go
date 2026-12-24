@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 var globalBruteForceProtector *BruteForceProtector

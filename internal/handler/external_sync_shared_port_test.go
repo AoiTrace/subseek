@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // issue #113:上游一个端口分配给多个用户(a、b 凭据不同),同一管理员用 a、b 两条外部订阅

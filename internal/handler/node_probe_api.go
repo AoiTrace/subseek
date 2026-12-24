@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 外部节点探测的管理 API。

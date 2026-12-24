@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/version"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/version"
 )
 
 const (

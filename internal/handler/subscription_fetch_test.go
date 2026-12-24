@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 订阅获取开关:真的把各个订阅出口的 handler 跑起来,开 → 不是 403,关 → 403 且带说明。

@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/util"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/util"
 
 	"gopkg.in/yaml.v3"
 )

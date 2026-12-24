@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 仅本机访问(GitHub issue #106)。

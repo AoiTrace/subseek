@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // Recorder 包住一次任务执行并把结果写进 task_runs。

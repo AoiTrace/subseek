@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func TestRecorderThrottlesSuccessButAlwaysRecordsFailure(t *testing.T) {

@@ -1,7 +1,7 @@
 package handler
 
 import (
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"sync"
 )
 

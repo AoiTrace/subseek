@@ -6,8 +6,8 @@ import (
 	"errors"
 	"strings"
 
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // subscriptionPrefixGroup is one airport node (by original name) and the extra

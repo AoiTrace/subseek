@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 // 使用英文错误消息, 防止老外看不懂

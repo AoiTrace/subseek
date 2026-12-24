@@ -8,7 +8,7 @@ import (
 	"sort"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func proxyJSON(name, server string, port int) string {

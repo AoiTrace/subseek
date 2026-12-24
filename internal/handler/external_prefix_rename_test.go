@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 
 	"gopkg.in/yaml.v3"
 )

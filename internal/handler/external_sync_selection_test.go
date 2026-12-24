@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func TestStoreExternalSyncSelectionUsesOpaqueIDs(t *testing.T) {

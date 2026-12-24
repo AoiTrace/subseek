@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // TestChainProxyInjection tests that dialer-proxy is correctly injected

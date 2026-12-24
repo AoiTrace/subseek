@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/auth"
+	"github.com/AoiTrace/subseek/internal/auth"
 )
 
 // 安全 H2:POST /api/user/external-subscriptions 由普通用户可达,URL 用户提供。

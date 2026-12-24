@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/auth"
+	"github.com/AoiTrace/subseek/internal/auth"
 )
 
 func TestParseFetchedSubscriptionContent(t *testing.T) {

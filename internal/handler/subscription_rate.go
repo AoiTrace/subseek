@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 )
 
 var globalSubscriptionRateLimiter *SubscriptionRateLimiter

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/scriptengine"
+	"github.com/AoiTrace/subseek/internal/scriptengine"
 
 	"gopkg.in/yaml.v3"
 )

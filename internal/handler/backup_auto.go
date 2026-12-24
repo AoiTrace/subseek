@@ -8,10 +8,10 @@ import (
 	"net/http"
 	"time"
 
-	"miaomiaowu/internal/backupstore"
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/taskrun"
+	"github.com/AoiTrace/subseek/internal/backupstore"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/taskrun"
 )
 
 // 自动备份:按间隔打一份完整备份,投递到 WebDAV / S3 兼容 / Google Drive,并按份数清理旧的。

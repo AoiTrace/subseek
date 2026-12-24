@@ -2,11 +2,11 @@ package handler
 
 import (
 	"context"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // CacheEntry 代理集合缓存条目

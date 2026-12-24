@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/logger"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/validator"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/validator"
 
 	"gopkg.in/yaml.v3"
 )

@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 规则集抓取的 GitHub 加速(iluobei/miaomiaowu#125)。

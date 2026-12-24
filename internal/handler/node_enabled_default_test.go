@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"miaomiaowu/internal/auth"
+	"github.com/AoiTrace/subseek/internal/auth"
 )
 
 // postNodes 向 nodes handler 发请求并返回状态码。

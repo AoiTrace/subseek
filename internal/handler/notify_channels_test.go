@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"miaomiaowu/internal/auth"
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/auth"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 func newNotifyChannelsTestRepo(t *testing.T) *storage.TrafficRepository {

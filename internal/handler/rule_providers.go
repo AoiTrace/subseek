@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/logger"
-	"miaomiaowu/internal/storage"
-	"miaomiaowu/internal/taskrun"
+	"github.com/AoiTrace/subseek/internal/logger"
+	"github.com/AoiTrace/subseek/internal/storage"
+	"github.com/AoiTrace/subseek/internal/taskrun"
 )
 
 // 规则集(clash rule-providers)托管。

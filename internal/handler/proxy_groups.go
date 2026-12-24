@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"miaomiaowu/internal/proxygroups"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/proxygroups"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // ProxyGroupsHandler 提供代理组配置的读取接口

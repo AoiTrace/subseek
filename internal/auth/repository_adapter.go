@@ -2,7 +2,7 @@ package auth
 
 import (
 	"context"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // RepositoryAdapter adapts storage.TrafficRepository to implement UserRepository interface.

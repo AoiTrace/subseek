@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // PWA(安装到桌面 + service worker 缓存)开关,全站生效,默认开。

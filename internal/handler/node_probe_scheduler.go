@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"miaomiaowu/internal/notify"
-	"miaomiaowu/internal/speedtest"
-	"miaomiaowu/internal/storage"
+	"github.com/AoiTrace/subseek/internal/notify"
+	"github.com/AoiTrace/subseek/internal/speedtest"
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // 外部节点连通性探测:周期性用 mihomo 真连一次每个「已勾选探测」的外部节点,
