@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -100,17 +101,18 @@ func MeasureCloudflare204(ctx context.Context, client *http.Client, probeURL str
 // and timed multi-thread downloads without external dependencies.
 // During master wiring, callers can pass a LocalRunner wrapping internal/speedtest.RunNodeTest (mihomo).
 type DefaultLocalRunner struct {
-	CFProbeURL   string
-	EgressIPURL  string
-	GeoLookupURL string
-	HTTPClient   *http.Client
+	CFProbeURL          string
+	EgressIPURL         string
+	GeoLookupURL        string
+	AllowPrivateTestURL bool
+	HTTPClient          *http.Client
 }
 
 // Run executes a single node probe.
 func (r *DefaultLocalRunner) Run(ctx context.Context, req ProbeRequest) (ProbeResult, error) {
 	client := r.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
+		client = newSafeHTTPClient(r.AllowPrivateTestURL, 12*time.Second)
 	}
 	cfURL := r.CFProbeURL
 	if cfURL == "" {
@@ -150,6 +152,47 @@ func (r *DefaultLocalRunner) Run(ctx context.Context, req ProbeRequest) (ProbeRe
 		res.DownMbps = float64(totalBytes) * 8 / elapsed.Seconds() / 1e6
 	}
 	return res, nil
+}
+
+func newSafeHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ipAddr := range ips {
+				if isBlockedSSRFIP(ipAddr.IP) {
+					return nil, fmt.Errorf("blocked SSRF destination IP %s", ipAddr.IP.String())
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+		MaxIdleConns:    64,
+		IdleConnTimeout: 60 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateTestURL(req.Context(), req.URL.String(), allowPrivate)
+		},
+	}
 }
 
 func (r *DefaultLocalRunner) lookupEgress(ctx context.Context, client *http.Client) (string, string) {

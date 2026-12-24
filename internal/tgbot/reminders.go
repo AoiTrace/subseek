@@ -263,14 +263,16 @@ func (s *Service) CreateRenewalRequest(ctx context.Context, username string, use
 		source = "mini_app"
 	}
 	packageName = strings.TrimSpace(packageName)
-	if packageName == "" && userPackageID > 0 {
-		if pkgs, err := s.listUserPackages(ctx, username); err == nil {
-			for _, p := range pkgs {
-				if p.ID == userPackageID {
-					packageName = p.PackageName
-					break
-				}
-			}
+	if userPackageID > 0 {
+		owned, resolvedName, err := s.verifyUserPackageOwnership(ctx, username, userPackageID)
+		if err != nil {
+			return RenewalRequest{}, err
+		}
+		if !owned {
+			return RenewalRequest{}, fmt.Errorf("%w: user_package_id does not belong to user", ErrInvalidInput)
+		}
+		if packageName == "" {
+			packageName = resolvedName
 		}
 	}
 	nowStr := formatDBTime(s.now())
@@ -289,6 +291,38 @@ func (s *Service) CreateRenewalRequest(ctx context.Context, username string, use
 	}
 	s.notifyAdminNewRenewal(ctx, req)
 	return req, nil
+}
+
+func (s *Service) verifyUserPackageOwnership(ctx context.Context, username string, userPackageID int64) (bool, string, error) {
+	if s.packages != nil {
+		pkgs, err := s.packages.ListUserPackages(ctx, username)
+		if err != nil {
+			return false, "", err
+		}
+		for _, p := range pkgs {
+			if p.ID == userPackageID {
+				return true, p.PackageName, nil
+			}
+		}
+		return false, "", nil
+	}
+	var pkgName sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT p.name
+		FROM user_packages up
+		LEFT JOIN packages p ON p.id = up.package_id
+		WHERE up.id = ? AND up.username = ?
+	`, userPackageID, username).Scan(&pkgName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return true, "", nil
+		}
+		return false, "", err
+	}
+	return true, pkgName.String, nil
 }
 
 func (s *Service) notifyAdminNewRenewal(ctx context.Context, req RenewalRequest) {

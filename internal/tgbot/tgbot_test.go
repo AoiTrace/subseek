@@ -656,10 +656,35 @@ func TestAnnouncementPackageIsolationGFWAndHTTP(t *testing.T) {
 	if err != nil || gfwAnn.Category != CategoryGFWBlocked || !gfwAnn.Pinned {
 		t.Fatalf("PublishGFWAnnouncement failed: %+v %v", gfwAnn, err)
 	}
-	// Channel + Alice pushed (2 messages), Bob NOT pushed.
+	if strings.Contains(gfwAnn.Title, "203.0.113.10") || strings.Contains(gfwAnn.Content, "203.0.113.10") || strings.Contains(gfwAnn.Content, ":443") {
+		t.Fatalf("GFW announcement leaked real host/port: title=%q content=%q", gfwAnn.Title, gfwAnn.Content)
+	}
+	// Channel + Alice pushed (2 messages), Bob NOT pushed, and no message leaks real IP.
 	if len(tgSrv.messages()) != 2 {
 		t.Fatalf("expected 2 TG messages (channel + alice), got %d: %+v", len(tgSrv.messages()), tgSrv.messages())
 	}
+	for _, m := range tgSrv.messages() {
+		if strings.Contains(m.Text, "203.0.113.10") || strings.Contains(m.Text, ":443") {
+			t.Fatalf("TG push leaked real host/port: %q", m.Text)
+		}
+	}
+
+	// When NodeName is omitted and NodeKey is raw IP:port, IP must be masked.
+	gfwMasked, err := svc.PublishGFWAnnouncement(context.Background(), GFWEvent{
+		NodeKey: "198.51.100.77:8443",
+		Host:    "198.51.100.77",
+		Port:    8443,
+		Status:  "blocked",
+		Detail:  "Probe failed on 198.51.100.77:8443",
+	})
+	if err != nil {
+		t.Fatalf("PublishGFWAnnouncement masked fallback failed: %v", err)
+	}
+	if strings.Contains(gfwMasked.Title, "198.51.100.77") || strings.Contains(gfwMasked.Content, "198.51.100.77") || !strings.Contains(gfwMasked.Title, "198.51.*.*") {
+		t.Fatalf("expected masked IP in fallback GFW announcement, got title=%q content=%q", gfwMasked.Title, gfwMasked.Content)
+	}
+	// Clean up global GFW announcement so visibility assertion below stays exact.
+	_ = svc.DeleteAnnouncement(context.Background(), gfwMasked.ID)
 
 	// Strict HTTP route isolation check.
 	tokenStore := auth.NewTokenStore(time.Hour)
@@ -727,5 +752,56 @@ func TestAnnouncementPackageIsolationGFWAndHTTP(t *testing.T) {
 	defer dashResp.Body.Close()
 	if dashResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on mini app dashboard, got %d", dashResp.StatusCode)
+	}
+
+	// IDOR check: Bob MUST be rejected when trying to open a renewal request for Alice's user_package_id=1.
+	if _, err := svc.CreateRenewalRequest(context.Background(), "bob", 1, "Spoofed HK VIP", 30, "idor attempt", "mini_app"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for cross-user user_package_id, got %v", err)
+	}
+	idorReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/user/renewals",
+		bytes.NewBufferString(`{"user_package_id":1,"package_name":"Spoofed HK VIP","requested_days":30}`))
+	idorReq.Header.Set(auth.AuthHeader, bobTok)
+	idorResp, _ := http.DefaultClient.Do(idorReq)
+	_ = idorResp.Body.Close()
+	if idorResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for cross-user renewal request, got %d", idorResp.StatusCode)
+	}
+}
+
+func TestWebhookURLSSRFValidation(t *testing.T) {
+	db := openTestDB(t)
+	// Empty TelegramAPIBase => production strict HTTPS + non-private enforcement.
+	svc, err := NewService(context.Background(), Deps{
+		DB:        db,
+		Encryptor: newTestEncryptor(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Stop()
+
+	badURLs := []string{
+		"http://panel.example.com/api/public/tg/webhook",
+		"https://127.0.0.1/api/public/tg/webhook",
+		"https://[::1]/api/public/tg/webhook",
+		"https://10.0.0.5/api/public/tg/webhook",
+		"https://172.16.0.10/api/public/tg/webhook",
+		"https://192.168.1.1/api/public/tg/webhook",
+		"https://169.254.169.254/latest/meta-data",
+		"https://100.64.0.1/webhook",
+		"https://localhost/webhook",
+		"https://metadata.google.internal/computeMetadata/v1/",
+	}
+	for _, u := range badURLs {
+		wh := u
+		if _, err := svc.UpdateConfig(context.Background(), UpdateBotConfigRequest{WebhookURL: &wh}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected SSRF rejection for webhook_url=%q, got %v", u, err)
+		}
+	}
+
+	valid := "https://panel.example.com/api/public/tg/webhook"
+	cfg, err := svc.UpdateConfig(context.Background(), UpdateBotConfigRequest{WebhookURL: &valid})
+	if err != nil || cfg.WebhookURL != valid {
+		t.Fatalf("expected valid https webhook URL to be accepted, got cfg=%+v err=%v", cfg, err)
 	}
 }

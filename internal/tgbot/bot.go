@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"html"
 	"math/big"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,8 +36,9 @@ type Service struct {
 	miniAppSessionTTL time.Duration
 	initDataMaxAge    time.Duration
 	reminderInterval  time.Duration
-	publicBaseURL     string
-	pollErrorBackoff  time.Duration
+	publicBaseURL       string
+	pollErrorBackoff    time.Duration
+	allowPrivateWebhook bool
 
 	loopMu         sync.Mutex
 	baseCtx        context.Context
@@ -100,8 +103,9 @@ func NewService(ctx context.Context, deps Deps) (*Service, error) {
 		miniAppSessionTTL: sessTTL,
 		initDataMaxAge:    initMaxAge,
 		reminderInterval:  remInterval,
-		publicBaseURL:     strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
-		pollErrorBackoff:  backoff,
+		publicBaseURL:       strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
+		pollErrorBackoff:    backoff,
+		allowPrivateWebhook: strings.TrimSpace(deps.TelegramAPIBase) != "",
 	}, nil
 }
 
@@ -406,7 +410,13 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateBotConfigRequest) 
 
 	webhookURL := cur.WebhookURL
 	if req.WebhookURL != nil {
-		webhookURL = strings.TrimSpace(*req.WebhookURL)
+		candidate := strings.TrimSpace(*req.WebhookURL)
+		if candidate != "" && !s.allowPrivateWebhook {
+			if err := validateWebhookURL(ctx, candidate); err != nil {
+				return BotConfig{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+			}
+		}
+		webhookURL = candidate
 	}
 	miniAppURL := cur.MiniAppURL
 	if req.MiniAppURL != nil {
@@ -1163,6 +1173,56 @@ func detectClientLabel(name, typ string) string {
 	default:
 		return "Clash"
 	}
+}
+
+func validateWebhookURL(ctx context.Context, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return errors.New("webhook_url must be a valid URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("webhook_url must use https scheme")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || host == "metadata.google.internal" {
+		return errors.New("webhook_url cannot target local or metadata host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedSSRFIP(ip) {
+			return errors.New("webhook_url cannot target loopback, private, link-local, or metadata IP")
+		}
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host); err == nil {
+		for _, addr := range ips {
+			if isBlockedSSRFIP(addr.IP) {
+				return errors.New("webhook_url resolves to a forbidden private or loopback IP")
+			}
+		}
+	}
+	return nil
+}
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// CGNAT 100.64.0.0/10
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		// 169.254.0.0/16 cloud metadata / link-local
+		if v4[0] == 169 && v4[1] == 254 {
+			return true
+		}
+	}
+	return false
 }
 
 func formatBytesHuman(b int64) string {

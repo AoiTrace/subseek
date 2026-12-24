@@ -236,8 +236,9 @@ type Deps struct {
 	Testers          HomeTesterDispatcher
 	LocalRunner      LocalRunner
 	TemplateRenderer TemplateRenderer
-	CFProbeURL       string
-	Clock            func() time.Time
+	CFProbeURL          string
+	AllowPrivateTestURL bool
+	Clock               func() time.Time
 }
 
 func isValidThread(t int) bool {

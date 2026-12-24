@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net"
 	"strings"
 )
 
@@ -260,10 +261,10 @@ func (s *Service) PublishGFWAnnouncement(ctx context.Context, event GFWEvent) (A
 
 	label := strings.TrimSpace(event.NodeName)
 	if label == "" {
-		label = strings.TrimSpace(event.NodeKey)
+		label = redactHostPort(strings.TrimSpace(event.NodeKey))
 	}
 	if label == "" && event.Host != "" {
-		label = fmt.Sprintf("%s:%d", event.Host, event.Port)
+		label = maskIPString(event.Host)
 	}
 	if label == "" {
 		label = "未知节点"
@@ -272,9 +273,6 @@ func (s *Service) PublishGFWAnnouncement(ctx context.Context, event GFWEvent) (A
 	title := fmt.Sprintf("%s：%s", prefix, label)
 	var content strings.Builder
 	fmt.Fprintf(&content, "节点：%s\n", label)
-	if event.Host != "" {
-		fmt.Fprintf(&content, "地址：%s:%d\n", event.Host, event.Port)
-	}
 	if len(event.Sources) > 0 {
 		fmt.Fprintf(&content, "共识探测源：%s\n", strings.Join(event.Sources, ", "))
 	}
@@ -282,7 +280,15 @@ func (s *Service) PublishGFWAnnouncement(ctx context.Context, event GFWEvent) (A
 		fmt.Fprintf(&content, "涉及服务器：%s\n", strings.Join(event.AffectedServers, ", "))
 	}
 	if event.Detail != "" {
-		fmt.Fprintf(&content, "详情：%s\n", event.Detail)
+		detail := strings.TrimSpace(event.Detail)
+		if host := strings.TrimSpace(event.Host); host != "" {
+			masked := maskIPString(host)
+			if event.Port > 0 {
+				detail = strings.ReplaceAll(detail, fmt.Sprintf("%s:%d", host, event.Port), masked)
+			}
+			detail = strings.ReplaceAll(detail, host, masked)
+		}
+		fmt.Fprintf(&content, "详情：%s\n", detail)
 	}
 
 	cfg, _ := s.GetConfig(ctx)
@@ -370,6 +376,38 @@ func (s *Service) pushAnnouncementTG(ctx context.Context, ann Announcement) int 
 		}
 	}
 	return pushed
+}
+
+func redactHostPort(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		if net.ParseIP(host) != nil {
+			return maskIPString(host)
+		}
+		return host
+	}
+	if net.ParseIP(raw) != nil {
+		return maskIPString(raw)
+	}
+	return raw
+}
+
+func maskIPString(raw string) string {
+	raw = strings.TrimSpace(strings.Trim(raw, "[]"))
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return raw
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return fmt.Sprintf("%d.%d.*.*", v4[0], v4[1])
+	}
+	parts := strings.Split(ip.String(), ":")
+	if len(parts) >= 2 {
+		return parts[0] + ":" + parts[1] + ":*:*"
+	}
+	return "***"
 }
 
 func categoryBadgeText(cat string) string {

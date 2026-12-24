@@ -375,3 +375,60 @@ func TestSpeedbenchHTTPRoutes(t *testing.T) {
 		t.Fatalf("unexpected diff response: status=%d stats=%+v", respDiff.StatusCode, diff.Stats)
 	}
 }
+
+func TestSpeedbenchTestURLSSRFValidation(t *testing.T) {
+	db := openBenchDB(t)
+	nodes := fakeNodes{list: []NodeInfo{{ID: 1, Name: "SG-1", Protocol: "vless", Enabled: true}}}
+	runner := &fakeLocalRunner{}
+
+	svcStrict, err := NewService(context.Background(), Deps{
+		DB:          db,
+		Nodes:       nodes,
+		LocalRunner: runner,
+	})
+	if err != nil {
+		t.Fatalf("NewService strict: %v", err)
+	}
+	defer svcStrict.Shutdown()
+
+	badURLs := []string{
+		"ftp://example.com/file.bin",
+		"file:///etc/passwd",
+		"http://127.0.0.1:8080/dl",
+		"http://[::1]:8080/dl",
+		"http://10.0.0.1/dl",
+		"http://172.16.0.5/dl",
+		"http://192.168.1.10/dl",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.64.0.1/dl",
+		"http://localhost/dl",
+		"http://metadata.google.internal/",
+	}
+	for _, u := range badURLs {
+		if _, err := svcStrict.CreateAndStartBatch(context.Background(), BatchCreateRequest{
+			NodeIDs: []int64{1}, Threads: 8, PacketSizeMB: 4, TestURL: u,
+		}, "admin"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected SSRF rejection for test_url=%q, got %v", u, err)
+		}
+	}
+
+	// Explicit AllowPrivateTestURL allows local httptest server for tests.
+	svcTest, err := NewService(context.Background(), Deps{
+		DB:                  db,
+		Nodes:               nodes,
+		LocalRunner:         runner,
+		AllowPrivateTestURL: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService allow private: %v", err)
+	}
+	defer svcTest.Shutdown()
+
+	job, err := svcTest.CreateAndStartBatch(context.Background(), BatchCreateRequest{
+		NodeIDs: []int64{1}, Threads: 8, PacketSizeMB: 4, TestURL: "http://127.0.0.1:18080/dl",
+	}, "admin")
+	if err != nil {
+		t.Fatalf("expected allowed loopback URL when AllowPrivateTestURL=true, got %v", err)
+	}
+	waitForBatchDone(t, svcTest, job.ID)
+}

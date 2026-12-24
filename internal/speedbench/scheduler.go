@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +23,9 @@ type Service struct {
 	testers          HomeTesterDispatcher
 	localRunner      LocalRunner
 	templateRenderer TemplateRenderer
-	cfProbeURL       string
-	nowFn            func() time.Time
+	cfProbeURL          string
+	allowPrivateTestURL bool
+	nowFn               func() time.Time
 
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
@@ -51,7 +54,10 @@ func NewService(ctx context.Context, deps Deps) (*Service, error) {
 	}
 	localRunner := deps.LocalRunner
 	if localRunner == nil {
-		localRunner = &DefaultLocalRunner{CFProbeURL: cfURL}
+		localRunner = &DefaultLocalRunner{
+			CFProbeURL:          cfURL,
+			AllowPrivateTestURL: deps.AllowPrivateTestURL,
+		}
 	}
 	return &Service{
 		db:               deps.DB,
@@ -59,8 +65,9 @@ func NewService(ctx context.Context, deps Deps) (*Service, error) {
 		testers:          deps.Testers,
 		localRunner:      localRunner,
 		templateRenderer: deps.TemplateRenderer,
-		cfProbeURL:       cfURL,
-		nowFn:            nowFn,
+		cfProbeURL:          cfURL,
+		allowPrivateTestURL: deps.AllowPrivateTestURL,
+		nowFn:               nowFn,
 		activeCancels:    make(map[string]context.CancelFunc),
 	}, nil
 }
@@ -136,6 +143,12 @@ func (s *Service) CreateAndStartBatch(ctx context.Context, req BatchCreateReques
 	}
 	if durationSec < 1 || durationSec > 30 {
 		return BatchJob{}, fmt.Errorf("%w: duration_sec must be between 1 and 30", ErrInvalidInput)
+	}
+	if testURL := strings.TrimSpace(req.TestURL); testURL != "" {
+		if err := validateTestURL(ctx, testURL, s.allowPrivateTestURL); err != nil {
+			return BatchJob{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		req.TestURL = testURL
 	}
 
 	// Deduplicate node IDs while preserving caller ordering.
@@ -644,6 +657,58 @@ func (s *Service) listTesters(ctx context.Context) ([]HomeTesterInfo, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func validateTestURL(ctx context.Context, raw string, allowPrivate bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return errors.New("test_url must be a valid URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("test_url scheme must be http or https")
+	}
+	if allowPrivate {
+		return nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || host == "metadata.google.internal" {
+		return errors.New("test_url cannot target local or metadata host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedSSRFIP(ip) {
+			return errors.New("test_url cannot target loopback, private, link-local, or metadata IP")
+		}
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host); err == nil {
+		for _, addr := range ips {
+			if isBlockedSSRFIP(addr.IP) {
+				return errors.New("test_url resolves to a forbidden private or loopback IP")
+			}
+		}
+	}
+	return nil
+}
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		if v4[0] == 169 && v4[1] == 254 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) listTemplates(ctx context.Context) ([]TemplateSummary, error) {
