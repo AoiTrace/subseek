@@ -399,6 +399,15 @@ func (s *Service) handleChildGateway(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqURI := r.URL.RequestURI()
+	authMAC := strings.TrimSpace(r.Header.Get(HeaderFedAuth))
+	if authMAC == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": ErrMissingHeader.Error()})
+		return
+	}
+	if !VerifyRequestMAC(reqKey, requestAAD(r.Method, reqURI, tsStr, nonceHex), authMAC) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": ErrDecryptFailed.Error()})
+		return
+	}
 	var decryptedBody []byte
 	if r.Method == http.MethodPost || r.Method == http.MethodPut {
 		rawBody, err := io.ReadAll(io.LimitReader(r.Body, MaxRequestBodyBytes))

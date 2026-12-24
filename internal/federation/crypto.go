@@ -155,6 +155,24 @@ func responseAAD(status int, requestURI, timestamp, nonceHex string) []byte {
 	return []byte("RESP\n" + strconv.Itoa(status) + "\n" + requestURI + "\n" + timestamp + "\n" + nonceHex)
 }
 
+// ComputeRequestMAC computes a base64url-encoded HMAC-SHA256 proof over request AAD using reqKey.
+func ComputeRequestMAC(reqKey, aad []byte) string {
+	mac := hmac.New(sha256.New, reqKey)
+	mac.Write(aad)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyRequestMAC verifies a base64url-encoded HMAC-SHA256 proof over request AAD in constant time.
+func VerifyRequestMAC(reqKey, aad []byte, macB64 string) bool {
+	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(macB64))
+	if err != nil || len(sig) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, reqKey)
+	mac.Write(aad)
+	return hmac.Equal(mac.Sum(nil), sig)
+}
+
 // SealEnvelope encrypts plaintext with AES-256-GCM using a fresh 12-byte random nonce and AAD.
 func SealEnvelope(key, plaintext, aad []byte, nonceHex, clientPub string) (EncryptedEnvelope, error) {
 	block, err := aes.NewCipher(key)

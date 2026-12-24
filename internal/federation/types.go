@@ -33,6 +33,7 @@ const (
 	HeaderFedTimestamp = "X-Subseek-Fed-Timestamp"
 	HeaderFedNonce     = "X-Subseek-Fed-Nonce"
 	HeaderFedClientPub = "X-Subseek-Fed-Client-Pub"
+	HeaderFedAuth      = "X-Subseek-Fed-Auth"
 
 	ShareTypeServer  = "server"
 	ShareTypePackage = "package"

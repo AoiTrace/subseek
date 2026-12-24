@@ -265,6 +265,7 @@ func (c *Client) DoEncrypted(ctx context.Context, method, pathAndQuery string, r
 	req.Header.Set(HeaderFedTimestamp, ts)
 	req.Header.Set(HeaderFedNonce, nonceHex)
 	req.Header.Set(HeaderFedClientPub, clientPubB64)
+	req.Header.Set(HeaderFedAuth, ComputeRequestMAC(reqKey, requestAAD(method, pathAndQuery, ts, nonceHex)))
 	if bodyReader != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

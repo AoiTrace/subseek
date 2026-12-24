@@ -104,8 +104,18 @@ download_and_verify() {
 write_systemd_unit() {
     local port="$1"
     validate_port "$port"
-    mkdir -p -- "$DATA_DIR" "$CONFIG_DIR"
-    chmod 0755 "$DATA_DIR" "$CONFIG_DIR"
+    mkdir -p -- "$DATA_DIR" "$CONFIG_DIR" "${DATA_DIR}/data" "${DATA_DIR}/subscribes" "${DATA_DIR}/rule_templates"
+    chmod 0750 "$DATA_DIR" "${DATA_DIR}/data"
+    chmod 0755 "${DATA_DIR}/subscribes" "${DATA_DIR}/rule_templates"
+
+    if [ -f "${DATA_DIR}/traffic.db" ] && [ ! -f "${DATA_DIR}/data/traffic.db" ]; then
+        for dbfile in "${DATA_DIR}"/traffic.db*; do
+            if [ -e "$dbfile" ]; then
+                mv -- "$dbfile" "${DATA_DIR}/data/"
+            fi
+        done
+        echo_info "已迁移旧数据库至 ${DATA_DIR}/data/"
+    fi
 
     cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
@@ -124,7 +134,7 @@ StandardError=journal
 SyslogIdentifier=${SERVICE_NAME}
 
 Environment="PORT=${port}"
-Environment="DATABASE_PATH=${DATA_DIR}/traffic.db"
+Environment="DATABASE_PATH=${DATA_DIR}/data/traffic.db"
 Environment="LOG_LEVEL=info"
 
 NoNewPrivileges=true

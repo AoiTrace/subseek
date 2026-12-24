@@ -234,6 +234,66 @@ func TestFederationEndToEndSecurityAndLifecycle(t *testing.T) {
 		}
 	}
 
+	// 8b. Regression: GET & DELETE /api/child/* must carry a valid reqKey HMAC bound to method + requestURI.
+	ownerPub, err := DecodePublicKey(peer.OwnerPubKey)
+	if err != nil {
+		t.Fatalf("DecodePublicKey owner: %v", err)
+	}
+	sendSigned := func(method, reqURI, signedURI, authOverride string, forgeClientPub bool) int {
+		priv, cPub, _ := GenerateX25519KeyPair()
+		nonceH, _ := GenerateNonce()
+		nonceB, _ := decodeNonceHex(nonceH)
+		remotePub := ownerPub
+		if forgeClientPub {
+			// Attacker generates their own random keypair instead of knowing ownerPub.
+			_, fakePubB64, _ := GenerateX25519KeyPair()
+			remotePub, _ = DecodePublicKey(fakePubB64)
+		}
+		reqKey, _, err := DeriveSessionKeys(priv, remotePub, nonceB)
+		if err != nil {
+			t.Fatalf("DeriveSessionKeys: %v", err)
+		}
+		tsH := fmt.Sprintf("%d", time.Now().UTC().Unix())
+		r, _ := http.NewRequest(method, ownerServer.URL+reqURI, nil)
+		r.Header.Set(HeaderFedToken, rawToken)
+		r.Header.Set(HeaderFedTimestamp, tsH)
+		r.Header.Set(HeaderFedNonce, nonceH)
+		r.Header.Set(HeaderFedClientPub, cPub)
+		if authOverride != "<omit>" {
+			if authOverride != "" {
+				r.Header.Set(HeaderFedAuth, authOverride)
+			} else {
+				r.Header.Set(HeaderFedAuth, ComputeRequestMAC(reqKey, requestAAD(method, signedURI, tsH, nonceH)))
+			}
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("sendSigned %s %s: %v", method, reqURI, err)
+		}
+		_ = res.Body.Close()
+		return res.StatusCode
+	}
+	if code := sendSigned(http.MethodDelete, "/api/child/inbounds?tag=myx-tokyo-vless", "/api/child/inbounds?tag=myx-tokyo-vless", "<omit>", false); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Subseek-Fed-Auth omitted on DELETE, got %d", code)
+	}
+	if code := sendSigned(http.MethodDelete, "/api/child/inbounds?tag=myx-tokyo-vless", "/api/child/inbounds?tag=myx-other", "", false); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when ?tag= tampered on DELETE, got %d", code)
+	}
+	if code := sendSigned(http.MethodDelete, "/api/child/inbounds?tag=myx-tokyo-vless", "/api/child/inbounds?tag=myx-tokyo-vless", "", true); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Subseek-Fed-Client-Pub forged without ownerPub MAC, got %d", code)
+	}
+	if code := sendSigned(http.MethodGet, "/api/child/status", "/api/child/status", "<omit>", false); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Subseek-Fed-Auth omitted on GET, got %d", code)
+	}
+	if code := sendSigned(http.MethodGet, "/api/child/status", "/api/child/status", "", true); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Subseek-Fed-Client-Pub forged on GET, got %d", code)
+	}
+	// Ensure inbound is still intact after rejected tampered DELETEs.
+	listAfterTamper, err := consumerSvc.PeerListInbounds(ctx, peer.ID)
+	if err != nil || len(listAfterTamper) != 1 {
+		t.Fatalf("expected inbound intact after tampered DELETEs, got len=%d err=%v", len(listAfterTamper), err)
+	}
+
 	// 9. One-click revoke + cleanup immediately invalidates token and wipes prefixed inbounds.
 	deleted, err := ownerSvc.RevokeShare(ctx, created.Share.ID, true)
 	if err != nil {
