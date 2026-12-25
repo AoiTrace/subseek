@@ -12,10 +12,15 @@ import {
 import type {
   InboundNodeInfo,
   InboundRecord,
-  PackageNodeSetting,
   PackageRecord,
   ServerRecord,
 } from '@/lib/subseek-types'
+import {
+  buildEditablePackageNodeRows,
+  buildPackageNodeSavePayload,
+  togglePackageNodeRow,
+  type EditableNodeRow,
+} from '@/components/packages/package-nodes-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -44,21 +49,6 @@ interface PackageNodesDialogProps {
   onSaved: () => void
 }
 
-interface EditableNodeRow {
-  inbound_id: number
-  selected: boolean
-  server_name: string
-  inbound_tag: string
-  protocol: string
-  port: number
-  default_multiplier: number
-  custom_name: string
-  sort_order: number
-  multiplier_override: string
-  speed_override_mbps: string
-  enabled: boolean
-}
-
 const EMPTY_SERVERS: ServerRecord[] = []
 const EMPTY_INBOUNDS: InboundRecord[] = []
 const EMPTY_BOUND_NODES: InboundNodeInfo[] = []
@@ -70,7 +60,9 @@ export function PackageNodesDialog({
   onSaved,
 }: PackageNodesDialogProps) {
   const [rows, setRows] = useState<EditableNodeRow[]>([])
+  const [hasReordered, setHasReordered] = useState(false)
   const initializedSessionRef = useRef<string | null>(null)
+  const isBindAll = Boolean(pkg?.bind_all_nodes)
 
   const { data: servers = EMPTY_SERVERS, isFetched: serversFetched } = useQuery({
     queryKey: ['servers'],
@@ -93,40 +85,22 @@ export function PackageNodesDialog({
   useEffect(() => {
     if (!open || !pkg) {
       initializedSessionRef.current = null
+      setHasReordered(false)
       return
     }
-    const sessionKey = String(pkg.id)
+    const sessionKey = `${pkg.id}:${pkg.bind_all_nodes ? 'all' : 'explicit'}`
     if (initializedSessionRef.current === sessionKey) return
     if (!serversFetched || !inboundsFetched || !boundNodesFetched) return
 
-    const srvMap = new Map(servers.map((s) => [s.id, s.name]))
-    const boundMap = new Map(boundNodes.map((b) => [b.inbound_id, b]))
-
-    const merged: EditableNodeRow[] = allInbounds.map((inb, idx) => {
-      const bound = boundMap.get(inb.id)
-      return {
-        inbound_id: inb.id,
-        selected: Boolean(bound),
-        server_name: bound?.server_name ?? srvMap.get(inb.server_id) ?? `#${inb.server_id}`,
-        inbound_tag: inb.tag,
-        protocol: `${inb.protocol}/${inb.transport}`,
-        port: inb.port,
-        default_multiplier: inb.traffic_multiplier || 1,
-        custom_name: bound?.custom_name ?? inb.remark ?? inb.tag,
-        sort_order: bound ? bound.sort_order : idx + 1,
-        multiplier_override:
-          bound && bound.multiplier_override >= 0
-            ? String(bound.multiplier_override)
-            : '',
-        speed_override_mbps:
-          bound && bound.speed_override_mbps >= 0
-            ? String(bound.speed_override_mbps)
-            : '',
-        enabled: bound ? bound.setting_enabled : true,
-      }
-    })
-    merged.sort((a, b) => a.sort_order - b.sort_order)
-    setRows(merged)
+    setRows(
+      buildEditablePackageNodeRows(
+        Boolean(pkg.bind_all_nodes),
+        servers,
+        allInbounds,
+        boundNodes
+      )
+    )
+    setHasReordered(false)
     initializedSessionRef.current = sessionKey
   }, [
     open,
@@ -140,6 +114,7 @@ export function PackageNodesDialog({
   ])
 
   const moveRow = (index: number, delta: -1 | 1) => {
+    setHasReordered(true)
     setRows((prev) => {
       const target = index + delta
       if (target < 0 || target >= prev.length) return prev
@@ -154,26 +129,15 @@ export function PackageNodesDialog({
   const saveMutation = useMutation({
     mutationFn: async () => {
       if (!pkg) return
-      const payload: PackageNodeSetting[] = rows
-        .filter((r) => r.selected)
-        .map((r, idx) => ({
-          inbound_id: r.inbound_id,
-          custom_name: r.custom_name.trim(),
-          sort_order: idx + 1,
-          multiplier_override:
-            r.multiplier_override.trim() === ''
-              ? -1
-              : Number(r.multiplier_override),
-          speed_override_mbps:
-            r.speed_override_mbps.trim() === ''
-              ? -1
-              : Number(r.speed_override_mbps),
-          enabled: r.enabled,
-        }))
+      const payload = buildPackageNodeSavePayload(isBindAll, rows, hasReordered)
       return setPackageNodes(pkg.id, payload)
     },
     onSuccess: () => {
-      toast.success('套餐节点绑定与排序倍率已保存')
+      toast.success(
+        isBindAll
+          ? '套餐节点覆写与禁用策略已保存'
+          : '套餐节点绑定与排序倍率已保存'
+      )
       onOpenChange(false)
       onSaved()
     },
@@ -184,9 +148,14 @@ export function PackageNodesDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className='flex max-h-[88vh] flex-col sm:max-w-5xl'>
         <DialogHeader>
-          <DialogTitle>套餐绑定节点配置 — {pkg?.name}</DialogTitle>
+          <DialogTitle className='flex items-center gap-2'>
+            <span>套餐绑定节点配置 — {pkg?.name}</span>
+            {isBindAll && <Badge variant='secondary'>自动绑定全部节点</Badge>}
+          </DialogTitle>
           <DialogDescription>
-            勾选该套餐开放的入站节点，可独立重命名、调整排序，并覆写倍率与节点级限速（留空表示继承默认）。
+            {isBindAll
+              ? '当前套餐已启用“绑定全部节点”，取消勾选将显式禁用对应节点，同时保留自定义名称、排序、倍率与限速覆写。'
+              : '勾选该套餐开放的入站节点，可独立重命名、调整排序，并覆写倍率与节点级限速（留空表示继承默认）。'}
           </DialogDescription>
         </DialogHeader>
 
@@ -194,7 +163,7 @@ export function PackageNodesDialog({
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className='w-10'>绑定</TableHead>
+                <TableHead className='w-12'>{isBindAll ? '启用' : '绑定'}</TableHead>
                 <TableHead className='w-20'>排序</TableHead>
                 <TableHead>服务器 / 入站</TableHead>
                 <TableHead>对外自定义名称</TableHead>
@@ -210,111 +179,131 @@ export function PackageNodesDialog({
                   </TableCell>
                 </TableRow>
               ) : (
-                rows.map((row, idx) => (
-                  <TableRow key={row.inbound_id}>
-                    <TableCell>
-                      <Checkbox
-                        checked={row.selected}
-                        onCheckedChange={(checked) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.inbound_id === row.inbound_id
-                                ? { ...item, selected: Boolean(checked) }
-                                : item
+                rows.map((row, idx) => {
+                  const inputsDisabled = !isBindAll && !row.selected
+                  const isExcludedOverride = isBindAll && !row.selected
+                  return (
+                    <TableRow
+                      key={row.inbound_id}
+                      className={isExcludedOverride ? 'opacity-70' : undefined}
+                    >
+                      <TableCell>
+                        <Checkbox
+                          checked={row.selected}
+                          onCheckedChange={(checked) =>
+                            setRows((prev) =>
+                              togglePackageNodeRow(
+                                prev,
+                                row.inbound_id,
+                                Boolean(checked),
+                                isBindAll
+                              )
                             )
-                          )
-                        }
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <div className='flex items-center gap-0.5'>
-                        <Button
-                          size='icon'
-                          variant='ghost'
-                          className='h-6 w-6'
-                          disabled={idx === 0}
-                          onClick={() => moveRow(idx, -1)}
-                        >
-                          <ArrowUp className='size-3.5' />
-                        </Button>
-                        <Button
-                          size='icon'
-                          variant='ghost'
-                          className='h-6 w-6'
-                          disabled={idx === rows.length - 1}
-                          onClick={() => moveRow(idx, 1)}
-                        >
-                          <ArrowDown className='size-3.5' />
-                        </Button>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className='text-sm font-medium'>{row.server_name}</div>
-                      <div className='text-muted-foreground flex items-center gap-1 text-xs'>
-                        <span className='font-mono'>{row.inbound_tag}</span>
-                        <Badge variant='outline' className='text-[10px]'>
-                          {row.protocol}:{row.port}
-                        </Badge>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        value={row.custom_name}
-                        disabled={!row.selected}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.inbound_id === row.inbound_id
-                                ? { ...item, custom_name: e.target.value }
-                                : item
+                          }
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <div className='flex items-center gap-0.5'>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            className='h-6 w-6'
+                            disabled={idx === 0}
+                            onClick={() => moveRow(idx, -1)}
+                          >
+                            <ArrowUp className='size-3.5' />
+                          </Button>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            className='h-6 w-6'
+                            disabled={idx === rows.length - 1}
+                            onClick={() => moveRow(idx, 1)}
+                          >
+                            <ArrowDown className='size-3.5' />
+                          </Button>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className='flex items-center gap-1.5 text-sm font-medium'>
+                          <span>{row.server_name}</span>
+                          {isExcludedOverride && (
+                            <Badge variant='destructive' className='text-[10px]'>
+                              已禁用
+                            </Badge>
+                          )}
+                        </div>
+                        <div className='text-muted-foreground flex items-center gap-1 text-xs'>
+                          <span className='font-mono'>{row.inbound_tag}</span>
+                          <Badge variant='outline' className='text-[10px]'>
+                            {row.protocol}:{row.port}
+                          </Badge>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          value={row.custom_name}
+                          placeholder={row.default_name}
+                          disabled={inputsDisabled}
+                          onChange={(e) =>
+                            setRows((prev) =>
+                              prev.map((item) =>
+                                item.inbound_id === row.inbound_id
+                                  ? {
+                                      ...item,
+                                      custom_name: e.target.value,
+                                      custom_name_dirty: true,
+                                    }
+                                  : item
+                              )
                             )
-                          )
-                        }
-                        className='h-8 text-xs'
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        type='number'
-                        step='0.1'
-                        min={0}
-                        disabled={!row.selected}
-                        placeholder={`默认 ${row.default_multiplier}`}
-                        value={row.multiplier_override}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.inbound_id === row.inbound_id
-                                ? { ...item, multiplier_override: e.target.value }
-                                : item
+                          }
+                          className='h-8 text-xs'
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          type='number'
+                          step='0.1'
+                          min={0}
+                          disabled={inputsDisabled}
+                          placeholder={`默认 ${row.default_multiplier}`}
+                          value={row.multiplier_override}
+                          onChange={(e) =>
+                            setRows((prev) =>
+                              prev.map((item) =>
+                                item.inbound_id === row.inbound_id
+                                  ? { ...item, multiplier_override: e.target.value }
+                                  : item
+                              )
                             )
-                          )
-                        }
-                        className='h-8 text-xs'
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        type='number'
-                        step='1'
-                        min={0}
-                        disabled={!row.selected}
-                        placeholder='继承套餐'
-                        value={row.speed_override_mbps}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.inbound_id === row.inbound_id
-                                ? { ...item, speed_override_mbps: e.target.value }
-                                : item
+                          }
+                          className='h-8 text-xs'
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          type='number'
+                          step='1'
+                          min={0}
+                          disabled={inputsDisabled}
+                          placeholder='继承套餐'
+                          value={row.speed_override_mbps}
+                          onChange={(e) =>
+                            setRows((prev) =>
+                              prev.map((item) =>
+                                item.inbound_id === row.inbound_id
+                                  ? { ...item, speed_override_mbps: e.target.value }
+                                  : item
+                              )
                             )
-                          )
-                        }
-                        className='h-8 text-xs'
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))
+                          }
+                          className='h-8 text-xs'
+                        />
+                      </TableCell>
+                    </TableRow>
+                  )
+                })
               )}
             </TableBody>
           </Table>

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
@@ -181,7 +183,7 @@ func (s *SQLStore) ListRules(ctx context.Context, scope string, scopeID *int64) 
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
 	query += " ORDER BY scope ASC, scope_id ASC, mode ASC, id ASC"
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +204,7 @@ func (s *SQLStore) InsertAudit(ctx context.Context, a Audit) (Audit, error) {
 	if triggeredAt.IsZero() {
 		triggeredAt = time.Now().UTC()
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO speed_limit_audits (
 			server_id, user_package_id, username, credential_email, rule_id,
 			trigger_mode, observed_mbps, applied_limit_mbps, duration_seconds,
@@ -305,7 +307,7 @@ func (s *SQLStore) ListAudits(ctx context.Context, filter AuditFilter) ([]Audit,
 
 func (s *SQLStore) tableColumns(ctx context.Context, table string) map[string]bool {
 	cols := make(map[string]bool)
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return cols
 	}
@@ -328,12 +330,13 @@ func (s *SQLStore) tableColumns(ctx context.Context, table string) map[string]bo
 
 func (s *SQLStore) queryServerNodeLimits(ctx context.Context, packageID int64) ([]ServerNodeLimit, error) {
 	pkgCols := s.tableColumns(ctx, "packages")
+	q := storage.DBTXFromContext(ctx, s.db)
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if pkgCols["bind_all_nodes"] && pkgCols["enabled"] {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT xi.server_id, COALESCE(pns.speed_override_mbps, -1)
 			FROM packages p
 			JOIN xray_inbounds xi ON xi.enabled = 1
@@ -343,7 +346,7 @@ func (s *SQLStore) queryServerNodeLimits(ctx context.Context, packageID int64) (
 			  AND (pns.id IS NULL OR pns.enabled = 1)
 			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
 	} else if pkgCols["bind_all_nodes"] {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT xi.server_id, COALESCE(pns.speed_override_mbps, -1)
 			FROM packages p
 			JOIN xray_inbounds xi ON xi.enabled = 1
@@ -353,7 +356,7 @@ func (s *SQLStore) queryServerNodeLimits(ctx context.Context, packageID int64) (
 			  AND (pns.id IS NULL OR pns.enabled = 1)
 			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT xi.server_id, pns.speed_override_mbps
 			FROM package_node_settings pns
 			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
@@ -455,7 +458,7 @@ func (s *SQLStore) scanUserLimitContext(ctx context.Context, where string, arg a
 		u UserLimitOverride
 		p PackageLimitDefaults
 	)
-	err := s.db.QueryRowContext(ctx, fmt.Sprintf(`
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT
 			up.id, up.package_id, up.username, up.credential_email, up.status,
 			up.speed_override_mbps, up.device_override, up.online_ip_override,

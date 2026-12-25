@@ -1,0 +1,21 @@
+meta {
+  name: 05b Delete Package Full
+  type: http
+  seq: 10
+}
+
+delete {
+  url: {{baseUrl}}/api/admin/packages/{{pkgFullId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete package full", function() {
+    expect(res.status).to.equal(200);
+  });
+}

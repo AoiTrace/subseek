@@ -4,11 +4,14 @@ import { useAuthStore } from '@/stores/auth-store'
 import type {
   ACMECertPayload,
   ActiveTempLimit,
+  BatchImportUserExitsResponse,
   BindUserPackagePayload,
   BuildRequest,
   BuildResult,
   CertificateRecord,
+  ClaimInboundsResponse,
   CompiledXrayRouting,
+  DeleteMutationResponse,
   EnforceReport,
   FingerprintCheckResult,
   FingerprintCheckTarget,
@@ -35,6 +38,7 @@ import type {
   RateLimitRule,
   RealityDomainRecord,
   RealityProbeResult,
+  ReconcileNodesResponse,
   RedeemCodeRecord,
   RedeemResult,
   RenewalCalendarView,
@@ -101,8 +105,9 @@ export const updateServer = async (
   const res = await api.put<ServerRecord>(`/api/servers/${id}`, payload)
   return res.data
 }
-export const deleteServer = async (id: number): Promise<void> => {
-  await api.delete(`/api/servers/${id}`)
+export const deleteServer = async (id: number): Promise<DeleteMutationResponse> => {
+  const res = await api.delete<DeleteMutationResponse>(`/api/servers/${id}`)
+  return res.data
 }
 export const getServerLive = async (id: number): Promise<ServerSnapshot> => {
   const res = await api.get<ServerSnapshot>(`/api/servers/${id}/live`)
@@ -228,8 +233,13 @@ export const updateInbound = async (
   const res = await api.put<InboundMutationResponse>(`/api/xray/inbounds/${id}`, payload)
   return res.data
 }
-export const deleteInbound = async (id: number): Promise<void> => {
-  await api.delete(`/api/xray/inbounds/${id}`)
+export const deleteInbound = async (id: number): Promise<DeleteMutationResponse> => {
+  const res = await api.delete<DeleteMutationResponse>(`/api/xray/inbounds/${id}`)
+  return res.data
+}
+export const reconcileInboundNodes = async (): Promise<ReconcileNodesResponse> => {
+  const res = await api.post<ReconcileNodesResponse>('/api/xray/inbounds/reconcile-nodes')
+  return res.data
 }
 
 export const listLoadBalancers = async (): Promise<LoadBalancerRecord[]> => {
@@ -355,8 +365,9 @@ export const updateAdminUserExit = async (
   const res = await api.put<UserExitRecord>(`/api/admin/user-exits/${id}`, payload)
   return res.data
 }
-export const deleteAdminUserExit = async (id: number): Promise<void> => {
-  await api.delete(`/api/admin/user-exits/${id}`)
+export const deleteAdminUserExit = async (id: number): Promise<DeleteMutationResponse> => {
+  const res = await api.delete<DeleteMutationResponse>(`/api/admin/user-exits/${id}`)
+  return res.data
 }
 export const batchParseUserExits = async (
   text: string,
@@ -372,8 +383,8 @@ export const batchImportUserExits = async (payload: {
   items: ParsedUserExitLine[]
   server_id?: number | null
   silent_bind: boolean
-}): Promise<{ imported: UserExitRecord[]; skipped: string[] }> => {
-  const res = await api.post<{ imported: UserExitRecord[]; skipped: string[] }>(
+}): Promise<BatchImportUserExitsResponse> => {
+  const res = await api.post<BatchImportUserExitsResponse>(
     '/api/admin/user-exits/batch-import',
     payload
   )
@@ -397,8 +408,9 @@ export const updateMyRoutedExit = async (
   const res = await api.put<UserExitRecord>(`/api/user/routed-exits/${id}`, payload)
   return res.data
 }
-export const deleteMyRoutedExit = async (id: number): Promise<void> => {
-  await api.delete(`/api/user/routed-exits/${id}`)
+export const deleteMyRoutedExit = async (id: number): Promise<DeleteMutationResponse> => {
+  const res = await api.delete<DeleteMutationResponse>(`/api/user/routed-exits/${id}`)
+  return res.data
 }
 
 // --- Legacy Migration & Remote Inbound Scan/Claim ---
@@ -432,12 +444,12 @@ export const scanRemoteInbounds = async (
 export const claimRemoteInbounds = async (
   serverId: number,
   inbounds: ScanCandidate[]
-): Promise<InboundRecord[]> => {
-  const res = await api.post<{ claimed: InboundRecord[] }>(
+): Promise<ClaimInboundsResponse> => {
+  const res = await api.post<ClaimInboundsResponse>(
     `/api/servers/${serverId}/inbounds/claim`,
     { inbounds }
   )
-  return res.data.claimed ?? []
+  return res.data
 }
 
 // --- Packages & Carpooling ---

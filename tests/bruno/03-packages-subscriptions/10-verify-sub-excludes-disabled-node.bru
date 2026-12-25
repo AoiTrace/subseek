@@ -1,0 +1,30 @@
+meta {
+  name: 10 Verify Sub Excludes Disabled Node
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{baseUrl}}/api/clash/subscribe?token={{aliceSubToken}}&pkg={{aliceSubShortCode}}
+  body: none
+  auth: inherit
+}
+
+params:query {
+  token: {{aliceSubToken}}
+  pkg: {{aliceSubShortCode}}
+}
+
+headers {
+  User-Agent: clash-verge/v1.7.0
+}
+
+tests {
+  test("P1-05: user subscription excludes disabled bind_all node while keeping enabled node", function() {
+    expect(res.status).to.equal(200);
+    const body = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
+    expect(body).to.include("VIP VLESS");
+    expect(body).to.not.include("Disabled SS Test");
+    expect(body).to.not.include("bruno-ss2022-8388");
+  });
+}

@@ -387,6 +387,7 @@ type UserRateLimit struct {
 // RateLimitPushPayload pushes real-time rate limit updates to an agent.
 type RateLimitPushPayload struct {
 	Version      int64           `json:"version"`
+	ReplaceAll   bool            `json:"replace_all,omitempty"`
 	Users        []UserRateLimit `json:"users"`
 	RemoveEmails []string        `json:"remove_emails,omitempty"`
 }
@@ -470,12 +471,27 @@ type ForwardSyncPayload struct {
 	Rules           []ForwardRule `json:"rules"`
 }
 
-// ForwardStatusPayload reports active forwarding engine and byte counters.
+// ForwardRuleStatus reports per-rule runtime status from an agent forward.status frame.
+type ForwardRuleStatus struct {
+	ID          string `json:"id"`
+	Active      bool   `json:"active"`
+	State       string `json:"state,omitempty"`
+	ActiveConns int64  `json:"active_conns"`
+	BytesUp     int64  `json:"bytes_up"`
+	BytesDown   int64  `json:"bytes_down"`
+	RealIPMode  string `json:"real_ip_mode,omitempty"`
+	Note        string `json:"note,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// ForwardStatusPayload reports active forwarding engine, per-rule status, and byte counters.
 type ForwardStatusPayload struct {
-	Version      int64            `json:"version"`
-	ActiveEngine string           `json:"active_engine"`
-	RuleBytes    map[string]int64 `json:"rule_bytes,omitempty"`
-	Error        string           `json:"error,omitempty"`
+	OK           bool                `json:"ok,omitempty"`
+	Version      int64               `json:"version"`
+	ActiveEngine string              `json:"active_engine"`
+	RuleBytes    map[string]int64    `json:"rule_bytes,omitempty"`
+	Rules        []ForwardRuleStatus `json:"rules,omitempty"`
+	Error        string              `json:"error,omitempty"`
 }
 
 // PullConfigResponse is returned to Pull-mode agents on GET /api/agent/config.

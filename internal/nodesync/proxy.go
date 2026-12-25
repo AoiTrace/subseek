@@ -15,12 +15,15 @@ import (
 
 // UserCredential carries per-user or preview authentication fields injected into generated nodes.
 type UserCredential struct {
-	Email    string `json:"email,omitempty"`
-	UUID     string `json:"uuid,omitempty"`
-	Password string `json:"password,omitempty"`
-	PSK      string `json:"psk,omitempty"`
-	Username string `json:"username,omitempty"`
-	Flow     string `json:"flow,omitempty"`
+	Email               string   `json:"email,omitempty"`
+	UUID                string   `json:"uuid,omitempty"`
+	Password            string   `json:"password,omitempty"`
+	PSK                 string   `json:"psk,omitempty"`
+	Username            string   `json:"username,omitempty"`
+	Flow                string   `json:"flow,omitempty"`
+	AllocatedIP         string   `json:"allocated_ip,omitempty"`
+	AllocatedAllowedIPs []string `json:"allocated_allowed_ips,omitempty"`
+	ClientPrivateKey    string   `json:"client_private_key,omitempty"`
 }
 
 // InboundProxySpec contains all metadata needed to project a managed Xray inbound into a client proxy.
@@ -271,6 +274,17 @@ func resolveEffectiveCredential(spec InboundProxySpec, settings map[string]any) 
 	return cred
 }
 
+func resolveMasqueUsername(tag string, cred UserCredential) string {
+	base := strings.TrimSpace(cred.Email)
+	if base == "" {
+		base = strings.TrimSpace(cred.Username)
+	}
+	if base == "" {
+		return ""
+	}
+	return xraywizard.EncodeRuntimeEmail(tag, base)
+}
+
 type tlsRealityMeta struct {
 	isTLS       bool
 	isReality   bool
@@ -397,14 +411,23 @@ func extractSnellParams(settings map[string]any) (version int, obfsMode, obfsHos
 	return version, obfsMode, obfsHost, shadowTLS
 }
 
-func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, pubKey, privKey string, mtu int, reserved []int) {
+func stripCIDRMask(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if idx := strings.Index(trimmed, "/"); idx > 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}
+
+func extractWireGuardDetails(settings map[string]any, cred UserCredential) (ipv4, ipv6 string, allowedIPs []string, pubKey, privKey string, mtu int, reserved []int) {
 	addrs := getStringSlice(settings, "address")
 	if len(addrs) > 0 {
-		addr := addrs[0]
-		if idx := strings.Index(addr, "/"); idx > 0 {
-			addr = addr[:idx]
+		first := stripCIDRMask(addrs[0])
+		if strings.Contains(first, ":") {
+			ipv6 = first
+		} else {
+			ipv4 = first
 		}
-		ip = addr
 	}
 	pubKey = getString(settings, "publicKey")
 	if pubKey == "" {
@@ -414,24 +437,77 @@ func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, p
 			}
 		}
 	}
-	privKey = cred.Password
-	if privKey == "" {
-		privKey = getString(settings, "clientPrivateKey")
+
+	hasPersistedIP := false
+	if len(cred.AllocatedAllowedIPs) > 0 {
+		hasPersistedIP = true
+		ipv4, ipv6 = "", ""
+		allowedIPs = make([]string, 0, len(cred.AllocatedAllowedIPs))
+		for _, entry := range cred.AllocatedAllowedIPs {
+			trimmed := strings.TrimSpace(entry)
+			if trimmed == "" {
+				continue
+			}
+			hostIP := stripCIDRMask(trimmed)
+			if strings.Contains(hostIP, ":") {
+				if ipv6 == "" {
+					ipv6 = hostIP
+				}
+				if !strings.Contains(trimmed, "/") {
+					trimmed += "/128"
+				}
+			} else {
+				if ipv4 == "" {
+					ipv4 = hostIP
+				}
+				if !strings.Contains(trimmed, "/") {
+					trimmed += "/32"
+				}
+			}
+			allowedIPs = append(allowedIPs, trimmed)
+		}
+	} else if strings.TrimSpace(cred.AllocatedIP) != "" {
+		hasPersistedIP = true
+		ipv4, ipv6 = "", ""
+		hostIP := stripCIDRMask(cred.AllocatedIP)
+		if strings.Contains(hostIP, ":") {
+			ipv6 = hostIP
+			allowedIPs = []string{hostIP + "/128"}
+		} else {
+			ipv4 = hostIP
+			allowedIPs = []string{hostIP + "/32"}
+		}
 	}
-	if cred.Password != "" {
-		if _, err := xraywizard.DeriveWireGuardPublicKey(cred.Password); err != nil {
-			if derivedPriv, _, allowedIPs, derr := xraywizard.DeriveWireGuardClientIdentity(cred.Password, 0, addrs); derr == nil {
-				privKey = derivedPriv
-				if len(allowedIPs) > 0 {
-					peerAddr := allowedIPs[0]
-					if idx := strings.Index(peerAddr, "/"); idx > 0 {
-						peerAddr = peerAddr[:idx]
+
+	if strings.TrimSpace(cred.ClientPrivateKey) != "" {
+		privKey = strings.TrimSpace(cred.ClientPrivateKey)
+	} else {
+		privKey = cred.Password
+		if privKey == "" {
+			privKey = getString(settings, "clientPrivateKey")
+		}
+		if cred.Password != "" {
+			if _, err := xraywizard.DeriveWireGuardPublicKey(cred.Password); err != nil {
+				if derivedPriv, _, derivedAllowed, derr := xraywizard.DeriveWireGuardClientIdentity(cred.Password, 0, addrs); derr == nil {
+					privKey = derivedPriv
+					if !hasPersistedIP && len(derivedAllowed) > 0 {
+						ipv4 = stripCIDRMask(derivedAllowed[0])
+						allowedIPs = derivedAllowed
 					}
-					ip = peerAddr
 				}
 			}
 		}
 	}
+
+	if len(allowedIPs) == 0 {
+		if ipv4 != "" {
+			allowedIPs = append(allowedIPs, ipv4+"/32")
+		}
+		if ipv6 != "" {
+			allowedIPs = append(allowedIPs, ipv6+"/128")
+		}
+	}
+
 	mtu = getInt(settings, "mtu")
 	if mtu <= 0 {
 		mtu = 1420
@@ -439,7 +515,16 @@ func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, p
 	if r := getIntSlice(settings, "reserved"); len(r) == 3 {
 		reserved = r
 	}
-	return ip, pubKey, privKey, mtu, reserved
+	return ipv4, ipv6, allowedIPs, pubKey, privKey, mtu, reserved
+}
+
+func extractWireGuardParams(settings map[string]any, cred UserCredential) (ip, pubKey, privKey string, mtu int, reserved []int) {
+	ipv4, ipv6, _, pub, priv, m, res := extractWireGuardDetails(settings, cred)
+	ip = ipv4
+	if ip == "" {
+		ip = ipv6
+	}
+	return ip, pub, priv, m, res
 }
 
 func applyClashTransport(proxy map[string]any, transport string, stream map[string]any) {
@@ -772,12 +857,15 @@ func BuildClashProxy(spec InboundProxySpec) (map[string]any, error) {
 		}
 
 	case "wireguard":
-		ip, pubKey, privKey, mtu, reserved := extractWireGuardParams(settings, cred)
+		ipv4, ipv6, _, pubKey, privKey, mtu, reserved := extractWireGuardDetails(settings, cred)
 		proxy["type"] = "wireguard"
 		proxy["udp"] = true
 		proxy["remote-dns-resolve"] = true
-		if ip != "" {
-			proxy["ip"] = ip
+		if ipv4 != "" {
+			proxy["ip"] = ipv4
+		}
+		if ipv6 != "" {
+			proxy["ipv6"] = ipv6
 		}
 		if pubKey != "" {
 			proxy["public-key"] = pubKey
@@ -833,6 +921,10 @@ func BuildClashProxy(spec InboundProxySpec) (map[string]any, error) {
 	case "masque":
 		proxy["type"] = "masque"
 		proxy["udp"] = true
+		masqueUser := resolveMasqueUsername(spec.Tag, cred)
+		if masqueUser != "" {
+			proxy["username"] = masqueUser
+		}
 		if cred.Password != "" {
 			proxy["password"] = cred.Password
 		}
@@ -1082,13 +1174,13 @@ func BuildShareURI(spec InboundProxySpec) string {
 		return fmt.Sprintf("ss://%s@%s#%s", creds, hostPort, frag)
 
 	case "wireguard":
-		ip, pubKey, privKey, mtu, reserved := extractWireGuardParams(settings, cred)
+		_, _, allowedIPs, pubKey, privKey, mtu, reserved := extractWireGuardDetails(settings, cred)
 		wq := url.Values{}
 		if pubKey != "" {
 			wq.Set("publickey", pubKey)
 		}
-		if ip != "" {
-			wq.Set("address", ip+"/32")
+		if len(allowedIPs) > 0 {
+			wq.Set("address", strings.Join(allowedIPs, ","))
 		}
 		if mtu > 0 {
 			wq.Set("mtu", strconv.Itoa(mtu))
@@ -1125,10 +1217,15 @@ func BuildShareURI(spec InboundProxySpec) string {
 		if tlsMeta.sni != "" {
 			mq.Set("sni", tlsMeta.sni)
 		}
-		if encoded := mq.Encode(); encoded != "" {
-			return fmt.Sprintf("masque://%s@%s?%s#%s", url.QueryEscape(cred.Password), hostPort, encoded, frag)
+		masqueUser := resolveMasqueUsername(spec.Tag, cred)
+		authInfo := url.QueryEscape(cred.Password)
+		if masqueUser != "" {
+			authInfo = url.QueryEscape(masqueUser) + ":" + url.QueryEscape(cred.Password)
 		}
-		return fmt.Sprintf("masque://%s@%s#%s", url.QueryEscape(cred.Password), hostPort, frag)
+		if encoded := mq.Encode(); encoded != "" {
+			return fmt.Sprintf("masque://%s@%s?%s#%s", authInfo, hostPort, encoded, frag)
+		}
+		return fmt.Sprintf("masque://%s@%s#%s", authInfo, hostPort, frag)
 
 	default:
 		return ""
@@ -1154,4 +1251,167 @@ func fallbackStr(val, def string) string {
 		return def
 	}
 	return val
+}
+
+// BuildSingBoxOutbound converts a managed Xray inbound specification into a sing-box outbound map,
+// using identical SS2022 key derivation and persisted WireGuard allocations as BuildClashProxy.
+func BuildSingBoxOutbound(spec InboundProxySpec) (map[string]any, error) {
+	proto := normalizeProtocol(spec.Protocol)
+	if proto == "" {
+		return nil, errors.New("protocol is required")
+	}
+	host := strings.TrimSpace(spec.Host)
+	if host == "" {
+		return nil, errors.New("host is required")
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		name = strings.TrimSpace(spec.Remark)
+	}
+	if name == "" {
+		name = strings.TrimSpace(spec.Tag)
+	}
+	if name == "" {
+		name = fmt.Sprintf("%s-%d", proto, spec.Port)
+	}
+
+	transport := normalizeTransport(proto, spec.Transport)
+	security := normalizeSecurity(proto, spec.Security)
+	settings := parseJSONObject(spec.SettingsJSON)
+	stream := parseJSONObject(spec.StreamJSON)
+	if stNet := strings.ToLower(getString(stream, "network")); stNet != "" && spec.Transport == "" {
+		transport = stNet
+	}
+	if stSec := strings.ToLower(getString(stream, "security")); stSec != "" && spec.Security == "" {
+		security = stSec
+	}
+
+	cred := resolveEffectiveCredential(spec, settings)
+	tlsMeta := extractTLSReality(spec, stream, security)
+
+	out := map[string]any{
+		"tag":         name,
+		"server":      host,
+		"server_port": spec.Port,
+	}
+
+	if tlsMeta.isTLS && proto != "wireguard" && proto != "ss" {
+		tlsObj := map[string]any{"enabled": true}
+		if tlsMeta.sni != "" {
+			tlsObj["server_name"] = tlsMeta.sni
+		}
+		if len(tlsMeta.alpn) > 0 {
+			tlsObj["alpn"] = tlsMeta.alpn
+		}
+		if tlsMeta.isReality {
+			tlsObj["reality"] = map[string]any{
+				"enabled":    true,
+				"public_key": tlsMeta.publicKey,
+				"short_id":   tlsMeta.shortID,
+			}
+			tlsObj["utls"] = map[string]any{
+				"enabled":     true,
+				"fingerprint": fallbackStr(tlsMeta.fingerprint, "chrome"),
+			}
+		}
+		out["tls"] = tlsObj
+	}
+
+	switch proto {
+	case "vless":
+		out["type"] = "vless"
+		out["uuid"] = cred.UUID
+		if cred.Flow != "" && (transport == "raw" || transport == "tcp") && tlsMeta.isTLS {
+			out["flow"] = cred.Flow
+		}
+	case "vmess":
+		out["type"] = "vmess"
+		out["uuid"] = cred.UUID
+	case "trojan":
+		out["type"] = "trojan"
+		out["password"] = cred.Password
+	case "anytls":
+		out["type"] = "anytls"
+		out["password"] = cred.Password
+	case "hysteria2":
+		out["type"] = "hysteria2"
+		out["password"] = cred.Password
+	case "ss":
+		cipher, pass := resolveSSPassword(settings, cred)
+		out["type"] = "shadowsocks"
+		out["method"] = cipher
+		out["password"] = pass
+	case "naive":
+		out["type"] = "naive"
+		out["username"] = cred.Username
+		out["password"] = cred.Password
+	case "masque":
+		out["type"] = "masque"
+		if masqueUser := resolveMasqueUsername(spec.Tag, cred); masqueUser != "" {
+			out["username"] = masqueUser
+		}
+		if cred.Password != "" {
+			out["password"] = cred.Password
+		}
+	case "snell":
+		version, _, _, _ := extractSnellParams(settings)
+		out["type"] = "snell"
+		out["psk"] = cred.PSK
+		out["version"] = version
+	case "wireguard":
+		_, _, allowedIPs, pubKey, privKey, mtu, reserved := extractWireGuardDetails(settings, cred)
+		out["type"] = "wireguard"
+		if len(allowedIPs) > 0 {
+			out["local_address"] = allowedIPs
+		}
+		if privKey != "" {
+			out["private_key"] = privKey
+		}
+		if pubKey != "" {
+			out["peer_public_key"] = pubKey
+		}
+		if mtu > 0 {
+			out["mtu"] = mtu
+		}
+		if len(reserved) == 3 {
+			out["reserved"] = reserved
+		}
+	default:
+		out["type"] = proto
+	}
+	return out, nil
+}
+
+// BuildWireGuardConfig renders a standard WireGuard INI client profile using the persisted
+// peer allocation (when attached to spec.Credential) so client and server never drift.
+func BuildWireGuardConfig(spec InboundProxySpec) (string, error) {
+	if normalizeProtocol(spec.Protocol) != "wireguard" {
+		return "", fmt.Errorf("expected wireguard protocol, got %q", spec.Protocol)
+	}
+	host := strings.TrimSpace(spec.Host)
+	if host == "" {
+		return "", errors.New("host is required")
+	}
+	settings := parseJSONObject(spec.SettingsJSON)
+	cred := resolveEffectiveCredential(spec, settings)
+	_, _, allowedIPs, pubKey, privKey, mtu, _ := extractWireGuardDetails(settings, cred)
+
+	var b strings.Builder
+	b.WriteString("[Interface]\n")
+	if privKey != "" {
+		fmt.Fprintf(&b, "PrivateKey = %s\n", privKey)
+	}
+	if len(allowedIPs) > 0 {
+		fmt.Fprintf(&b, "Address = %s\n", strings.Join(allowedIPs, ", "))
+	}
+	if mtu > 0 {
+		fmt.Fprintf(&b, "MTU = %d\n", mtu)
+	}
+	b.WriteString("\n[Peer]\n")
+	if pubKey != "" {
+		fmt.Fprintf(&b, "PublicKey = %s\n", pubKey)
+	}
+	fmt.Fprintf(&b, "Endpoint = %s\n", formatHostPort(host, spec.Port))
+	b.WriteString("AllowedIPs = 0.0.0.0/0, ::/0\n")
+	return b.String(), nil
 }

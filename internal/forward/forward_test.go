@@ -106,6 +106,9 @@ func (m *mockDispatcher) RequestCommand(ctx context.Context, serverID int64, msg
 	if fn != nil {
 		return fn(ctx, serverID, msgType, payload)
 	}
+	if msgType == MsgForwardSync {
+		return json.RawMessage(`{"ok":true}`), nil
+	}
 	return nil, errors.New("no mock handler")
 }
 

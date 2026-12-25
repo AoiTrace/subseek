@@ -1,0 +1,32 @@
+meta {
+  name: 21 Alice Switch To Full Pkg Denied
+  type: http
+  seq: 21
+}
+
+put {
+  url: {{baseUrl}}/api/user/forward/rules/{{aliceRuleId}}
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+body:json {
+  {
+    "user_package_id": {{aliceUserPkgFullId}},
+    "chain_id": "{{allowedChainId}}",
+    "target_host": "1.1.1.1",
+    "target_port": 8080,
+    "protocol": "tcp",
+    "remark": "bruno switch to full pkg should fail"
+  }
+}
+
+tests {
+  test("P0-02: cross-package switch into full-quota package is rejected (403)", function() {
+    expect(res.status).to.equal(403);
+  });
+}

@@ -1,0 +1,27 @@
+meta {
+  name: 09 Check Version 0.1.0
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/api/admin/update/check
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("P1-10: server reports version 0.1.0 when update check succeeds", function() {
+    if (res.status === 200) {
+      expect(res.body.current_version).to.equal("0.1.0");
+    } else {
+      // /api/admin/update/check depends on external GitHub API; allow offline failure cleanly.
+      expect(res.status).to.equal(500);
+      expect(String((res.body && res.body.error) || "")).to.include("检查更新失败");
+    }
+  });
+}

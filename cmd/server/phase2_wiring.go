@@ -366,10 +366,29 @@ func wirePhase2Services(
 
 	// 10. Wire live AgentHub event callbacks into forward, federation, and probe services.
 	rt.Hub.OnForwardStatus(func(serverID int64, fs agenthub.ForwardStatusPayload) {
+		var rules []forward.ForwardRuleStatus
+		if len(fs.Rules) > 0 {
+			rules = make([]forward.ForwardRuleStatus, 0, len(fs.Rules))
+			for _, r := range fs.Rules {
+				rules = append(rules, forward.ForwardRuleStatus{
+					ID:          r.ID,
+					Active:      r.Active,
+					State:       r.State,
+					ActiveConns: r.ActiveConns,
+					BytesUp:     r.BytesUp,
+					BytesDown:   r.BytesDown,
+					RealIPMode:  r.RealIPMode,
+					Note:        r.Note,
+					Error:       r.Error,
+				})
+			}
+		}
 		forwardSvc.HandleForwardStatus(serverID, forward.AgentForwardStatusPayload{
+			OK:           fs.OK,
 			Version:      fs.Version,
 			ActiveEngine: fs.ActiveEngine,
 			RuleBytes:    fs.RuleBytes,
+			Rules:        rules,
 			Error:        fs.Error,
 		})
 	})
@@ -413,18 +432,6 @@ func wirePhase2Services(
 			LimitBytes: limitBytes,
 		})
 	})
-	var fwdStatsMu sync.Mutex
-	fwdStatsLocks := make(map[int64]*sync.Mutex)
-	getFwdStatsLock := func(serverID int64) *sync.Mutex {
-		fwdStatsMu.Lock()
-		defer fwdStatsMu.Unlock()
-		mu, ok := fwdStatsLocks[serverID]
-		if !ok {
-			mu = &sync.Mutex{}
-			fwdStatsLocks[serverID] = mu
-		}
-		return mu
-	}
 	rt.Hub.OnStatsReportE(func(ctx context.Context, serverID int64, report agenthub.StatsReportPayload) error {
 		if bgCtx.Err() != nil {
 			return bgCtx.Err()
@@ -432,14 +439,14 @@ func wirePhase2Services(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		mu := getFwdStatsLock(serverID)
-		mu.Lock()
-		defer mu.Unlock()
-		if bgCtx.Err() != nil {
-			return bgCtx.Err()
+		// Preserve outer RunInStatsTx context when present so post-commit hooks registered
+		// via storage.OnTxCommit are not canceled when this callback returns before tx.Commit().
+		cbCtx := ctx
+		if storage.TxCommitHooksFromContext(ctx) == nil {
+			var cancel context.CancelFunc
+			cbCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
 		}
-		cbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
 
 		// ForwardDeltas -> rule/hop counters, 8D ledger, and forward_multiplier user package billing.
 		if len(report.ForwardDeltas) > 0 {
@@ -518,6 +525,12 @@ func (d *agentHubForwardDispatcher) DispatchCommand(ctx context.Context, serverI
 }
 
 func (d *agentHubForwardDispatcher) RequestCommand(ctx context.Context, serverID int64, msgType string, payload any, timeout time.Duration) (json.RawMessage, error) {
+	if msgType == forward.MsgForwardSync && !d.hub.IsServerConnected(serverID) {
+		if _, err := d.hub.DispatchCommand(ctx, serverID, msgType, payload); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
 	env, err := d.hub.RequestCommand(ctx, serverID, msgType, payload, timeout)
 	if err != nil {
 		return nil, err
@@ -549,6 +562,7 @@ func (a *forwardLedgerAdapter) RecordForwardTraffic(ctx context.Context, entry f
 				UpBytes:        entry.UpBytes,
 				DownBytes:      entry.DownBytes,
 				BilledBytes:    entry.BilledBytes,
+				BilledKnown:    entry.BilledKnown,
 				OnlineIPs:      append([]string(nil), entry.ClientIPs...),
 				Hops: []ledger.HopEntry{
 					{HopIndex: entry.HopIndex, HopServerID: entry.HopServerID},

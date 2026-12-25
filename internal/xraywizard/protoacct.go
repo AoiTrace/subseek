@@ -12,16 +12,24 @@ import (
 	"strings"
 )
 
+var (
+	ErrDormantInboundNoUsers   = errors.New("inbound requires active users and is dormant with zero credentials")
+	ErrDynamicDeltaUnsupported = errors.New("dynamic account delta unsupported; full config sync required")
+)
+
 // ProtocolCredInput holds package/user credentials compiled into Xray inbound settings or dynamic deltas.
 type ProtocolCredInput struct {
-	UserPackageID    int64
-	Username         string
-	CredentialEmail  string
-	RuntimeEmail     string
-	CredentialUUID   string
-	CredentialSecret string
-	Flow             string
-	Level            int
+	UserPackageID       int64
+	Username            string
+	CredentialEmail     string
+	RuntimeEmail        string
+	CredentialUUID      string
+	CredentialSecret    string
+	Flow                string
+	Level               int
+	AllocatedAllowedIPs []string
+	WireGuardPublicKey  string
+	WireGuardPrivateKey string
 }
 
 func normalizeProtoKey(protocol string) string {
@@ -32,7 +40,7 @@ func normalizeProtoKey(protocol string) string {
 		return "socks"
 	case "wg":
 		return "wireguard"
-	case "ss":
+	case "ss", "ss2022", "shadowsocks_2022", "shadowsocks-2022":
 		return "shadowsocks"
 	case "naiveproxy":
 		return "naive"
@@ -132,12 +140,7 @@ func ss2022KeyLen(method string) int {
 // DeriveWireGuardClientIdentity deterministically derives a clamped Curve25519 private key,
 // corresponding X25519 public key, and a /32 peer IPv4 inside serverAddresses avoiding the server IP.
 func DeriveWireGuardClientIdentity(secret string, peerOrdinal int, serverAddresses []string) (privKey, pubKey string, allowedIPs []string, err error) {
-	sum := sha256.Sum256([]byte("subseek-wg:" + secret))
-	sum[0] &= 248
-	sum[31] &= 127
-	sum[31] |= 64
-	privKey = base64.StdEncoding.EncodeToString(sum[:])
-	pubKey, err = DeriveWireGuardPublicKey(privKey)
+	privKey, pubKey, err = DeriveWireGuardClientKeypair(secret)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -250,12 +253,17 @@ func parseSettingsObject(raw string) map[string]any {
 
 func firstMapEntry(m map[string]any, keys ...string) map[string]any {
 	for _, k := range keys {
-		arr, ok := m[k].([]any)
-		if !ok || len(arr) == 0 {
-			continue
-		}
-		if item, ok := arr[0].(map[string]any); ok {
-			return item
+		switch arr := m[k].(type) {
+		case []any:
+			if len(arr) > 0 {
+				if item, ok := arr[0].(map[string]any); ok {
+					return item
+				}
+			}
+		case []map[string]any:
+			if len(arr) > 0 {
+				return arr[0]
+			}
 		}
 	}
 	return nil
@@ -321,13 +329,9 @@ func mapStringSlice(m map[string]any, key string) []string {
 
 func resolveRuntimeEmail(inboundTag string, cred ProtocolCredInput) string {
 	if strings.TrimSpace(cred.RuntimeEmail) != "" {
-		return strings.TrimSpace(cred.RuntimeEmail)
+		return EncodeRuntimeEmail("", cred.RuntimeEmail)
 	}
-	base := resolveBaseEmail(cred)
-	if strings.TrimSpace(inboundTag) != "" && base != "" {
-		return strings.TrimSpace(inboundTag) + "::" + base
-	}
-	return base
+	return EncodeRuntimeEmail(inboundTag, resolveBaseEmail(cred))
 }
 
 func resolveBaseEmail(cred ProtocolCredInput) string {
@@ -337,7 +341,8 @@ func resolveBaseEmail(cred ProtocolCredInput) string {
 	if strings.TrimSpace(cred.Username) != "" {
 		return strings.TrimSpace(cred.Username)
 	}
-	return strings.TrimSpace(cred.RuntimeEmail)
+	_, base := DecodeRuntimeEmail(cred.RuntimeEmail)
+	return base
 }
 
 func sanitizeNoColon(s string) string {
@@ -419,6 +424,10 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 	settings := parseSettingsObject(settingsJSON)
 	containerKey := AccountContainerKey(proto)
 
+	if ShouldOmitDormantInbound(protocol, settingsJSON, len(creds)) {
+		return nil, fmt.Errorf("%w: %s inbound %q", ErrDormantInboundNoUsers, proto, inboundTag)
+	}
+
 	// Extract inbound-level parameters that live inside legacy account arrays before overwriting them.
 	snellVersion, snellObfsMode, snellObfsHost, snellV6Mode := 4, "", "", ""
 	ssMethod := ""
@@ -479,7 +488,10 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 			settings["network"] = "tcp,udp"
 		}
 		if IsSS2022Method(ssMethod) {
-			if err := ValidateShadowsocksMethod(ssMethod, len(creds) > 0); err != nil {
+			if len(creds) == 0 {
+				return nil, fmt.Errorf("%w: shadowsocks 2022 inbound %q", ErrDormantInboundNoUsers, inboundTag)
+			}
+			if err := ValidateShadowsocksMethod(ssMethod, true); err != nil {
 				return nil, err
 			}
 			srvPass := mapString(settings, "password")
@@ -489,11 +501,6 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 					return nil, err
 				}
 				settings["password"] = generated
-			}
-			if len(creds) == 0 {
-				// Omit clients so buildShadowsocks2022 takes single-user ServerConfig branch cleanly.
-				delete(settings, "clients")
-				return settings, nil
 			}
 			clients := make([]map[string]any, 0, len(creds))
 			for _, c := range creds {
@@ -659,7 +666,7 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 		for _, c := range creds {
 			users = append(users, map[string]any{
 				"pass":  c.CredentialSecret,
-				"email": sanitizeNoColon(resolveRuntimeEmail(inboundTag, c)),
+				"email": resolveRuntimeEmail(inboundTag, c),
 				"level": c.Level,
 			})
 		}
@@ -675,22 +682,32 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 			settings["mtu"] = 1420
 		}
 		usedIPs := make(map[string]bool, len(creds))
+		for _, c := range creds {
+			for _, ip := range c.AllocatedAllowedIPs {
+				usedIPs[ip] = true
+			}
+		}
 		peers := make([]map[string]any, 0, len(creds))
 		for i, c := range creds {
 			var pubKey string
 			var allowedIPs []string
 			var err error
-			for offset := 0; ; offset++ {
-				_, pubKey, allowedIPs, err = DeriveWireGuardClientIdentity(c.CredentialSecret, i+offset, addrs)
-				if err != nil {
-					return nil, err
-				}
-				if !usedIPs[allowedIPs[0]] {
-					usedIPs[allowedIPs[0]] = true
-					break
-				}
-				if offset > 65536 {
-					return nil, fmt.Errorf("%w: wireguard subnet exhausted", ErrValidationFailed)
+			if c.WireGuardPublicKey != "" && len(c.AllocatedAllowedIPs) > 0 {
+				pubKey = c.WireGuardPublicKey
+				allowedIPs = append([]string(nil), c.AllocatedAllowedIPs...)
+			} else {
+				for offset := 0; ; offset++ {
+					_, pubKey, allowedIPs, err = DeriveWireGuardClientIdentity(c.CredentialSecret, i+offset, addrs)
+					if err != nil {
+						return nil, err
+					}
+					if !usedIPs[allowedIPs[0]] {
+						usedIPs[allowedIPs[0]] = true
+						break
+					}
+					if offset > 65536 {
+						return nil, fmt.Errorf("%w: wireguard subnet exhausted", ErrValidationFailed)
+					}
 				}
 			}
 			peers = append(peers, map[string]any{
@@ -841,34 +858,8 @@ func BuildDeltaAccountJSON(protocol, settingsJSON, transport, security string, c
 			"level": cred.Level,
 		}
 
-	case "masque":
-		obj = map[string]any{
-			"pass":  cred.CredentialSecret,
-			"email": sanitizeNoColon(email),
-			"level": cred.Level,
-		}
-
-	case "wireguard":
-		addrs := mapStringSlice(settings, "address")
-		if len(addrs) == 0 {
-			addrs = []string{"10.0.0.1/24"}
-		}
-		_, pubKey, allowedIPs, err := DeriveWireGuardClientIdentity(cred.CredentialSecret, 0, addrs)
-		if err != nil {
-			return nil, err
-		}
-		obj = map[string]any{
-			"publicKey":  pubKey,
-			"allowedIPs": allowedIPs,
-			"level":      cred.Level,
-			"email":      email,
-		}
-
-	case "socks", "http":
-		obj = map[string]any{
-			"user": resolveBaseEmail(cred),
-			"pass": cred.CredentialSecret,
-		}
+	case "masque", "wireguard", "socks", "http":
+		return nil, fmt.Errorf("%w: %s", ErrDynamicDeltaUnsupported, proto)
 
 	default:
 		return nil, fmt.Errorf("%w: unsupported delta protocol %q", ErrInvalidCombination, protocol)

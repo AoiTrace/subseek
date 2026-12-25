@@ -10,9 +10,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
-const statsReportRetentionSec = 7 * 24 * 3600
+const statsReportRetentionSec = 30 * 24 * 3600
 
 var (
 	ErrServerNotFound      = errors.New("server not found")
@@ -52,12 +54,22 @@ type StatsReportChecker interface {
 	HasProcessedStatsReport(ctx context.Context, serverID int64, reportID string) (bool, error)
 }
 
+// StatsTxRunner executes claim, downstream callbacks, and server traffic updates inside
+// ONE atomic SQLite write transaction (BEGIN IMMEDIATE write-first semantics).
+type StatsTxRunner interface {
+	RunInStatsTx(ctx context.Context, serverID int64, reportID string, nowUnix int64, fn func(txCtx context.Context) error) (alreadyProcessed bool, err error)
+}
+
 // EnsureSchema idempotently adds servers.last_config_hash and creates processed_stats_reports.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return errors.New("agenthub: db is nil")
 	}
-	if _, err := db.ExecContext(ctx, `
+	return ensureSchemaDBTX(ctx, db)
+}
+
+func ensureSchemaDBTX(ctx context.Context, q storage.DBTX) error {
+	if _, err := q.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS processed_stats_reports (
 			server_id    INTEGER NOT NULL,
 			report_id    TEXT NOT NULL,
@@ -66,7 +78,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 		)`); err != nil {
 		return fmt.Errorf("agenthub: create processed_stats_reports: %w", err)
 	}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(servers)`)
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(servers)`)
 	if err != nil {
 		return err
 	}
@@ -95,7 +107,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	}
 	_ = rows.Close()
 	if hasTable && !hasLastHash {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE servers ADD COLUMN last_config_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := q.ExecContext(ctx, `ALTER TABLE servers ADD COLUMN last_config_hash TEXT NOT NULL DEFAULT ''`); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				return fmt.Errorf("agenthub: migrate servers.last_config_hash: %w", err)
 			}
@@ -109,6 +121,7 @@ type SQLServerStore struct {
 	db         *sql.DB
 	schemaMu   sync.Mutex
 	schemaOK   bool
+	statsMu    sync.Mutex
 	claimCount atomic.Uint64
 }
 
@@ -123,11 +136,19 @@ func (s *SQLServerStore) ensureSchema(ctx context.Context) error {
 	if s.schemaOK {
 		return nil
 	}
-	if err := EnsureSchema(ctx, s.db); err != nil {
+	if err := ensureSchemaDBTX(ctx, storage.DBTXFromContext(ctx, s.db)); err != nil {
 		return err
 	}
 	s.schemaOK = true
 	return nil
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is locked")
 }
 
 const serverSelectCols = `id, name, host, agent_domain, backup_master_urls, group_id, role, comm_mode, xray_mode,
@@ -286,7 +307,7 @@ func (s *SQLServerStore) ListServers(ctx context.Context) ([]ServerRecord, error
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+serverSelectCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `SELECT `+serverSelectCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +327,7 @@ func (s *SQLServerStore) GetServerByID(ctx context.Context, id int64) (*ServerRe
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE id = ?`, id)
+	row := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE id = ?`, id)
 	rec, err := scanServer(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrServerNotFound
@@ -318,7 +339,7 @@ func (s *SQLServerStore) GetServerByTokenHash(ctx context.Context, tokenHash str
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE token_hash = ?`, tokenHash)
+	row := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT `+serverSelectCols+` FROM servers WHERE token_hash = ?`, tokenHash)
 	rec, err := scanServer(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrServerNotFound
@@ -517,13 +538,28 @@ func (s *SQLServerStore) UpdateServerRegister(ctx context.Context, id int64, age
 }
 
 func (s *SQLServerStore) AddServerTraffic(ctx context.Context, id int64, upDelta, downDelta int64) error {
+	if tx := storage.TxFromContext(ctx); tx != nil {
+		return s.AddServerTrafficTx(ctx, tx, id, upDelta, downDelta)
+	}
+	return s.addServerTrafficExec(ctx, s.db, id, upDelta, downDelta)
+}
+
+// AddServerTrafficTx increments server traffic counters inside the provided transaction.
+func (s *SQLServerStore) AddServerTrafficTx(ctx context.Context, tx *sql.Tx, id int64, upDelta, downDelta int64) error {
+	if tx == nil {
+		return s.addServerTrafficExec(ctx, s.db, id, upDelta, downDelta)
+	}
+	return s.addServerTrafficExec(ctx, tx, id, upDelta, downDelta)
+}
+
+func (s *SQLServerStore) addServerTrafficExec(ctx context.Context, q storage.DBTX, id int64, upDelta, downDelta int64) error {
 	if upDelta < 0 {
 		upDelta = 0
 	}
 	if downDelta < 0 {
 		downDelta = 0
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := q.ExecContext(ctx,
 		`UPDATE servers SET traffic_used_up = traffic_used_up + ?, traffic_used_down = traffic_used_down + ?, updated_at = ? WHERE id = ?`,
 		upDelta, downDelta, time.Now().UTC(), id,
 	)
@@ -634,7 +670,7 @@ func (s *SQLServerStore) HasProcessedStatsReport(ctx context.Context, serverID i
 		return false, err
 	}
 	var one int
-	err := s.db.QueryRowContext(ctx,
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx,
 		`SELECT 1 FROM processed_stats_reports WHERE server_id = ? AND report_id = ? LIMIT 1`,
 		serverID, id).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -642,6 +678,44 @@ func (s *SQLServerStore) HasProcessedStatsReport(ctx context.Context, serverID i
 	}
 	if err != nil {
 		return false, err
+	}
+	return true, nil
+}
+
+// ClaimStatsReportTx atomically claims (server_id, report_id) inside tx.
+// Returns newlyClaimed=true if this call inserted the claim row, or false if it was already claimed (or reportID is empty).
+func (s *SQLServerStore) ClaimStatsReportTx(ctx context.Context, tx *sql.Tx, serverID int64, reportID string, nowUnix int64) (newlyClaimed bool, err error) {
+	id := strings.TrimSpace(reportID)
+	if id == "" {
+		return false, nil
+	}
+	if tx == nil {
+		return s.claimStatsReportExec(ctx, s.db, serverID, id, nowUnix)
+	}
+	return s.claimStatsReportExec(ctx, tx, serverID, id, nowUnix)
+}
+
+func (s *SQLServerStore) claimStatsReportExec(ctx context.Context, q storage.DBTX, serverID int64, id string, nowUnix int64) (bool, error) {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().UTC().Unix()
+	}
+	res, err := q.ExecContext(ctx,
+		`INSERT OR IGNORE INTO processed_stats_reports (server_id, report_id, processed_at) VALUES (?, ?, ?)`,
+		serverID, id, nowUnix)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if aff == 0 {
+		return false, nil
+	}
+	if s.claimCount.Add(1)%100 == 0 {
+		_, _ = q.ExecContext(ctx,
+			`DELETE FROM processed_stats_reports WHERE processed_at < ?`,
+			nowUnix-statsReportRetentionSec)
 	}
 	return true, nil
 }
@@ -656,26 +730,93 @@ func (s *SQLServerStore) ClaimStatsReport(ctx context.Context, serverID int64, r
 	if err := s.ensureSchema(ctx); err != nil {
 		return false, err
 	}
-	if nowUnix <= 0 {
-		nowUnix = time.Now().UTC().Unix()
+	if tx := storage.TxFromContext(ctx); tx != nil {
+		newlyClaimed, err := s.ClaimStatsReportTx(ctx, tx, serverID, id, nowUnix)
+		if err != nil {
+			return false, err
+		}
+		return !newlyClaimed, nil
 	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO processed_stats_reports (server_id, report_id, processed_at) VALUES (?, ?, ?)`,
-		serverID, id, nowUnix)
+	newlyClaimed, err := s.claimStatsReportExec(ctx, s.db, serverID, id, nowUnix)
 	if err != nil {
 		return false, err
 	}
-	aff, err := res.RowsAffected()
+	return !newlyClaimed, nil
+}
+
+// RunInStatsTx serializes stats ingestion for this SQLite store, begins a write transaction
+// with BEGIN IMMEDIATE semantics (write statement first via ClaimStatsReportTx or lock update),
+// executes fn(txCtx) with the shared *sql.Tx and post-commit hook collector attached,
+// rolls back atomically on any error, and runs post-commit hooks strictly after tx.Commit().
+func (s *SQLServerStore) RunInStatsTx(ctx context.Context, serverID int64, reportID string, nowUnix int64, fn func(txCtx context.Context) error) (bool, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return false, err
+	}
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+
+	runCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+
+	var (
+		tx  *sql.Tx
+		err error
+	)
+	for attempt := 0; attempt < 8; attempt++ {
+		tx, err = s.db.BeginTx(runCtx, nil)
+		if err == nil {
+			break
+		}
+		if !isSQLiteBusy(err) {
+			return false, err
+		}
+		select {
+		case <-runCtx.Done():
+			return false, runCtx.Err()
+		case <-time.After(time.Duration(attempt+1) * 10 * time.Millisecond):
+		}
+	}
 	if err != nil {
 		return false, err
 	}
-	if aff == 0 {
-		return true, nil
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	trimmedID := strings.TrimSpace(reportID)
+	if trimmedID != "" {
+		newlyClaimed, cerr := s.ClaimStatsReportTx(runCtx, tx, serverID, trimmedID, nowUnix)
+		if cerr != nil {
+			return false, cerr
+		}
+		if !newlyClaimed {
+			return true, nil
+		}
+	} else {
+		// Acquire SQLite RESERVED write lock before any downstream SELECT reads.
+		if _, lerr := tx.ExecContext(runCtx, `UPDATE servers SET updated_at = updated_at WHERE id = ?`, serverID); lerr != nil {
+			return false, lerr
+		}
 	}
-	if s.claimCount.Add(1)%100 == 0 {
-		_, _ = s.db.ExecContext(ctx,
-			`DELETE FROM processed_stats_reports WHERE processed_at < ?`,
-			nowUnix-statsReportRetentionSec)
+
+	hooks := storage.NewTxCommitHooks()
+	txCtx := storage.WithTxCommitHooks(storage.WithTx(runCtx, tx), hooks)
+	if fn != nil {
+		if ferr := fn(txCtx); ferr != nil {
+			return false, ferr
+		}
 	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, cerr
+	}
+	committed = true
+	hooks.Run()
 	return false, nil
 }

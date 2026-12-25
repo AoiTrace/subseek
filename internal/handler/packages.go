@@ -96,7 +96,7 @@ func handleAdminPackageItem(w http.ResponseWriter, r *http.Request, svc *billing
 	if len(parts) == 2 && parts[1] == "nodes" {
 		switch r.Method {
 		case http.MethodGet:
-			nodes, err := svc.ListPackageNodes(r.Context(), id)
+			nodes, err := svc.ListPackageNodesAdmin(r.Context(), id)
 			if err != nil {
 				writeBillingError(w, err)
 				return
@@ -114,7 +114,11 @@ func handleAdminPackageItem(w http.ResponseWriter, r *http.Request, svc *billing
 				writeBillingError(w, err)
 				return
 			}
-			nodes, _ := svc.ListPackageNodes(r.Context(), id)
+			nodes, err := svc.ListPackageNodesAdmin(r.Context(), id)
+			if err != nil {
+				writeBillingError(w, err)
+				return
+			}
 			respondJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 		default:
 			methodNotAllowed(w, http.MethodGet, http.MethodPut)

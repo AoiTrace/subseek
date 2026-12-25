@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import {
   copyToClipboard,
   createInbound,
@@ -522,13 +523,19 @@ export function InboundWizardDialog({
       return createInbound(payload)
     },
     onSuccess: (res) => {
-      toast.success(
-        editing
-          ? '入站规则已更新'
-          : res.nginx_deploy_msg
-            ? '入站已创建并触发自偷 Nginx 下发'
-            : '入站规则已创建'
-      )
+      const warned = notifyNodeSyncWarnings(res, {
+        title: editing ? '入站规则已更新，但节点同步失败' : '入站规则已创建，但节点同步失败',
+        onReconciled: onSaved,
+      })
+      if (!warned) {
+        toast.success(
+          editing
+            ? '入站规则已更新'
+            : res.nginx_deploy_msg
+              ? '入站已创建并触发自偷 Nginx 下发'
+              : '入站规则已创建'
+        )
+      }
       onOpenChange(false)
       onSaved()
     },

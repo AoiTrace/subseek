@@ -1,5 +1,7 @@
 package xraywizard
 
+import "strings"
+
 // CombinationSpec defines one valid (Protocol, Transport, Security) tuple in the 3-step wizard.
 type CombinationSpec struct {
 	ID            string   `json:"id"`
@@ -314,4 +316,51 @@ func normalizeTuple(protocol, transport, security string) (string, string, strin
 		}
 	}
 	return protocol, transport, security
+}
+
+// RequiresActiveUsersForListen reports whether an inbound protocol/settings requires >= 1 active
+// user credential to instantiate cleanly in Xray-core-mmwx (or to avoid degrading SS2022 into
+// single-user static server-key mode).
+func RequiresActiveUsersForListen(protocol, settingsJSON string) bool {
+	proto := normalizeProtoKey(protocol)
+	switch proto {
+	case "naive", "snell", "mieru":
+		return true
+	case "shadowsocks":
+		if strings.Contains(strings.ToLower(strings.TrimSpace(protocol)), "2022") {
+			return true
+		}
+		return IsSS2022Method(resolveShadowsocksMethod(parseSettingsObject(settingsJSON)))
+	default:
+		return false
+	}
+}
+
+// ShouldOmitDormantInbound reports whether an inbound should be omitted from runtime Xray config
+// when activeCredCount is zero.
+func ShouldOmitDormantInbound(protocol, settingsJSON string, activeCredCount int) bool {
+	return activeCredCount <= 0 && RequiresActiveUsersForListen(protocol, settingsJSON)
+}
+
+// SupportsDynamicAccountDelta reports whether protocol supports incremental hot account deltas.
+// MASQUE, WireGuard, SOCKS5, and HTTP always require a full config sync.
+func SupportsDynamicAccountDelta(protocol, settingsJSON string) bool {
+	_ = settingsJSON
+	switch normalizeProtoKey(protocol) {
+	case "masque", "wireguard", "socks", "http":
+		return false
+	case "vless", "vmess", "trojan", "hysteria", "anytls", "shadowsocks", "snell", "mieru", "naive", "ssh":
+		return true
+	default:
+		return false
+	}
+}
+
+// RequiresFullSyncForCredentialChange reports whether transitioning active users between
+// prevActiveUsers and nextActiveUsers requires a full Xray config sync instead of a hot delta.
+func RequiresFullSyncForCredentialChange(protocol, settingsJSON string, prevActiveUsers, nextActiveUsers int) bool {
+	if !SupportsDynamicAccountDelta(protocol, settingsJSON) {
+		return true
+	}
+	return ShouldOmitDormantInbound(protocol, settingsJSON, 0) && (prevActiveUsers <= 0 || nextActiveUsers <= 0)
 }

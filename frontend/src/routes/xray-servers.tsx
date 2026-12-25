@@ -31,6 +31,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import {
   batchAddServerFlags,
   batchUpdateGeodata,
@@ -365,10 +366,19 @@ function XrayServersPage() {
 
   const deleteServerMutation = useMutation({
     mutationFn: deleteServer,
-    onSuccess: () => {
-      toast.success('服务器已删除')
-      void queryClient.invalidateQueries({ queryKey: ['servers'] })
-      void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void queryClient.invalidateQueries({ queryKey: ['servers'] })
+        void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '服务器已删除，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success('服务器已删除')
+      }
+      invalidate()
     },
     onError: handleServerError,
   })
@@ -406,10 +416,19 @@ function XrayServersPage() {
 
   const deleteInboundMutation = useMutation({
     mutationFn: deleteInbound,
-    onSuccess: () => {
-      toast.success('入站已删除')
-      void queryClient.invalidateQueries({ queryKey: ['xray-inbounds'] })
-      void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void queryClient.invalidateQueries({ queryKey: ['xray-inbounds'] })
+        void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '入站已删除，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success('入站已删除')
+      }
+      invalidate()
     },
     onError: handleServerError,
   })

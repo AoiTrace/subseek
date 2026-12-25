@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import { profileQueryFn } from '@/lib/profile'
 import {
   claimRemoteInbounds,
@@ -137,8 +138,14 @@ function MigrateLegacyPage() {
       const picked = candidates.filter((c) => selectedTags.has(c.tag))
       return claimRemoteInbounds(Number(scanServerId), picked)
     },
-    onSuccess: (claimed) => {
-      toast.success(`已成功认领 ${claimed.length} 个入站至控制台`)
+    onSuccess: (res) => {
+      const claimed = res.claimed ?? []
+      const warned = notifyNodeSyncWarnings(res, {
+        title: `已认领 ${claimed.length} 个入站，但部分节点同步失败`,
+      })
+      if (!warned) {
+        toast.success(`已成功认领 ${claimed.length} 个入站至控制台`)
+      }
       setCandidates((prev) =>
         prev.map((c) =>
           selectedTags.has(c.tag) ? { ...c, already_managed: true, conflict_reason: 'tag_exists' } : c

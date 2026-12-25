@@ -121,39 +121,57 @@ func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, reso
 	}
 	defer rows.Close()
 
-	items := make([]UserInboundURIItem, 0)
+	type pendingURI struct {
+		item            UserInboundURIItem
+		credUUID        string
+		credSecret      string
+		remark          string
+		portRange       string
+		settingsJSON    string
+		streamJSON      string
+		selfStealDomain string
+	}
+	pending := make([]pendingURI, 0)
 	for rows.Next() {
-		var (
-			item                          UserInboundURIItem
-			credUUID, credSecret          string
-			remark, portRange             string
-			settingsJSON, streamJSON      string
-			selfStealDomain, customName   string
-		)
+		var p pendingURI
+		var customName string
 		if err := rows.Scan(
-			&item.UserPackageID, &item.Username, &item.PackageID, &item.PackageName, &item.Label,
-			&item.CredentialEmail, &credUUID, &credSecret,
-			&item.InboundID, &item.ServerID, &item.InboundTag, &remark, &item.Protocol, &item.Transport, &item.Security,
-			&item.Port, &portRange, &settingsJSON, &streamJSON, &selfStealDomain,
-			&item.ServerName, &item.Host,
+			&p.item.UserPackageID, &p.item.Username, &p.item.PackageID, &p.item.PackageName, &p.item.Label,
+			&p.item.CredentialEmail, &p.credUUID, &p.credSecret,
+			&p.item.InboundID, &p.item.ServerID, &p.item.InboundTag, &p.remark, &p.item.Protocol, &p.item.Transport, &p.item.Security,
+			&p.item.Port, &p.portRange, &p.settingsJSON, &p.streamJSON, &p.selfStealDomain,
+			&p.item.ServerName, &p.item.Host,
 			&customName,
 		); err != nil {
+			_ = rows.Close()
 			return nil, fmt.Errorf("scan user inbound uri row: %w", err)
 		}
 
 		nodeName := strings.TrimSpace(customName)
 		if nodeName == "" {
-			nodeName = strings.TrimSpace(remark)
+			nodeName = strings.TrimSpace(p.remark)
 		}
 		if nodeName == "" {
-			if item.ServerName != "" {
-				nodeName = item.ServerName + "-" + item.InboundTag
+			if p.item.ServerName != "" {
+				nodeName = p.item.ServerName + "-" + p.item.InboundTag
 			} else {
-				nodeName = item.InboundTag
+				nodeName = p.item.InboundTag
 			}
 		}
-		item.NodeName = nodeName
+		p.item.NodeName = nodeName
+		pending = append(pending, p)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate user inbound uris: %w", err)
+	}
+	// Release the DB connection before hydrateWireGuardCredential queries wireguard_peer_allocations
+	// (avoids deadlocking SQLite pools configured with SetMaxOpenConns(1)).
+	_ = rows.Close()
 
+	items := make([]UserInboundURIItem, 0, len(pending))
+	for _, p := range pending {
+		item := p.item
 		if resolver != nil {
 			if eHost, ePort, rewritten := resolver(ctx, item.InboundID, item.Host, item.Port); rewritten {
 				if strings.TrimSpace(eHost) != "" {
@@ -166,34 +184,33 @@ func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, reso
 			}
 		}
 
+		cred := UserCredential{
+			Email:    item.CredentialEmail,
+			UUID:     p.credUUID,
+			Password: p.credSecret,
+			PSK:      p.credSecret,
+			Username: item.CredentialEmail,
+		}
+		hydrateWireGuardCredential(ctx, db, item.InboundID, item.Protocol, p.settingsJSON, &cred, item.UserPackageID)
 		spec := InboundProxySpec{
 			InboundID:       item.InboundID,
 			ServerID:        item.ServerID,
 			Tag:             item.InboundTag,
-			Remark:          remark,
+			Remark:          p.remark,
 			Name:            item.NodeName,
 			Host:            item.Host,
 			Port:            item.Port,
-			PortRange:       portRange,
+			PortRange:       p.portRange,
 			Protocol:        item.Protocol,
 			Transport:       item.Transport,
 			Security:        item.Security,
-			SettingsJSON:    settingsJSON,
-			StreamJSON:      streamJSON,
-			SelfStealDomain: selfStealDomain,
-			Credential: UserCredential{
-				Email:    item.CredentialEmail,
-				UUID:     credUUID,
-				Password: credSecret,
-				PSK:      credSecret,
-				Username: item.CredentialEmail,
-			},
+			SettingsJSON:    p.settingsJSON,
+			StreamJSON:      p.streamJSON,
+			SelfStealDomain: p.selfStealDomain,
+			Credential:      cred,
 		}
 		item.URI = BuildShareURI(spec)
 		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate user inbound uris: %w", err)
 	}
 	return items, nil
 }

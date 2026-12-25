@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 const (
@@ -114,6 +116,7 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 		inboundSumBytes += up + down
 	}
 
+	inboundCache := make(map[string]int64)
 	for _, d := range report.UserDeltas {
 		up := maxInt64(0, d.UpBytes)
 		down := maxInt64(0, d.DownBytes)
@@ -122,7 +125,11 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 		username := strings.TrimSpace(d.Username)
 		upID := d.UserPackageID
 		if (username == "" || upID == 0) && strings.TrimSpace(d.Email) != "" {
-			if ru, rid, found, err := s.store.ResolveUserPackageByEmail(ctx, d.Email); err == nil && found {
+			ru, rid, found, err := s.store.ResolveUserPackageByEmail(ctx, d.Email)
+			if err != nil {
+				return err
+			}
+			if found {
 				if username == "" {
 					username = ru
 				}
@@ -133,9 +140,19 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 		}
 
 		inboundID := d.InboundID
-		if inboundID == 0 && strings.TrimSpace(d.InboundTag) != "" {
-			if rid, err := s.store.ResolveInboundID(ctx, report.ServerID, d.InboundTag); err == nil {
-				inboundID = rid
+		if inboundID == 0 {
+			tag := strings.TrimSpace(d.InboundTag)
+			if tag != "" {
+				if cachedID, ok := inboundCache[tag]; ok {
+					inboundID = cachedID
+				} else {
+					rid, err := s.store.ResolveInboundID(ctx, report.ServerID, tag)
+					if err != nil {
+						return err
+					}
+					inboundCache[tag] = rid
+					inboundID = rid
+				}
 			}
 		}
 
@@ -176,7 +193,7 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 		if hs, ok := s.store.(interface {
 			UpsertHourlyLedger(context.Context, HourlyLedgerUpsert) error
 		}); ok {
-			_ = hs.UpsertHourlyLedger(ctx, HourlyLedgerUpsert{
+			if herr := hs.UpsertHourlyLedger(ctx, HourlyLedgerUpsert{
 				LedgerHour:    hourKey,
 				ServerID:      report.ServerID,
 				Username:      username,
@@ -187,7 +204,9 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 				BilledBytes:   billed,
 				PeakUpBPS:     maxInt64(0, d.PeakUpBPS),
 				PeakDownBPS:   maxInt64(0, d.PeakDownBPS),
-			})
+			}); herr != nil {
+				return herr
+			}
 		}
 		hourUp += up
 		hourDown += down
@@ -217,6 +236,7 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 					HopServerID:   hop.HopServerID,
 					UplinkBytes:   up,
 					DownlinkBytes: down,
+					BilledBytes:   billed,
 					ConnCount:     d.ActiveConns,
 					PeakBPS:       peakBPS,
 					SeenAt:        ts,
@@ -249,7 +269,15 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 	}
 
 	if hourUp > 0 || hourDown > 0 || hourBilled > 0 {
-		s.recordHourly(hourKey, hourUp, hourDown, hourBilled)
+		// P0-01: Update in-memory hourly trend cache strictly after any enclosing tx commits.
+		if storage.TxFromContext(ctx) != nil {
+			hk, hu, hd, hb := hourKey, hourUp, hourDown, hourBilled
+			if !storage.OnTxCommit(ctx, func() { s.recordHourly(hk, hu, hd, hb) }) {
+				s.recordHourly(hk, hu, hd, hb)
+			}
+		} else {
+			s.recordHourly(hourKey, hourUp, hourDown, hourBilled)
+		}
 	}
 	return nil
 }

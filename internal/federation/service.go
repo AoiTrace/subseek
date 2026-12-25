@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // Service manages owner-side X25519 identity, share tokens, prefix-enforced inbounds/users,
@@ -306,7 +308,7 @@ func (s *Service) CreateShare(ctx context.Context, req CreateShareRequest) (*Cre
 
 // ListShares returns all owner-issued shares (never containing raw tokens or hashes).
 func (s *Service) ListShares(ctx context.Context) ([]Share, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `
 		SELECT sh.id, sh.name, sh.share_type, sh.server_id, sh.package_id, sh.fixed_inbound_prefix,
 		       sh.token_prefix, sh.traffic_limit_bytes, sh.traffic_used_up, sh.traffic_used_down,
 		       sh.reset_cycle, sh.reset_day, sh.last_reset_at, sh.server_multiplier,
@@ -571,7 +573,7 @@ func (s *Service) RecordShareTraffic(ctx context.Context, shareID, upDelta, down
 	if downDelta < 0 {
 		downDelta = 0
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		UPDATE federation_shares
 		SET traffic_used_up = traffic_used_up + ?, traffic_used_down = traffic_used_down + ?, updated_at = ?
 		WHERE id = ?`, upDelta, downDelta, s.nowFn().UTC(), shareID)

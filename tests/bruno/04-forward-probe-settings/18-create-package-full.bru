@@ -1,0 +1,38 @@
+meta {
+  name: 18 Create Package Full Quota
+  type: http
+  seq: 18
+}
+
+post {
+  url: {{baseUrl}}/api/admin/packages
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "allow_routed_exit": false,
+    "allow_self_forward": true,
+    "allowed_forward_chains": ["{{allowedChainId}}"],
+    "billing_direction": "both",
+    "bind_all_nodes": true,
+    "duration_days": 30,
+    "enabled": true,
+    "max_forward_rules": 1,
+    "name": "bruno-pkg-full",
+    "traffic_limit_bytes": 53687091200
+  }
+}
+
+tests {
+  test("P0-02: create package with max_forward_rules=1 for quota guard test", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.id).to.be.greaterThan(0);
+    bru.setVar("pkgFullId", res.body.id);
+  });
+}

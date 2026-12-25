@@ -390,10 +390,44 @@ func PreviewInboundJSON(req BuildRequest) (*BuildResult, error) {
 	if len(users) > 0 {
 		firstUser = users[0]
 	}
-	res.ShareURI = buildShareURI(spec, host, req.Port, remark, firstUser, opts)
-	res.ClashMeta = buildClashMeta(spec, host, req.Port, remark, firstUser, opts)
-	res.SingBoxOutbound = buildSingBoxOutbound(spec, host, req.Port, remark, firstUser, opts)
+	previewOpts := opts
+	if spec.Protocol == "shadowsocks" && strings.TrimSpace(previewOpts.Method) == "" {
+		previewOpts.Method = resolveShadowsocksMethod(settings)
+	}
+	previewUser := previewClientUser(spec, firstUser, settings)
+	res.ShareURI = buildShareURI(spec, host, req.Port, remark, previewUser, previewOpts)
+	res.ClashMeta = buildClashMeta(spec, host, req.Port, remark, previewUser, previewOpts)
+	res.SingBoxOutbound = buildSingBoxOutbound(spec, host, req.Port, remark, previewUser, previewOpts)
 	return res, nil
+}
+
+// previewClientUser extracts compiled client credentials from server inbound settings so preview
+// URI/Clash/sing-box outputs match compiled server keys and nodesync subscriptions byte-for-byte.
+func previewClientUser(spec CombinationSpec, fallback UserInput, settings map[string]any) UserInput {
+	u := fallback
+	if spec.Protocol == "shadowsocks" {
+		method := resolveShadowsocksMethod(settings)
+		if IsSS2022Method(method) {
+			srvKey := mapString(settings, "password")
+			cliKey := ""
+			if first := firstMapEntry(settings, "clients"); first != nil {
+				cliKey = mapString(first, "password")
+			}
+			switch {
+			case srvKey != "" && cliKey != "":
+				u.Password = srvKey + ":" + cliKey
+			case srvKey != "":
+				u.Password = srvKey
+			case cliKey != "":
+				u.Password = cliKey
+			}
+		} else if first := firstMapEntry(settings, "clients"); first != nil {
+			if pw := mapString(first, "password"); pw != "" {
+				u.Password = pw
+			}
+		}
+	}
+	return u
 }
 
 func splitHostPortDefault(s string) (string, string, error) {
@@ -753,7 +787,7 @@ func buildProtocolSettings(spec CombinationSpec, users []UserInput, opts *BuildO
 			}
 			us = append(us, map[string]any{
 				"pass":  pw,
-				"email": sanitizeNoColon(u.Email),
+				"email": EncodeRuntimeEmail("", u.Email),
 				"level": u.Level,
 			})
 		}

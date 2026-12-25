@@ -114,7 +114,12 @@ type SQLInboundStore struct {
 	db *sql.DB
 }
 
-func NewSQLInboundStore(db *sql.DB) *SQLInboundStore { return &SQLInboundStore{db: db} }
+func NewSQLInboundStore(db *sql.DB) *SQLInboundStore {
+	if db != nil {
+		_ = EnsureWireGuardPeerSchema(context.Background(), db)
+	}
+	return &SQLInboundStore{db: db}
+}
 
 const inboundCols = `id, server_id, tag, remark, protocol, transport, security, listen, port, port_range,
 	settings_json, stream_json, sniffing_json, self_steal_domain, self_steal_sock,
@@ -252,6 +257,7 @@ func (s *SQLInboundStore) DeleteInbound(ctx context.Context, id int64) error {
 	if n == 0 {
 		return ErrInboundNotFound
 	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM wireguard_peer_allocations WHERE inbound_id = ?`, id)
 	return nil
 }
 
@@ -563,6 +569,21 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 	routedUserRules := make([]map[string]any, 0)
 	inboundRules := make([]map[string]any, 0)
 
+	// Xray-core-mmwx socks/http inbounds populate inbound.User.Email with the bare account
+	// username (credential_email) instead of the composite "tag~~base" runtime email used by
+	// other protocols. Emit a companion inboundTag-scoped rule so user-exits apply uniformly
+	// without causing cross-inbound collisions.
+	bareEmailInboundTags := make([]string, 0)
+	for _, inb := range in.Inbounds {
+		if !inb.Enabled || inb.ServerID != in.ServerID || strings.TrimSpace(inb.Tag) == "" {
+			continue
+		}
+		p := normalizeProtoKey(inb.Protocol)
+		if p == "socks" || p == "http" {
+			bareEmailInboundTags = append(bareEmailInboundTags, strings.TrimSpace(inb.Tag))
+		}
+	}
+
 	for _, ue := range in.UserExits {
 		if !ue.Enabled {
 			continue
@@ -578,6 +599,7 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 			"type": "field",
 			"user": emails,
 		}
+		var targetKey, targetVal string
 		switch ue.ExitType {
 		case "balancer":
 			if ue.TargetBalancerID == nil {
@@ -587,7 +609,7 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 			if !ok {
 				continue
 			}
-			rule["balancerTag"] = lb.Tag
+			targetKey, targetVal = "balancerTag", lb.Tag
 		case "server_landing":
 			if ue.TargetServerID == nil {
 				continue
@@ -596,7 +618,7 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 			if !ok {
 				continue
 			}
-			rule["outboundTag"] = tag
+			targetKey, targetVal = "outboundTag", tag
 		default:
 			// Custom proxy outbound (socks5, http, wireguard, ss, vless).
 			rawCfg := ""
@@ -615,12 +637,44 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 				outbounds = append(outbounds, ob)
 				seenOutbounds[ue.OutboundTag] = struct{}{}
 			}
-			rule["outboundTag"] = ue.OutboundTag
+			targetKey, targetVal = "outboundTag", ue.OutboundTag
+		}
+		rule[targetKey] = targetVal
+		var bareRule map[string]any
+		if len(bareEmailInboundTags) > 0 {
+			seenBase := make(map[string]struct{}, len(emails))
+			baseEmails := make([]string, 0, len(emails))
+			for _, e := range emails {
+				_, base := DecodeRuntimeEmail(e)
+				if base == "" {
+					continue
+				}
+				if _, dup := seenBase[base]; dup {
+					continue
+				}
+				seenBase[base] = struct{}{}
+				baseEmails = append(baseEmails, base)
+			}
+			if len(baseEmails) > 0 {
+				tagsCopy := append([]string(nil), bareEmailInboundTags...)
+				bareRule = map[string]any{
+					"type":       "field",
+					"inboundTag": tagsCopy,
+					"user":       baseEmails,
+					targetKey:    targetVal,
+				}
+			}
 		}
 		if ue.SilentBind {
 			silentRules = append(silentRules, rule)
+			if bareRule != nil {
+				silentRules = append(silentRules, bareRule)
+			}
 		} else {
 			routedUserRules = append(routedUserRules, rule)
+			if bareRule != nil {
+				routedUserRules = append(routedUserRules, bareRule)
+			}
 		}
 	}
 
@@ -679,15 +733,29 @@ func CompileServerRouting(in RoutingCompileInput) (*CompiledXrayRouting, error) 
 	return res, nil
 }
 
+func normalizeRuntimeEmails(list []string) []string {
+	seen := make(map[string]struct{}, len(list))
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		norm := EncodeRuntimeEmail("", raw)
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
 func resolveUserExitEmails(ue UserExitRecord, in RoutingCompileInput) []string {
 	if ue.CredentialEmail != "" {
-		if !strings.Contains(ue.CredentialEmail, "::") && len(in.CompositeByBaseEmail[ue.CredentialEmail]) > 0 {
-			list := in.CompositeByBaseEmail[ue.CredentialEmail]
-			cp := make([]string, len(list))
-			copy(cp, list)
-			return cp
+		if !IsCompositeRuntimeEmail(ue.CredentialEmail) && len(in.CompositeByBaseEmail[ue.CredentialEmail]) > 0 {
+			return normalizeRuntimeEmails(in.CompositeByBaseEmail[ue.CredentialEmail])
 		}
-		return []string{ue.CredentialEmail}
+		return normalizeRuntimeEmails([]string{ue.CredentialEmail})
 	}
 	if ue.UserPackageID != nil {
 		if in.UserPackageEmails != nil {
@@ -695,38 +763,33 @@ func resolveUserExitEmails(ue UserExitRecord, in RoutingCompileInput) []string {
 			if len(list) == 0 {
 				return nil
 			}
-			cp := make([]string, len(list))
-			copy(cp, list)
-			return cp
+			return normalizeRuntimeEmails(list)
 		}
 		base := fmt.Sprintf("p%d-%s", *ue.UserPackageID, ue.Username)
 		if list := in.CompositeByBaseEmail[base]; len(list) > 0 {
-			cp := make([]string, len(list))
-			copy(cp, list)
-			return cp
+			return normalizeRuntimeEmails(list)
 		}
-		return []string{base}
+		return normalizeRuntimeEmails([]string{base})
 	}
 	if list := in.UserEmails[ue.Username]; len(list) > 0 {
 		if in.CompositeByBaseEmail == nil {
-			cp := make([]string, len(list))
-			copy(cp, list)
-			return cp
+			return normalizeRuntimeEmails(list)
 		}
 		seen := make(map[string]struct{}, len(list))
 		out := make([]string, 0, len(list))
 		add := func(s string) {
-			if s == "" {
+			norm := EncodeRuntimeEmail("", s)
+			if norm == "" {
 				return
 			}
-			if _, ok := seen[s]; ok {
+			if _, ok := seen[norm]; ok {
 				return
 			}
-			seen[s] = struct{}{}
-			out = append(out, s)
+			seen[norm] = struct{}{}
+			out = append(out, norm)
 		}
 		for _, e := range list {
-			if !strings.Contains(e, "::") && len(in.CompositeByBaseEmail[e]) > 0 {
+			if !IsCompositeRuntimeEmail(e) && len(in.CompositeByBaseEmail[e]) > 0 {
 				for _, comp := range in.CompositeByBaseEmail[e] {
 					add(comp)
 				}
@@ -736,7 +799,7 @@ func resolveUserExitEmails(ue UserExitRecord, in RoutingCompileInput) []string {
 		}
 		return out
 	}
-	return []string{ue.Username}
+	return normalizeRuntimeEmails([]string{ue.Username})
 }
 
 func buildUserExitOutbound(tag, exitType, rawJSON string) (map[string]any, error) {

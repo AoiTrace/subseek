@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // MergeEffectiveLimit combines limits using two-level precedence:
@@ -315,6 +317,35 @@ func (s *Service) OnUserPackageRemoved(ctx context.Context, credentialEmail stri
 	return firstErr
 }
 
+// OnPackageLimitsOrNodesChanged satisfies billing.ServerRateLimitHook by pushing an authoritative
+// ReplaceAll rate-limit snapshot to every affected server (including removed old servers) (P1-06).
+func (s *Service) OnPackageLimitsOrNodesChanged(ctx context.Context, _ int64, affectedServerIDs []int64, _ []string) error {
+	if s.pusher == nil || len(affectedServerIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(affectedServerIDs))
+	for _, sid := range affectedServerIDs {
+		if sid > 0 {
+			seen[sid] = struct{}{}
+		}
+	}
+	var firstErr error
+	for _, sid := range sortedKeys(seen) {
+		snap, err := s.BuildServerSnapshot(ctx, sid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		snap.ReplaceAll = true
+		if err := s.pusher.PushRateLimits(ctx, sid, *snap); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride, pkg PackageLimitDefaults, nodes []ServerNodeLimit, temp *ActiveTempLimit, now time.Time) error {
 	if user.Status != "active" && user.Status != "degraded" {
 		return s.OnUserPackageRemoved(ctx, user.CredentialEmail, extractServerIDs(nodes))
@@ -413,8 +444,9 @@ func (s *Service) BuildServerSnapshot(ctx context.Context, serverID int64) (*Pus
 		})
 	}
 	return &PushPayload{
-		Version: s.nextVersion(),
-		Users:   users,
+		Version:    s.nextVersion(),
+		ReplaceAll: true,
+		Users:      users,
 	}, nil
 }
 
@@ -494,7 +526,16 @@ func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) (
 			continue
 		}
 
-		_ = s.pushUserLimitDiff(ctx, user, pkg, nodes, triggered, now)
+		// P0-01: Defer network ratelimit.push RPC strictly until after any enclosing stats tx commits.
+		if storage.TxFromContext(ctx) != nil {
+			postCtx := storage.WithoutTx(ctx)
+			uCopy, pCopy, nCopy, tCopy := user, pkg, nodes, triggered
+			if !storage.OnTxCommit(ctx, func() { _ = s.pushUserLimitDiff(postCtx, uCopy, pCopy, nCopy, tCopy, now) }) {
+				_ = s.pushUserLimitDiff(postCtx, uCopy, pCopy, nCopy, tCopy, now)
+			}
+		} else {
+			_ = s.pushUserLimitDiff(ctx, user, pkg, nodes, triggered, now)
+		}
 		upID := user.UserPackageID
 		ruleID := triggered.RuleID
 		srvID := report.ServerID

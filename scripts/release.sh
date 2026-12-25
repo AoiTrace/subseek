@@ -39,8 +39,9 @@ fi
 NEW_VERSION=$(node -p "require('./package.json').version")
 cd "$PROJECT_ROOT"
 
-# 同步版本号到其他文件
+# 同步版本号到其他文件并校验一致性
 bash scripts/sync-version.sh
+bash scripts/sync-version.sh --check --tag "v${NEW_VERSION}"
 
 echo "  -> 新版本: v${NEW_VERSION}"
 

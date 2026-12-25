@@ -3,7 +3,7 @@
 
 set -e
 
-VERSION="v0.10.1"
+VERSION="v0.1.0"
 GITHUB_REPO="AoiTrace/subseek"
 VERSION_FILE=".version"
 PORT_FILE=".port"

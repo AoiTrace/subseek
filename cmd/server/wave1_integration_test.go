@@ -336,13 +336,15 @@ func TestWave1_UnifiedEffectiveInboundCredsAndProtocolContainers(t *testing.T) {
 			}
 		}
 		for _, w := range wantContains {
-			if !got[tag+"::"+w] {
-				t.Fatalf("inbound %s container %s missing %s (got=%v)", tag, key, tag+"::"+w, got)
+			encoded := xraywizard.EncodeRuntimeEmail(tag, w)
+			if !got[encoded] {
+				t.Fatalf("inbound %s container %s missing %s (got=%v)", tag, key, encoded, got)
 			}
 		}
 		for _, bad := range wantAbsent {
-			if got[tag+"::"+bad] {
-				t.Fatalf("inbound %s container %s must NOT contain %s (got=%v)", tag, key, tag+"::"+bad, got)
+			encoded := xraywizard.EncodeRuntimeEmail(tag, bad)
+			if got[encoded] {
+				t.Fatalf("inbound %s container %s must NOT contain %s (got=%v)", tag, key, encoded, got)
 			}
 		}
 	}
@@ -478,12 +480,12 @@ func TestWave1_UserPackageExclusiveExitCompositeEmail(t *testing.T) {
 	for _, u := range usersRaw {
 		got[u.(string)] = true
 	}
-	want1 := "inb-a::" + upA.CredentialEmail
-	want2 := "inb-b::" + upA.CredentialEmail
+	want1 := xraywizard.EncodeRuntimeEmail("inb-a", upA.CredentialEmail)
+	want2 := xraywizard.EncodeRuntimeEmail("inb-b", upA.CredentialEmail)
 	if len(got) != 2 || !got[want1] || !got[want2] {
 		t.Fatalf("expected composite emails ONLY for upA (%s, %s), got %+v", want1, want2, got)
 	}
-	if got["inb-a::"+upB.CredentialEmail] || got[upA.CredentialEmail] {
+	if got[xraywizard.EncodeRuntimeEmail("inb-a", upB.CredentialEmail)] || got[upA.CredentialEmail] {
 		t.Fatalf("exit rule leaked upB or bare email: %+v", got)
 	}
 }
@@ -695,8 +697,20 @@ func TestWave1_RateLimitPushAndPullTempSpeedLimitBps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Drain initial ratelimit.push.
-	_ = agent.waitFor(t, agenthub.MsgRateLimitPush, 3*time.Second)
+	// Drain initial SetPackageNodes (ReplaceAll) and BindUserPackage ratelimit.push frames.
+	drainDeadline := time.Now().Add(3 * time.Second)
+	for {
+		rem := time.Until(drainDeadline)
+		if rem <= 0 {
+			t.Fatalf("timed out draining BindUserPackage ratelimit.push for %s", up.CredentialEmail)
+		}
+		initEnv := agent.waitFor(t, agenthub.MsgRateLimitPush, rem)
+		var initPush agenthub.RateLimitPushPayload
+		_ = json.Unmarshal(initEnv.Payload, &initPush)
+		if len(initPush.Users) == 1 && initPush.Users[0].Email == up.CredentialEmail {
+			break
+		}
+	}
 
 	// Create instant sustained SpeedMonitor rule limiting to 2 Mbps (250,000 B/s).
 	if _, err := rt.RateLimitSvc.CreateRule(ctx, ratelimit.Rule{
@@ -711,7 +725,7 @@ func TestWave1_RateLimitPushAndPullTempSpeedLimitBps(t *testing.T) {
 		WindowStart: now.Add(-10 * time.Second).Unix(),
 		WindowEnd:   now.Unix(),
 		UserDeltas: []agenthub.UserTrafficDelta{
-			{Email: "rl-in-2::" + up.CredentialEmail, UpBytes: 500, DownBytes: 500, PeakUpBps: 5_000_000, PeakDownBps: 5_000_000},
+			{Email: xraywizard.EncodeRuntimeEmail("rl-in-2", up.CredentialEmail), UpBytes: 500, DownBytes: 500, PeakUpBps: 5_000_000, PeakDownBps: 5_000_000},
 		},
 	})
 	_ = agent.writeJSON(agenthub.Envelope{
@@ -776,8 +790,8 @@ func TestWave1_LiteLandingBillingAndSinglePassLedgerAndNoGuessFallback(t *testin
 		WindowStart: now.Add(-10 * time.Second).Unix(),
 		WindowEnd:   now.Unix(),
 		UserDeltas: []agenthub.UserTrafficDelta{
-			{Email: "land-vless::" + upNoBill.CredentialEmail, UpBytes: 1000, DownBytes: 2000},
-			{Email: "land-vless::" + upBill.CredentialEmail, UpBytes: 1000, DownBytes: 2000},
+			{Email: xraywizard.EncodeRuntimeEmail("land-vless", upNoBill.CredentialEmail), UpBytes: 1000, DownBytes: 2000},
+			{Email: xraywizard.EncodeRuntimeEmail("land-vless", upBill.CredentialEmail), UpBytes: 1000, DownBytes: 2000},
 		},
 		InboundDeltas: []agenthub.InboundTrafficDelta{
 			{Tag: "land-vless", UpBytes: 2000, DownBytes: 4000},
@@ -1030,7 +1044,7 @@ func TestWave1_C07StatsReportAckStrictlyAfterBillingCommitAndNoDeadlock(t *testi
 		WindowStart: now.Add(-10 * time.Second).Unix(),
 		WindowEnd:   now.Unix(),
 		UserDeltas: []agenthub.UserTrafficDelta{
-			{Email: "c07-vless::" + up.CredentialEmail, UpBytes: 600, DownBytes: 600},
+			{Email: xraywizard.EncodeRuntimeEmail("c07-vless", up.CredentialEmail), UpBytes: 600, DownBytes: 600},
 		},
 		InboundDeltas: []agenthub.InboundTrafficDelta{
 			{Tag: "c07-vless", UpBytes: 600, DownBytes: 600},

@@ -184,6 +184,7 @@ type PushUserLimit struct {
 // PushPayload matches the ARCHITECTURE.md section 3.3 ratelimit.push payload.
 type PushPayload struct {
 	Version      int64           `json:"version"`
+	ReplaceAll   bool            `json:"replace_all,omitempty"`
 	Users        []PushUserLimit `json:"users"`
 	RemoveEmails []string        `json:"remove_emails,omitempty"`
 }

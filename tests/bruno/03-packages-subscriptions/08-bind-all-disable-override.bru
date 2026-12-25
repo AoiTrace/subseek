@@ -1,0 +1,51 @@
+meta {
+  name: 08 Bind-All Set Disabled Override
+  type: http
+  seq: 8
+}
+
+put {
+  url: {{baseUrl}}/api/admin/packages/{{pkgId}}/nodes
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "nodes": [
+      {
+        "inbound_id": {{vlessInboundId}},
+        "custom_name": "VIP VLESS",
+        "sort_order": 1,
+        "multiplier_override": 1.5,
+        "speed_override_mbps": -1,
+        "enabled": true
+      },
+      {
+        "inbound_id": {{ssInboundId}},
+        "custom_name": "Disabled SS Test",
+        "sort_order": 2,
+        "multiplier_override": 2.5,
+        "speed_override_mbps": 50,
+        "enabled": false
+      }
+    ]
+  }
+}
+
+tests {
+  test("P1-05: PUT bind_all package nodes returns explicit disabled override", function() {
+    expect(res.status).to.equal(200);
+    const nodes = res.body.nodes || [];
+    const ssId = Number(bru.getVar("ssInboundId"));
+    const disabledRow = nodes.find(n => Number(n.inbound_id) === ssId);
+    expect(disabledRow).to.be.an("object");
+    expect(disabledRow.setting_enabled).to.equal(false);
+    expect(disabledRow.custom_name).to.equal("Disabled SS Test");
+    expect(Number(disabledRow.multiplier_override)).to.equal(2.5);
+  });
+}

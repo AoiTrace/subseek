@@ -4,6 +4,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { Plus, Route as RouteIcon, Trash2, Wand2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import { profileQueryFn } from '@/lib/profile'
 import {
   createAdminUserExit,
@@ -150,23 +151,45 @@ function UserExitsPage() {
         remark: remark.trim(),
       })
     },
-    onSuccess: () => {
-      toast.success('出口规则已创建')
-      setCreateOpen(false)
-      void queryClient.invalidateQueries({
-        queryKey: [isAdmin ? 'admin-user-exits' : 'my-routed-exits'],
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void queryClient.invalidateQueries({
+          queryKey: [isAdmin ? 'admin-user-exits' : 'my-routed-exits'],
+        })
+        void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '出口规则已创建，但节点同步失败',
+        canReconcile: isAdmin,
+        onReconciled: invalidate,
       })
+      if (!warned) {
+        toast.success('出口规则已创建')
+      }
+      setCreateOpen(false)
+      invalidate()
     },
     onError: handleServerError,
   })
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => (isAdmin ? deleteAdminUserExit(id) : deleteMyRoutedExit(id)),
-    onSuccess: () => {
-      toast.success('出口规则已删除')
-      void queryClient.invalidateQueries({
-        queryKey: [isAdmin ? 'admin-user-exits' : 'my-routed-exits'],
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void queryClient.invalidateQueries({
+          queryKey: [isAdmin ? 'admin-user-exits' : 'my-routed-exits'],
+        })
+        void queryClient.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '出口规则已删除，但节点同步失败',
+        canReconcile: isAdmin,
+        onReconciled: invalidate,
       })
+      if (!warned) {
+        toast.success('出口规则已删除')
+      }
+      invalidate()
     },
     onError: handleServerError,
   })

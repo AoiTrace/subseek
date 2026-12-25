@@ -341,7 +341,41 @@ export interface InboundCreatePayload {
   deploy_nginx?: boolean
 }
 
-export interface InboundMutationResponse {
+export type NodeSyncErrorDetail =
+  | string
+  | {
+      tag?: string
+      exit_id?: number
+      username?: string
+      error: string
+    }
+
+export interface NodeSyncFields {
+  node_sync_error?: string
+  node_sync_errors?: NodeSyncErrorDetail[]
+}
+
+export interface DeleteMutationResponse extends NodeSyncFields {
+  deleted: boolean
+}
+
+export interface ReconcileNodesResponse {
+  ok: boolean
+  reconciled: boolean
+  node_sync_error?: string
+}
+
+export interface ClaimInboundsResponse extends NodeSyncFields {
+  claimed: InboundRecord[]
+  skipped?: Array<{ tag: string; reason: string }>
+}
+
+export interface BatchImportUserExitsResponse extends NodeSyncFields {
+  imported: UserExitRecord[]
+  skipped: string[]
+}
+
+export interface InboundMutationResponse extends NodeSyncFields {
   inbound: InboundRecord
   preview: BuildResult
   nginx_deploy_msg?: string
@@ -475,7 +509,7 @@ export type ExitType =
   | 'server_landing'
   | 'balancer'
 
-export interface UserExitRecord {
+export interface UserExitRecord extends NodeSyncFields {
   id: number
   username: string
   user_package_id: number | null
@@ -590,6 +624,11 @@ export interface PackageRecord {
   allow_self_forward: boolean
   max_forward_rules: number
   forward_multiplier: number
+  client_templates?: Record<string, string>
+  bind_all_nodes?: boolean
+  bill_landing_nodes?: boolean
+  natural_day_renew?: boolean
+  allowed_forward_chains?: string[]
   enabled: boolean
   sort_order: number
   created_at: string

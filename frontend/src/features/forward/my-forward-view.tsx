@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRightLeft, Plus, ShieldAlert, Trash2 } from 'lucide-react'
+import { ArrowRightLeft, Pencil, Plus, ShieldAlert, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
 import { Badge } from '@/components/ui/badge'
@@ -54,6 +54,7 @@ import type { ForwardProtocol, RuleRecord } from './types'
 export function MyForwardView() {
   const queryClient = useQueryClient()
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [editingRule, setEditingRule] = useState<RuleRecord | null>(null)
   const [selectedPkgId, setSelectedPkgId] = useState('')
   const [selectedChainId, setSelectedChainId] = useState('')
   const [listenPort, setListenPort] = useState('')
@@ -78,6 +79,21 @@ export function MyForwardView() {
   )
   const authorizedChains = quota?.authorized_chains ?? []
 
+  const packageLabelById = new Map<number, string>()
+  for (const p of quota?.packages ?? []) {
+    packageLabelById.set(p.user_package_id, p.label || p.package_name || `#${p.user_package_id}`)
+  }
+
+  const resetForm = () => {
+    setTargetHost('')
+    setTargetPort('443')
+    setListenPort('')
+    setPortEnd('')
+    setTargetPortEnd('')
+    setProtocol('both')
+    setRemark('')
+  }
+
   const createMutation = useMutation({
     mutationFn: () =>
       createUserForwardRule({
@@ -94,11 +110,35 @@ export function MyForwardView() {
     onSuccess: (created) => {
       toast.success(`转发规则已创建（入口端口 ${formatPortRange(created.listen_port, created.port_end)}）`)
       setDialogOpen(false)
-      setTargetHost('')
-      setListenPort('')
-      setPortEnd('')
-      setTargetPortEnd('')
-      setRemark('')
+      setEditingRule(null)
+      resetForm()
+      void queryClient.invalidateQueries({ queryKey: ['my-forward-rules'] })
+      void queryClient.invalidateQueries({ queryKey: ['my-forward-quota'] })
+    },
+    onError: handleServerError,
+  })
+
+  const updateMutation = useMutation({
+    mutationFn: () => {
+      if (!editingRule) throw new Error('no rule selected')
+      return updateUserForwardRule(editingRule.id, {
+        chain_id: selectedChainId || editingRule.chain_id,
+        user_package_id: Number(selectedPkgId || editingRule.user_package_id),
+        listen_port: listenPort ? Number(listenPort) : editingRule.listen_port,
+        port_end: portEnd ? Number(portEnd) : undefined,
+        target_host: targetHost.trim(),
+        target_port: Number(targetPort),
+        target_port_end: targetPortEnd ? Number(targetPortEnd) : undefined,
+        protocol,
+        enabled: editingRule.enabled,
+        remark: remark.trim(),
+      })
+    },
+    onSuccess: () => {
+      toast.success('转发规则已更新')
+      setDialogOpen(false)
+      setEditingRule(null)
+      resetForm()
       void queryClient.invalidateQueries({ queryKey: ['my-forward-rules'] })
       void queryClient.invalidateQueries({ queryKey: ['my-forward-quota'] })
     },
@@ -136,10 +176,28 @@ export function MyForwardView() {
   })
 
   const openCreate = () => {
+    setEditingRule(null)
+    resetForm()
     setSelectedPkgId(String(eligiblePackages[0]?.user_package_id ?? ''))
     setSelectedChainId(authorizedChains[0]?.id ?? '')
     setDialogOpen(true)
   }
+
+  const openEdit = (rule: RuleRecord) => {
+    setEditingRule(rule)
+    setSelectedPkgId(String(rule.user_package_id))
+    setSelectedChainId(rule.chain_id)
+    setListenPort(rule.listen_port ? String(rule.listen_port) : '')
+    setPortEnd(rule.port_end ? String(rule.port_end) : '')
+    setTargetHost(rule.target_host)
+    setTargetPort(String(rule.target_port))
+    setTargetPortEnd(rule.target_port_end ? String(rule.target_port_end) : '')
+    setProtocol(rule.protocol)
+    setRemark(rule.remark || '')
+    setDialogOpen(true)
+  }
+
+  const isSaving = createMutation.isPending || updateMutation.isPending
 
   return (
     <div className='mx-auto w-full max-w-6xl space-y-6 px-4 pt-24 pb-12 sm:px-6'>
@@ -262,7 +320,14 @@ export function MyForwardView() {
                   rules.map((r) => (
                     <TableRow key={r.id}>
                       <TableCell className='text-xs'>
-                        <div className='font-medium'>{r.remark || r.id}</div>
+                        <div className='flex flex-wrap items-center gap-1.5 font-medium'>
+                          <span>{r.remark || r.id}</span>
+                          {r.user_package_id > 0 && (
+                            <Badge variant='secondary' className='text-[10px]'>
+                              {packageLabelById.get(r.user_package_id) || `套餐 #${r.user_package_id}`}
+                            </Badge>
+                          )}
+                        </div>
                         <div className='text-muted-foreground'>{r.chain_name || r.chain_id}</div>
                       </TableCell>
                       <TableCell className='font-mono text-xs'>
@@ -298,13 +363,26 @@ export function MyForwardView() {
                         </div>
                       </TableCell>
                       <TableCell className='text-right'>
-                        <Button
-                          size='icon'
-                          variant='ghost'
-                          onClick={() => deleteMutation.mutate(r.id)}
-                        >
-                          <Trash2 className='text-destructive size-4' />
-                        </Button>
+                        <div className='inline-flex items-center justify-end gap-1'>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            aria-label='编辑规则'
+                            title='编辑'
+                            onClick={() => openEdit(r)}
+                          >
+                            <Pencil className='size-4' />
+                          </Button>
+                          <Button
+                            size='icon'
+                            variant='ghost'
+                            aria-label='删除规则'
+                            title='删除'
+                            onClick={() => deleteMutation.mutate(r.id)}
+                          >
+                            <Trash2 className='text-destructive size-4' />
+                          </Button>
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))
@@ -315,12 +393,20 @@ export function MyForwardView() {
         </CardContent>
       </Card>
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={(open) => {
+          setDialogOpen(open)
+          if (!open) setEditingRule(null)
+        }}
+      >
         <DialogContent className='sm:max-w-lg'>
           <DialogHeader>
-            <DialogTitle>创建自助转发规则</DialogTitle>
+            <DialogTitle>{editingRule ? '编辑自助转发规则' : '创建自助转发规则'}</DialogTitle>
             <DialogDescription>
-              入口监听端口留空时将自动分配空闲端口，带宽上限与流量倍率自动跟随所选套餐。
+              {editingRule
+                ? '可切换绑定套餐（校验目标套餐配额与授权入口链）、调整目标地址、端口或备注。'
+                : '入口监听端口留空时将自动分配空闲端口，带宽上限与流量倍率自动跟随所选套餐。'}
             </DialogDescription>
           </DialogHeader>
           <div className='space-y-3'>
@@ -337,6 +423,13 @@ export function MyForwardView() {
                         {p.label || p.package_name} ({p.forward_multiplier.toFixed(1)}x)
                       </SelectItem>
                     ))}
+                    {editingRule &&
+                      !eligiblePackages.some((p) => p.user_package_id === editingRule.user_package_id) && (
+                        <SelectItem value={String(editingRule.user_package_id)}>
+                          {packageLabelById.get(editingRule.user_package_id) ||
+                            `套餐 #${editingRule.user_package_id}`}
+                        </SelectItem>
+                      )}
                   </SelectContent>
                 </Select>
               </div>
@@ -430,10 +523,16 @@ export function MyForwardView() {
               取消
             </Button>
             <Button
-              disabled={!targetHost.trim() || !targetPort || createMutation.isPending}
-              onClick={() => createMutation.mutate()}
+              disabled={!targetHost.trim() || !targetPort || isSaving}
+              onClick={() => (editingRule ? updateMutation.mutate() : createMutation.mutate())}
             >
-              {createMutation.isPending ? '创建中...' : '确认创建'}
+              {isSaving
+                ? editingRule
+                  ? '保存中...'
+                  : '创建中...'
+                : editingRule
+                  ? '保存修改'
+                  : '确认创建'}
             </Button>
           </DialogFooter>
         </DialogContent>

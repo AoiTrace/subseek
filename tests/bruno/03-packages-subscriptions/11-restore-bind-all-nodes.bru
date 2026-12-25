@@ -1,0 +1,28 @@
+meta {
+  name: 11 Restore Bind-All Nodes
+  type: http
+  seq: 11
+}
+
+put {
+  url: {{baseUrl}}/api/admin/packages/{{pkgId}}/nodes
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "nodes": []
+  }
+}
+
+tests {
+  test("restore bind_all package node overrides to clean state", function() {
+    expect(res.status).to.equal(200);
+    expect(Array.isArray(res.body.nodes)).to.equal(true);
+  });
+}

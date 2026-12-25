@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2, Loader2, Radar, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import { claimRemoteInbounds, scanRemoteInbounds } from '@/lib/subseek-api'
 import type { ScanCandidate, ServerRecord } from '@/lib/subseek-types'
 import { Badge } from '@/components/ui/badge'
@@ -70,10 +71,20 @@ export function ScanClaimDialog({ open, onOpenChange, server }: ScanClaimDialogP
       const picked = candidates.filter((c) => selectedTags.has(c.tag))
       return claimRemoteInbounds(server!.id, picked)
     },
-    onSuccess: (claimed) => {
-      toast.success(`已无损认领 ${claimed.length} 个入站并同步至节点列表`)
-      void qc.invalidateQueries({ queryKey: ['xray-inbounds'] })
-      void qc.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const claimed = res.claimed ?? []
+      const invalidate = () => {
+        void qc.invalidateQueries({ queryKey: ['xray-inbounds'] })
+        void qc.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: `已认领 ${claimed.length} 个入站，但部分节点同步失败`,
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success(`已无损认领 ${claimed.length} 个入站并同步至节点列表`)
+      }
+      invalidate()
       onOpenChange(false)
     },
     onError: handleServerError,

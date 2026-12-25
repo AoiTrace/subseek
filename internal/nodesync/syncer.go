@@ -104,9 +104,38 @@ func (s *Syncer) hasAnyUserPackages(ctx context.Context, username string) bool {
 	return err == nil && count > 0
 }
 
-func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string, inboundID int64, userPkgID *int64) (UserCredential, bool) {
+func hydrateWireGuardCredential(ctx context.Context, db *sql.DB, inboundID int64, protocol, settingsJSON string, cred *UserCredential, userPkgID int64) {
+	if normalizeProtocol(protocol) != "wireguard" || db == nil || inboundID <= 0 || cred == nil {
+		return
+	}
+	email := strings.TrimSpace(cred.Email)
+	if email == "" {
+		return
+	}
+	alloc, err := xraywizard.GetWireGuardPeerAllocationDB(ctx, db, inboundID, email)
+	if errors.Is(err, sql.ErrNoRows) && cred.Password != "" {
+		settings := parseJSONObject(settingsJSON)
+		addrs := getStringSlice(settings, "address")
+		if len(addrs) == 0 {
+			addrs = []string{"10.0.0.1/24"}
+		}
+		alloc, err = xraywizard.AllocateOrGetWireGuardPeerDB(ctx, db, inboundID, addrs, email, userPkgID, cred.Password)
+	}
+	if err != nil || alloc == nil {
+		return
+	}
+	if alloc.AllocatedIPv4 != "" {
+		cred.AllocatedIP = alloc.AllocatedIPv4
+	} else {
+		cred.AllocatedIP = alloc.AllocatedIPv6
+	}
+	cred.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
+	cred.ClientPrivateKey = alloc.ClientPrivateKey
+}
+
+func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string, inboundID int64, userPkgID *int64) (UserCredential, int64, bool) {
 	if !s.hasTable(ctx, "user_packages") || !s.hasTable(ctx, "packages") {
-		return UserCredential{}, false
+		return UserCredential{}, 0, false
 	}
 	hasPNS := s.hasTable(ctx, "package_node_settings")
 	hasBindAll := s.hasTableColumn(ctx, "packages", "bind_all_nodes")
@@ -148,7 +177,7 @@ func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string
 	conditions = append(conditions, authClause)
 
 	query := `
-		SELECT up.credential_email, up.credential_uuid, up.credential_secret
+		SELECT up.id, up.credential_email, up.credential_uuid, up.credential_secret
 		FROM user_packages up
 		JOIN packages p ON p.id = up.package_id
 		` + joinPNS + `
@@ -156,9 +185,10 @@ func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string
 		ORDER BY CASE WHEN up.status = 'active' THEN 0 ELSE 1 END, up.id ASC
 		LIMIT 1`
 
+	var pkgID int64
 	var emailVal, uuidVal, secretVal string
-	if err := s.repo.DB().QueryRowContext(ctx, query, args...).Scan(&emailVal, &uuidVal, &secretVal); err != nil {
-		return UserCredential{}, false
+	if err := s.repo.DB().QueryRowContext(ctx, query, args...).Scan(&pkgID, &emailVal, &uuidVal, &secretVal); err != nil {
+		return UserCredential{}, 0, false
 	}
 	return UserCredential{
 		Email:    emailVal,
@@ -166,7 +196,7 @@ func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string
 		Password: secretVal,
 		PSK:      secretVal,
 		Username: emailVal,
-	}, true
+	}, pkgID, true
 }
 
 func (s *Syncer) findNodeByManagedInbound(ctx context.Context, inboundID int64) (*storage.Node, error) {
@@ -320,7 +350,8 @@ func (s *Syncer) SyncInbound(ctx context.Context, inboundID int64) error {
 		}
 	}
 
-	cred, _ := s.lookupCredentialForInbound(ctx, adminUser, inb.ID, nil)
+	cred, credPkgID, _ := s.lookupCredentialForInbound(ctx, adminUser, inb.ID, nil)
+	hydrateWireGuardCredential(ctx, s.repo.DB(), inb.ID, inb.Protocol, inb.SettingsJSON, &cred, credPkgID)
 	spec := InboundProxySpec{
 		InboundID:       inb.ID,
 		ServerID:        inb.ServerID,
@@ -448,6 +479,7 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 	var parentInb *xraywizard.InboundRecord
 	var parentSrv *agenthub.ServerRecord
 	var selectedCred UserCredential
+	var selectedPkgID int64
 	if s.inbounds != nil {
 		var querySrvID int64
 		if exit.ServerID != nil && *exit.ServerID > 0 {
@@ -459,9 +491,10 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 				if !cand.Enabled {
 					continue
 				}
-				if cred, ok := s.lookupCredentialForInbound(ctx, exit.Username, cand.ID, exit.UserPackageID); ok {
+				if cred, pkgID, ok := s.lookupCredentialForInbound(ctx, exit.Username, cand.ID, exit.UserPackageID); ok {
 					parentInb = cand
 					selectedCred = cred
+					selectedPkgID = pkgID
 					break
 				}
 			}
@@ -516,6 +549,7 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 			}
 		}
 	}
+	hydrateWireGuardCredential(ctx, s.repo.DB(), parentInb.ID, parentInb.Protocol, parentInb.SettingsJSON, &selectedCred, selectedPkgID)
 	spec := InboundProxySpec{
 		InboundID:       parentInb.ID,
 		ServerID:        parentInb.ServerID,

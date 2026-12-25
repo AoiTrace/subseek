@@ -1,0 +1,31 @@
+meta {
+  name: 15 Bind Alice Package B
+  type: http
+  seq: 15
+}
+
+post {
+  url: {{baseUrl}}/api/admin/user-packages
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "username": "{{aliceUser}}",
+    "package_id": {{pkgBId}},
+    "label": "Alice Secondary B"
+  }
+}
+
+tests {
+  test("P0-02: bind package B to bruno_alice", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.id).to.be.greaterThan(0);
+    bru.setVar("aliceUserPkgBId", res.body.id);
+  });
+}

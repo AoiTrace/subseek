@@ -52,85 +52,119 @@ type SubseekRuntime struct {
 }
 
 func composeXrayEmail(inboundTag, credentialEmail string) string {
-	tag := strings.TrimSpace(inboundTag)
-	email := strings.TrimSpace(credentialEmail)
-	if tag != "" && email != "" && !strings.Contains(email, "::") {
-		return tag + "::" + email
-	}
-	return email
+	return xraywizard.EncodeRuntimeEmail(inboundTag, credentialEmail)
 }
 
 func splitXrayEmail(raw string) (inboundTag, baseEmail string) {
-	if idx := strings.Index(raw, "::"); idx > 0 {
-		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
+	return xraywizard.DecodeRuntimeEmail(raw)
+}
+
+func serverAddrsFromSettings(settingsJSON string) []string {
+	if strings.TrimSpace(settingsJSON) == "" {
+		return []string{"10.0.0.1/24"}
 	}
-	return "", strings.TrimSpace(raw)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(settingsJSON), &m); err != nil {
+		return []string{"10.0.0.1/24"}
+	}
+	if arr, ok := m["address"].([]any); ok {
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{"10.0.0.1/24"}
+}
+
+func makeNodesyncProxyBridge(inboundStore *xraywizard.SQLInboundStore) handler.ProxyBuilderFunc {
+	return func(node billing.SubscriptionNode, info billing.InboundNodeInfo, up billing.UserPackage) (map[string]any, error) {
+		transport := strings.TrimSpace(node.Transport)
+		if transport == "" {
+			transport = strings.TrimSpace(info.Transport)
+		}
+		security := strings.TrimSpace(node.Security)
+		if security == "" {
+			security = strings.TrimSpace(info.Security)
+		}
+		host := strings.TrimSpace(node.ServerHost)
+		if host == "" {
+			host = strings.TrimSpace(info.ServerHost)
+		}
+		port := node.Port
+		if port <= 0 {
+			port = info.Port
+		}
+		portRange := strings.TrimSpace(node.PortRange)
+		if portRange == "" {
+			portRange = strings.TrimSpace(info.PortRange)
+		}
+		flow := ""
+		if strings.EqualFold(node.Protocol, "vless") {
+			var settings map[string]any
+			if strings.TrimSpace(info.SettingsJSON) != "" {
+				_ = json.Unmarshal([]byte(info.SettingsJSON), &settings)
+			}
+			if settings != nil {
+				if f, ok := settings["flow"].(string); ok && strings.TrimSpace(f) != "" {
+					flow = strings.TrimSpace(f)
+				}
+			}
+			if flow == "" && (strings.EqualFold(transport, "raw") || strings.EqualFold(transport, "tcp") || transport == "") &&
+				(strings.EqualFold(security, "reality") || strings.EqualFold(security, "tls")) {
+				flow = "xtls-rprx-vision"
+			}
+		}
+		credEmail := nonEmptyStr(node.CredentialEmail, up.CredentialEmail)
+		credUUID := nonEmptyStr(node.CredentialUUID, up.CredentialUUID)
+		credSecret := nonEmptyStr(node.CredentialSecret, up.CredentialSecret)
+		spec := nodesync.InboundProxySpec{
+			InboundID:    node.InboundID,
+			ServerID:     node.ServerID,
+			Tag:          nonEmptyStr(node.InboundTag, info.InboundTag),
+			Remark:       info.InboundRemark,
+			Name:         nonEmptyStr(node.Name, info.CustomName),
+			Host:         host,
+			Port:         port,
+			PortRange:    portRange,
+			Protocol:     nonEmptyStr(node.Protocol, info.Protocol),
+			Transport:    transport,
+			Security:     security,
+			SettingsJSON: info.SettingsJSON,
+			StreamJSON:   info.StreamJSON,
+			Credential: nodesync.UserCredential{
+				Email:    credEmail,
+				UUID:     credUUID,
+				Password: credSecret,
+				PSK:      credSecret,
+				Username: credEmail,
+				Flow:     flow,
+			},
+		}
+		if inboundStore != nil && strings.EqualFold(spec.Protocol, "wireguard") && node.InboundID > 0 && credEmail != "" {
+			if alloc, err := inboundStore.AllocateOrGetWireGuardPeer(
+				context.Background(),
+				node.InboundID,
+				serverAddrsFromSettings(info.SettingsJSON),
+				credEmail,
+				up.ID,
+				credSecret,
+			); err == nil && alloc != nil {
+				spec.Credential.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
+				spec.Credential.AllocatedIP = nonEmptyStr(alloc.AllocatedIPv4, alloc.AllocatedIPv6)
+				spec.Credential.ClientPrivateKey = alloc.ClientPrivateKey
+			}
+		}
+		return nodesync.BuildClashProxy(spec)
+	}
 }
 
 func buildNodesyncProxyBridge(node billing.SubscriptionNode, info billing.InboundNodeInfo, up billing.UserPackage) (map[string]any, error) {
-	transport := strings.TrimSpace(node.Transport)
-	if transport == "" {
-		transport = strings.TrimSpace(info.Transport)
-	}
-	security := strings.TrimSpace(node.Security)
-	if security == "" {
-		security = strings.TrimSpace(info.Security)
-	}
-	host := strings.TrimSpace(node.ServerHost)
-	if host == "" {
-		host = strings.TrimSpace(info.ServerHost)
-	}
-	port := node.Port
-	if port <= 0 {
-		port = info.Port
-	}
-	portRange := strings.TrimSpace(node.PortRange)
-	if portRange == "" {
-		portRange = strings.TrimSpace(info.PortRange)
-	}
-	flow := ""
-	if strings.EqualFold(node.Protocol, "vless") {
-		var settings map[string]any
-		if strings.TrimSpace(info.SettingsJSON) != "" {
-			_ = json.Unmarshal([]byte(info.SettingsJSON), &settings)
-		}
-		if settings != nil {
-			if f, ok := settings["flow"].(string); ok && strings.TrimSpace(f) != "" {
-				flow = strings.TrimSpace(f)
-			}
-		}
-		if flow == "" && (strings.EqualFold(transport, "raw") || strings.EqualFold(transport, "tcp") || transport == "") &&
-			(strings.EqualFold(security, "reality") || strings.EqualFold(security, "tls")) {
-			flow = "xtls-rprx-vision"
-		}
-	}
-	credEmail := nonEmptyStr(node.CredentialEmail, up.CredentialEmail)
-	credUUID := nonEmptyStr(node.CredentialUUID, up.CredentialUUID)
-	credSecret := nonEmptyStr(node.CredentialSecret, up.CredentialSecret)
-	spec := nodesync.InboundProxySpec{
-		InboundID:    node.InboundID,
-		ServerID:     node.ServerID,
-		Tag:          nonEmptyStr(node.InboundTag, info.InboundTag),
-		Remark:       info.InboundRemark,
-		Name:         nonEmptyStr(node.Name, info.CustomName),
-		Host:         host,
-		Port:         port,
-		PortRange:    portRange,
-		Protocol:     nonEmptyStr(node.Protocol, info.Protocol),
-		Transport:    transport,
-		Security:     security,
-		SettingsJSON: info.SettingsJSON,
-		StreamJSON:   info.StreamJSON,
-		Credential: nodesync.UserCredential{
-			Email:    credEmail,
-			UUID:     credUUID,
-			Password: credSecret,
-			PSK:      credSecret,
-			Username: credEmail,
-			Flow:     flow,
-		},
-	}
-	return nodesync.BuildClashProxy(spec)
+	return makeNodesyncProxyBridge(nil)(node, info, up)
 }
 
 type delegatingRateLimitHook struct {
@@ -166,6 +200,16 @@ func (d *delegatingRateLimitHook) OnUserPackageRemoved(ctx context.Context, cred
 		fn(ctx, credentialEmail, serverIDs)
 	}
 	return err
+}
+
+func (d *delegatingRateLimitHook) OnPackageLimitsOrNodesChanged(ctx context.Context, packageID int64, affectedServerIDs []int64, userPackageEmails []string) error {
+	d.mu.RLock()
+	base := d.base
+	d.mu.RUnlock()
+	if sh, ok := base.(billing.ServerRateLimitHook); ok {
+		return sh.OnPackageLimitsOrNodesChanged(ctx, packageID, affectedServerIDs, userPackageEmails)
+	}
+	return nil
 }
 
 // Stop cancels all background schedulers and closes Phase 2 services and AgentHub cleanly.
@@ -242,6 +286,7 @@ func (p *hubRateLimitPusher) PushRateLimits(ctx context.Context, serverID int64,
 	}
 	_, err := p.hub.PushRateLimits(ctx, serverID, agenthub.RateLimitPushPayload{
 		Version:      payload.Version,
+		ReplaceAll:   payload.ReplaceAll,
 		Users:        users,
 		RemoveEmails: append([]string(nil), payload.RemoveEmails...),
 	})
@@ -273,10 +318,29 @@ func (p *hubBillingPusher) nextVersion() int64 {
 }
 
 func (p *hubBillingPusher) allocDeltaVersion(ctx context.Context, srvID int64) (baseVer, nextVer int64, err error) {
+	if p.compiler != nil {
+		svMu := p.compiler.getSnapshotVersionLock(srvID)
+		svMu.Lock()
+		defer svMu.Unlock()
+	}
 	if p.serverStore != nil {
 		return p.serverStore.NextDeltaConfigVersion(ctx, srvID)
 	}
 	return 0, p.nextVersion(), nil
+}
+
+func (p *hubBillingPusher) syncFullConfirmed(ctx context.Context, srvID int64) billing.SyncServerOutcome {
+	if p.compiler == nil {
+		return billing.SyncServerOutcome{Err: errors.New("xray config compiler unavailable for full sync")}
+	}
+	fullVer, fullRes, fullErr := p.compiler.SyncServerFullConfigConfirmed(ctx, srvID)
+	if fullErr == nil && fullRes != nil && fullRes.OK {
+		return billing.SyncServerOutcome{Version: fullVer, Applied: true}
+	}
+	if errors.Is(fullErr, agenthub.ErrSyncQueuedOffline) {
+		return billing.SyncServerOutcome{Version: fullVer, Queued: true}
+	}
+	return billing.SyncServerOutcome{Version: fullVer, Err: fullErr}
 }
 
 func (p *hubBillingPusher) lookupInboundMeta(ctx context.Context, inboundID int64) (settingsJSON, transport, security string) {
@@ -322,14 +386,7 @@ func (p *hubBillingPusher) syncDeltaConfirmed(ctx context.Context, srvID int64, 
 		Delta:       delta,
 	}, 5*time.Second)
 	if res != nil && res.NeedFullSync && p.compiler != nil {
-		fullVer, fullRes, fullErr := p.compiler.SyncServerFullConfigConfirmed(ctx, srvID)
-		if fullErr == nil && fullRes != nil && fullRes.OK {
-			return billing.SyncServerOutcome{Version: fullVer, Applied: true}
-		}
-		if errors.Is(fullErr, agenthub.ErrSyncQueuedOffline) {
-			return billing.SyncServerOutcome{Version: fullVer, Queued: true}
-		}
-		return billing.SyncServerOutcome{Version: fullVer, Err: fullErr}
+		return p.syncFullConfirmed(ctx, srvID)
 	}
 	if errors.Is(err, agenthub.ErrSyncQueuedOffline) {
 		return billing.SyncServerOutcome{Version: nextVer, Queued: true}
@@ -355,11 +412,28 @@ func sortedServerIDsFromMap[V any](m map[int64]V) []int64 {
 
 func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cred billing.UserCredential, targets []billing.InboundTarget) (map[int64]billing.SyncServerOutcome, error) {
 	byServer := make(map[int64][]agenthub.InboundUserDelta)
+	fullSyncServers := make(map[int64]bool)
 	for _, t := range targets {
 		if t.ServerID <= 0 || t.InboundTag == "" {
 			continue
 		}
+		if fullSyncServers[t.ServerID] {
+			continue
+		}
 		settingsJSON, transport, security := p.lookupInboundMeta(ctx, t.InboundID)
+		if !xraywizard.SupportsDynamicAccountDelta(t.Protocol, settingsJSON) {
+			fullSyncServers[t.ServerID] = true
+			delete(byServer, t.ServerID)
+			continue
+		}
+		if xraywizard.ShouldOmitDormantInbound(t.Protocol, settingsJSON, 0) && p.compiler != nil {
+			activeCreds, cerr := p.compiler.listActiveCredsForInbound(ctx, t.InboundID)
+			if cerr != nil || len(activeCreds) <= 1 {
+				fullSyncServers[t.ServerID] = true
+				delete(byServer, t.ServerID)
+				continue
+			}
+		}
 		flow := resolveVLESSFlow(t.Protocol, settingsJSON, transport, security)
 		composed := composeXrayEmail(t.InboundTag, cred.CredentialEmail)
 		acct, err := xraywizard.BuildDeltaAccountJSON(t.Protocol, settingsJSON, transport, security, xraywizard.ProtocolCredInput{
@@ -373,6 +447,11 @@ func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cre
 			Level:            0,
 		})
 		if err != nil {
+			if errors.Is(err, xraywizard.ErrDynamicDeltaUnsupported) {
+				fullSyncServers[t.ServerID] = true
+				delete(byServer, t.ServerID)
+				continue
+			}
 			return nil, err
 		}
 		byServer[t.ServerID] = append(byServer[t.ServerID], agenthub.InboundUserDelta{
@@ -382,12 +461,24 @@ func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cre
 			Account:    acct,
 		})
 	}
-	outcomes := make(map[int64]billing.SyncServerOutcome, len(byServer))
+	allServers := make(map[int64]struct{}, len(byServer)+len(fullSyncServers))
+	for srvID := range byServer {
+		allServers[srvID] = struct{}{}
+	}
+	for srvID := range fullSyncServers {
+		allServers[srvID] = struct{}{}
+	}
+	outcomes := make(map[int64]billing.SyncServerOutcome, len(allServers))
 	var firstErr error
-	for _, srvID := range sortedServerIDsFromMap(byServer) {
-		oc := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
-			UpsertUsers: byServer[srvID],
-		})
+	for _, srvID := range sortedServerIDsFromMap(allServers) {
+		var oc billing.SyncServerOutcome
+		if fullSyncServers[srvID] {
+			oc = p.syncFullConfirmed(ctx, srvID)
+		} else {
+			oc = p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
+				UpsertUsers: byServer[srvID],
+			})
+		}
 		outcomes[srvID] = oc
 		if oc.Err != nil && firstErr == nil {
 			firstErr = oc.Err
@@ -403,55 +494,115 @@ func (p *hubBillingPusher) UpsertUserOnServers(ctx context.Context, cred billing
 
 func (p *hubBillingPusher) RemoveUserFromServersConfirmed(ctx context.Context, credentialEmail string, targets []billing.InboundTarget) (map[int64]billing.SyncServerOutcome, error) {
 	compositeByServer := make(map[int64][]agenthub.RemoveUserDelta)
+	fullSyncServers := make(map[int64]bool)
 	for _, t := range targets {
 		if t.ServerID <= 0 || t.InboundTag == "" {
 			continue
+		}
+		settingsJSON, _, _ := p.lookupInboundMeta(ctx, t.InboundID)
+		proto := strings.ToLower(strings.TrimSpace(t.Protocol))
+		var (
+			activeCreds   []activeCredRow
+			activeLoaded  bool
+			activeLoadErr error
+		)
+		loadActive := func() ([]activeCredRow, error) {
+			if activeLoaded || p.compiler == nil || t.InboundID <= 0 {
+				return activeCreds, activeLoadErr
+			}
+			activeLoaded = true
+			activeCreds, activeLoadErr = p.compiler.listActiveCredsForInbound(ctx, t.InboundID)
+			return activeCreds, activeLoadErr
+		}
+		if (proto == "wireguard" || proto == "wg") && p.compiler != nil && t.InboundID > 0 {
+			if creds, cerr := loadActive(); cerr == nil {
+				stillActive := false
+				for _, c := range creds {
+					if c.CredentialEmail == credentialEmail {
+						stillActive = true
+						break
+					}
+				}
+				if !stillActive {
+					if sqlInbStore, ok := p.compiler.inboundStore.(*xraywizard.SQLInboundStore); ok {
+						_ = sqlInbStore.ReleaseWireGuardPeer(ctx, t.InboundID, credentialEmail)
+					}
+				}
+			}
+		}
+		if fullSyncServers[t.ServerID] {
+			continue
+		}
+		if !xraywizard.SupportsDynamicAccountDelta(t.Protocol, settingsJSON) {
+			fullSyncServers[t.ServerID] = true
+			delete(compositeByServer, t.ServerID)
+			continue
+		}
+		if xraywizard.ShouldOmitDormantInbound(t.Protocol, settingsJSON, 0) && p.compiler != nil {
+			creds, cerr := loadActive()
+			if cerr != nil || len(creds) == 0 {
+				fullSyncServers[t.ServerID] = true
+				delete(compositeByServer, t.ServerID)
+				continue
+			}
 		}
 		compositeByServer[t.ServerID] = append(compositeByServer[t.ServerID], agenthub.RemoveUserDelta{
 			InboundTag: t.InboundTag,
 			Email:      composeXrayEmail(t.InboundTag, credentialEmail),
 		})
 	}
-	outcomes := make(map[int64]billing.SyncServerOutcome, len(compositeByServer))
+	allServers := make(map[int64]struct{}, len(compositeByServer)+len(fullSyncServers))
+	for srvID := range compositeByServer {
+		allServers[srvID] = struct{}{}
+	}
+	for srvID := range fullSyncServers {
+		allServers[srvID] = struct{}{}
+	}
+	outcomes := make(map[int64]billing.SyncServerOutcome, len(allServers))
 	var firstErr error
-	for _, srvID := range sortedServerIDsFromMap(compositeByServer) {
-		removes := compositeByServer[srvID]
-		oc := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
-			RemoveUsers: removes,
-		})
-		// Retry each composite entry individually only when the agent explicitly rejected
-		// a multi-inbound batch (e.g. one missing inbound/user cannot block others).
-		if !oc.Applied && !oc.Queued && errors.Is(oc.Err, agenthub.ErrAgentSyncRejected) && len(removes) > 1 {
-			var (
-				srvErr    error
-				lastVer   = oc.Version
-				allOK     = true
-				anyQueued bool
-			)
-			for _, single := range removes {
-				singleOC := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
-					RemoveUsers: []agenthub.RemoveUserDelta{single},
-				})
-				if singleOC.Version > lastVer {
-					lastVer = singleOC.Version
-				}
-				if singleOC.Queued {
-					anyQueued = true
-					allOK = false
-					continue
-				}
-				if !singleOC.Applied {
-					allOK = false
-					if singleOC.Err != nil && srvErr == nil {
-						srvErr = singleOC.Err
+	for _, srvID := range sortedServerIDsFromMap(allServers) {
+		var oc billing.SyncServerOutcome
+		if fullSyncServers[srvID] {
+			oc = p.syncFullConfirmed(ctx, srvID)
+		} else {
+			removes := compositeByServer[srvID]
+			oc = p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
+				RemoveUsers: removes,
+			})
+			// Retry each composite entry individually only when the agent explicitly rejected
+			// a multi-inbound batch (e.g. one missing inbound/user cannot block others).
+			if !oc.Applied && !oc.Queued && errors.Is(oc.Err, agenthub.ErrAgentSyncRejected) && len(removes) > 1 {
+				var (
+					srvErr    error
+					lastVer   = oc.Version
+					allOK     = true
+					anyQueued bool
+				)
+				for _, single := range removes {
+					singleOC := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
+						RemoveUsers: []agenthub.RemoveUserDelta{single},
+					})
+					if singleOC.Version > lastVer {
+						lastVer = singleOC.Version
+					}
+					if singleOC.Queued {
+						anyQueued = true
+						allOK = false
+						continue
+					}
+					if !singleOC.Applied {
+						allOK = false
+						if singleOC.Err != nil && srvErr == nil {
+							srvErr = singleOC.Err
+						}
 					}
 				}
-			}
-			oc = billing.SyncServerOutcome{
-				Version: lastVer,
-				Applied: allOK,
-				Queued:  anyQueued && srvErr == nil,
-				Err:     srvErr,
+				oc = billing.SyncServerOutcome{
+					Version: lastVer,
+					Applied: allOK,
+					Queued:  anyQueued && srvErr == nil,
+					Err:     srvErr,
+				}
 			}
 		}
 		outcomes[srvID] = oc
@@ -527,6 +678,7 @@ type XrayConfigCompiler struct {
 	mu                sync.Mutex
 	versions          map[int64]versionState
 	lastSync          map[int64]time.Time
+	snapshotLocks     map[int64]*sync.Mutex
 	extraCreds        func(ctx context.Context, serverID int64, inboundTag string) ([]activeCredRow, error)
 	onFullSyncApplied func(ctx context.Context, serverID int64, version int64)
 }
@@ -550,7 +702,25 @@ func NewXrayConfigCompiler(
 		allowLoopback: allowLoopback,
 		versions:      make(map[int64]versionState),
 		lastSync:      make(map[int64]time.Time),
+		snapshotLocks: make(map[int64]*sync.Mutex),
 	}
+}
+
+// getSnapshotVersionLock returns the per-server mutex serializing DB snapshot reads +
+// EnsureFullConfigVersion against concurrent NextDeltaConfigVersion allocations so no
+// delta allocated after snapshot capture can ever receive required_version <= compiledVersion.
+func (c *XrayConfigCompiler) getSnapshotVersionLock(serverID int64) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.snapshotLocks == nil {
+		c.snapshotLocks = make(map[int64]*sync.Mutex)
+	}
+	svMu, ok := c.snapshotLocks[serverID]
+	if !ok {
+		svMu = &sync.Mutex{}
+		c.snapshotLocks[serverID] = svMu
+	}
+	return svMu
 }
 
 // WithBillingStore attaches the canonical billing.SQLStore used to query active inbound credentials.
@@ -654,6 +824,10 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfig(ctx context.Context, serv
 // BuildFullServerXrayConfigWithHash compiles the full runnable Xray JSON config for a server
 // and returns its persistent monotonic config version alongside its SHA-256 hex digest.
 func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Context, serverID int64) (json.RawMessage, int64, string, error) {
+	svMu := c.getSnapshotVersionLock(serverID)
+	svMu.Lock()
+	defer svMu.Unlock()
+
 	allInbounds, err := c.inboundStore.ListInbounds(ctx, serverID)
 	if err != nil {
 		return nil, 0, "", err
@@ -683,7 +857,6 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 		if !inb.Enabled {
 			continue
 		}
-		enabledInbounds = append(enabledInbounds, inb)
 
 		creds, cerr := c.listActiveCredsForInbound(ctx, inb.ID)
 		if cerr != nil {
@@ -701,6 +874,13 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 				creds = append(creds, fedCreds...)
 			}
 		}
+
+		if xraywizard.ShouldOmitDormantInbound(inb.Protocol, inb.SettingsJSON, len(creds)) {
+			// Keep inb.Enabled=true in DB, but omit from both inboundsJSON and enabledInbounds
+			// so routing rules never reference a non-existent dormant inboundTag.
+			continue
+		}
+		enabledInbounds = append(enabledInbounds, inb)
 
 		flow := resolveVLESSFlow(inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security)
 		protoCreds := make([]xraywizard.ProtocolCredInput, 0, len(creds))
@@ -724,7 +904,15 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 			})
 		}
 
-		settings, serr := xraywizard.CompileInboundSettings(inb.Tag, inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, protoCreds)
+		var (
+			settings map[string]any
+			serr     error
+		)
+		if sqlInbStore, ok := c.inboundStore.(*xraywizard.SQLInboundStore); ok {
+			settings, serr = xraywizard.CompileInboundSettingsForInbound(ctx, sqlInbStore, inb, protoCreds)
+		} else {
+			settings, serr = xraywizard.CompileInboundSettings(inb.Tag, inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, protoCreds)
+		}
 		if serr != nil {
 			return nil, 0, "", fmt.Errorf("compile inbound %s (%s) settings: %w", inb.Tag, inb.Protocol, serr)
 		}
@@ -856,6 +1044,12 @@ func (c *XrayConfigCompiler) SyncServerFullConfigConfirmed(ctx context.Context, 
 		FullConfig: raw,
 	}, 8*time.Second)
 	if err == nil && res != nil && res.OK {
+		if res.Version > 0 && res.Version != ver {
+			return ver, res, fmt.Errorf("%w: version mismatch (got %d want %d)", agenthub.ErrAgentSyncRejected, res.Version, ver)
+		}
+		if res.ConfigHash != "" && res.ConfigHash != configHash {
+			return ver, res, fmt.Errorf("%w: config_hash mismatch (got %s want %s)", agenthub.ErrAgentSyncRejected, res.ConfigHash, configHash)
+		}
 		c.fireFullSyncApplied(ctx, serverID, ver)
 	}
 	return ver, res, err
@@ -914,7 +1108,11 @@ func (c *XrayConfigCompiler) maybeAutoSyncOnHeartbeat(parentCtx context.Context,
 		FullConfig: raw,
 	}, 8*time.Second)
 	if err == nil && res != nil && res.OK {
-		c.fireFullSyncApplied(ctx, serverID, ver)
+		if (res.Version == 0 || res.Version == ver) && (res.ConfigHash == "" || res.ConfigHash == configHash) {
+			c.fireFullSyncApplied(ctx, serverID, ver)
+		} else {
+			logger.Warn("Subseek 自动下发 Xray 全量配置确认版本/哈希不匹配", "server_id", serverID, "want_ver", ver, "got_ver", res.Version, "want_hash", configHash, "got_hash", res.ConfigHash)
+		}
 		return
 	}
 	if err != nil && !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
@@ -941,8 +1139,9 @@ func appendUniqueString(list []string, val string) []string {
 func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Service, serverID int64) (*agenthub.RateLimitPushPayload, error) {
 	if rlSvc == nil {
 		return &agenthub.RateLimitPushPayload{
-			Version: time.Now().UTC().UnixMilli(),
-			Users:   []agenthub.UserRateLimit{},
+			Version:    time.Now().UTC().UnixMilli(),
+			ReplaceAll: true,
+			Users:      []agenthub.UserRateLimit{},
 		}, nil
 	}
 	snap, err := rlSvc.BuildServerSnapshot(ctx, serverID)
@@ -962,8 +1161,9 @@ func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Servi
 		})
 	}
 	return &agenthub.RateLimitPushPayload{
-		Version: snap.Version,
-		Users:   users,
+		Version:    snap.Version,
+		ReplaceAll: true,
+		Users:      users,
 	}, nil
 }
 
@@ -1169,33 +1369,51 @@ func wireSubseekServices(
 		}, nil
 	})
 
-	// 9. Auto-sync compiled full config when an online agent heartbeats with stale/stopped Xray config.
+	// 9. Auto-sync compiled full config and replay durable revocation tombstones when an online agent heartbeats.
+	var revokeReplayMu sync.Mutex
+	revokeReplayInFlight := make(map[int64]bool)
+	tryAcquireRevokeReplay := func(serverID int64) bool {
+		revokeReplayMu.Lock()
+		defer revokeReplayMu.Unlock()
+		if revokeReplayInFlight[serverID] {
+			return false
+		}
+		revokeReplayInFlight[serverID] = true
+		return true
+	}
+	releaseRevokeReplay := func(serverID int64) {
+		revokeReplayMu.Lock()
+		delete(revokeReplayInFlight, serverID)
+		revokeReplayMu.Unlock()
+	}
 	hub.OnHeartbeat(func(serverID int64, hb agenthub.HeartbeatPayload) {
 		if bgCtx.Err() != nil {
 			return
 		}
-		go compiler.maybeAutoSyncOnHeartbeat(bgCtx, serverID, hb)
+		go func() {
+			if bgCtx.Err() != nil {
+				return
+			}
+			compiler.maybeAutoSyncOnHeartbeat(bgCtx, serverID, hb)
+			if bgCtx.Err() != nil || !tryAcquireRevokeReplay(serverID) {
+				return
+			}
+			defer releaseRevokeReplay(serverID)
+			rctx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+			defer cancel()
+			if rerr := billingSvc.ReplayPendingRevocations(rctx, serverID); rerr != nil && !errors.Is(rerr, agenthub.ErrSyncQueuedOffline) {
+				logger.Warn("Subseek 离线撤销墓碑重放失败", "server_id", serverID, "error", rerr)
+			}
+		}()
 	})
 
 	// 10. Three-way stats.report ingestion loop:
 	//     (a) billingSvc.ApplyStatsReport -> accumulate billed bytes & instant delta.remove_users on exhaustion
 	//     (b) rlSvc.EvaluateSpeedReport   -> SpeedMonitor sustained/burst throttling + ratelimit.push
 	//     (c) ledgerSvc.IngestStatsReport -> 8-dim daily ledger + IP hops + NIC reconciliation
-	//     Executed synchronously inside Hub's per-session inboundWork worker (or HTTP handler)
-	//     so stats.report_ack and ReportID claiming happen strictly after billing & ledger commit,
+	//     Executed synchronously inside SQLServerStore.RunInStatsTx so stats.report_ack and
+	//     ReportID claiming happen atomically strictly after billing, rate-limit, and ledger commit,
 	//     while wsReadPump stays free to receive xray.config.sync_result replies without deadlock.
-	var statsMu sync.Mutex
-	statsLocks := make(map[int64]*sync.Mutex)
-	getServerStatsLock := func(serverID int64) *sync.Mutex {
-		statsMu.Lock()
-		defer statsMu.Unlock()
-		mu, ok := statsLocks[serverID]
-		if !ok {
-			mu = &sync.Mutex{}
-			statsLocks[serverID] = mu
-		}
-		return mu
-	}
 	hub.OnStatsReportE(func(ctx context.Context, serverID int64, report agenthub.StatsReportPayload) error {
 		if bgCtx.Err() != nil {
 			return bgCtx.Err()
@@ -1203,16 +1421,16 @@ func wireSubseekServices(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		mu := getServerStatsLock(serverID)
-		mu.Lock()
-		defer mu.Unlock()
-		if bgCtx.Err() != nil {
-			return bgCtx.Err()
-		}
 		winStart := unixTimeOrNow(report.WindowStart)
 		winEnd := unixTimeOrNow(report.WindowEnd)
-		cbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
+		// Preserve outer RunInStatsTx context when present so post-commit hooks registered
+		// via storage.OnTxCommit are not canceled when this callback returns before tx.Commit().
+		cbCtx := ctx
+		if storage.TxCommitHooksFromContext(ctx) == nil {
+			var cancel context.CancelFunc
+			cbCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+		}
 
 		// Attribute inbound_tag when exactly one inbound carried traffic in this stats window,
 		// enabling accurate per-inbound multiplier billing and 8D ledger inbound attribution.
@@ -1330,6 +1548,7 @@ func wireSubseekServices(
 			Samples:     speedSamples,
 		}); rerr != nil {
 			logger.Warn("Subseek 自动限速判定失败", "server_id", serverID, "error", rerr)
+			return rerr
 		}
 
 		if lerr := ledgerSvc.IngestStatsReport(cbCtx, ledger.StatsReport{
@@ -1360,7 +1579,7 @@ func wireSubseekServices(
 
 	// 12. Wire Phase 3 handler defaults & single authoritative Clash proxy builder.
 	handler.SetDefaultBillingService(billingSvc)
-	handler.SetDefaultProxyBuilder(buildNodesyncProxyBridge)
+	handler.SetDefaultProxyBuilder(makeNodesyncProxyBridge(inboundStore))
 	handler.SetDefaultTrafficDashboardHub(hub)
 	handler.SetDefaultUserCreatePackageBinder(func(ctx context.Context, username string, packageID int64, durationDays *int) error {
 		req := billing.BindUserPackageRequest{

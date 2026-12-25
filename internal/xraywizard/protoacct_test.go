@@ -3,6 +3,7 @@ package xraywizard
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -152,7 +153,7 @@ func TestCompileInboundSettingsAllProtocolsAndCleanup(t *testing.T) {
 		t.Fatalf("missing decryption=none: %+v", vless)
 	}
 	vc := vless["clients"].([]map[string]any)
-	if len(vc) != 1 || vc[0]["email"] != "in-1::p17-alice" || vc[0]["flow"] != "xtls-rprx-vision" {
+	if len(vc) != 1 || vc[0]["email"] != "in-1~~p17-alice" || vc[0]["flow"] != "xtls-rprx-vision" {
 		t.Fatalf("unexpected vless clients: %+v", vc)
 	}
 
@@ -174,17 +175,9 @@ func TestCompileInboundSettingsAllProtocolsAndCleanup(t *testing.T) {
 		t.Fatalf("ss2022 multi-user client MUST NOT contain method: %+v", sc[0])
 	}
 
-	// SS2022 with 0 users omits clients and ensures valid server password.
-	ss0, err := CompileInboundSettings("ss-0", "shadowsocks", `{"method":"2022-blake3-aes-256-gcm","clients":[{"password":"preview"}]}`, "raw", "none", nil)
-	if err != nil {
-		t.Fatalf("ss2022 0-user compile: %v", err)
-	}
-	if _, hasClients := ss0["clients"]; hasClients {
-		t.Fatalf("ss2022 0-user should omit clients: %+v", ss0)
-	}
-	spw, _ := ss0["password"].(string)
-	if raw, derr := base64.StdEncoding.DecodeString(spw); derr != nil || len(raw) != 32 {
-		t.Fatalf("ss2022 0-user should have valid 32-byte server key, got %q err=%v", spw, derr)
+	// SS2022 with 0 users is dormant and must return ErrDormantInboundNoUsers (never degrade to single-user).
+	if ss0, err := CompileInboundSettings("ss-0", "shadowsocks", `{"method":"2022-blake3-aes-256-gcm","clients":[{"password":"preview"}]}`, "raw", "none", nil); !errors.Is(err, ErrDormantInboundNoUsers) {
+		t.Fatalf("ss2022 0-user expected ErrDormantInboundNoUsers, got settings=%+v err=%v", ss0, err)
 	}
 
 	// SS2022 multi-user rejects chacha20-poly1305.
@@ -204,7 +197,7 @@ func TestCompileInboundSettingsAllProtocolsAndCleanup(t *testing.T) {
 		t.Fatalf("expected paddingScheme preserved: %+v", anyRes)
 	}
 	au := anyRes["users"].([]map[string]any)
-	if len(au) != 1 || au[0]["password"] != alice.CredentialSecret || au[0]["email"] != "in-1::p17-alice" {
+	if len(au) != 1 || au[0]["password"] != alice.CredentialSecret || au[0]["email"] != "in-1~~p17-alice" {
 		t.Fatalf("unexpected anytls users: %+v", au)
 	}
 
@@ -223,7 +216,7 @@ func TestCompileInboundSettingsAllProtocolsAndCleanup(t *testing.T) {
 		t.Fatalf("expected snell v6 + shadowTls error")
 	}
 
-	// Naive strips ':' from username while keeping composite email.
+	// Naive strips ':' from username and encodes composite email without ':'.
 	naiveRes, err := CompileInboundSettings("nv-1", "naive", `{"fallback":{"url":"http://127.0.0.1:8080","rewrite_host":true,"x_forwarded":true}}`, "raw", "tls", []ProtocolCredInput{{
 		Username: "alice", CredentialEmail: "u:alice", RuntimeEmail: "nv-1::u:alice", CredentialSecret: "pw1",
 	}})
@@ -231,7 +224,7 @@ func TestCompileInboundSettingsAllProtocolsAndCleanup(t *testing.T) {
 		t.Fatalf("naive compile: %v", err)
 	}
 	nu := naiveRes["users"].([]map[string]any)
-	if strings.Contains(nu[0]["username"].(string), ":") || nu[0]["email"] != "nv-1::u:alice" {
+	if strings.Contains(nu[0]["username"].(string), ":") || nu[0]["email"] != "nv-1~~u~calice" {
 		t.Fatalf("unexpected naive user: %+v", nu[0])
 	}
 	fb := naiveRes["fallback"].(map[string]any)
@@ -315,7 +308,7 @@ func TestBuildDeltaAccountJSON(t *testing.T) {
 	var ssMap map[string]any
 	_ = json.Unmarshal(rawSS, &ssMap)
 	wantSS, _ := DeriveSS2022UserKey("2022-blake3-aes-128-gcm", cred.CredentialSecret)
-	if ssMap["password"] != wantSS || ssMap["email"] != "tag::p17-alice" {
+	if ssMap["password"] != wantSS || ssMap["email"] != "tag~~p17-alice" {
 		t.Fatalf("unexpected ss2022 delta: %+v", ssMap)
 	}
 	if _, hasMethod := ssMap["method"]; hasMethod {
@@ -466,11 +459,11 @@ func TestRoutingCompileUserPackageCompositeEmails(t *testing.T) {
 		t.Fatalf("expected 2 rules (pkg99 omitted), got %d: %+v", len(rules), rules)
 	}
 	u0 := rules[0]["user"].([]string)
-	if len(u0) != 2 || u0[0] != "vless-443::p17-alice" || u0[1] != "hy2-8443::p17-alice" {
+	if len(u0) != 2 || u0[0] != "vless-443~~p17-alice" || u0[1] != "hy2-8443~~p17-alice" {
 		t.Fatalf("expected composite package 17 emails, got %v", u0)
 	}
 	u1 := rules[1]["user"].([]string)
-	if len(u1) != 1 || u1[0] != "vless-443::p20-carol" {
+	if len(u1) != 1 || u1[0] != "vless-443~~p20-carol" {
 		t.Fatalf("expected expanded base credential email, got %v", u1)
 	}
 

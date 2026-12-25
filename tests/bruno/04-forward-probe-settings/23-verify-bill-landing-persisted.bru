@@ -1,0 +1,22 @@
+meta {
+  name: 23 Verify Bill Landing Persisted
+  type: http
+  seq: 23
+}
+
+get {
+  url: {{baseUrl}}/api/admin/packages/{{pkgId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("P1-04: GET package persists bill_landing_nodes=false", function() {
+    expect(res.status).to.equal(200);
+    expect(res.body.bill_landing_nodes).to.equal(false);
+  });
+}

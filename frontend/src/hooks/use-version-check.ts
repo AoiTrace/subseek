@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 
-const CURRENT_VERSION = '0.10.1'
+const CURRENT_VERSION = '0.1.0'
 const RELEASES_PAGE_URL = 'https://github.com/AoiTrace/subseek/releases'
 const GITHUB_API_URL = 'https://api.github.com/repos/AoiTrace/subseek/releases?per_page=1'
 

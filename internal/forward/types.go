@@ -156,16 +156,17 @@ type DNSResolver interface {
 
 // ForwardLedgerEntry is passed to LedgerRecorder during stats.report forward_deltas ingestion.
 type ForwardLedgerEntry struct {
-	RuleID         string   `json:"rule_id"`
-	ForwardChainID string   `json:"forward_chain_id"`
-	HopIndex       int      `json:"hop_index"`
-	HopServerID    int64    `json:"hop_server_id"`
-	OwnerUsername  string   `json:"owner_username"`
-	UserPackageID  int64    `json:"user_package_id"`
-	UpBytes        int64    `json:"up_bytes"`
-	DownBytes      int64    `json:"down_bytes"`
-	BilledBytes    int64    `json:"billed_bytes"`
-	ClientIPs      []string `json:"client_ips"`
+	RuleID         string    `json:"rule_id"`
+	ForwardChainID string    `json:"forward_chain_id"`
+	HopIndex       int       `json:"hop_index"`
+	HopServerID    int64     `json:"hop_server_id"`
+	OwnerUsername  string    `json:"owner_username"`
+	UserPackageID  int64     `json:"user_package_id"`
+	UpBytes        int64     `json:"up_bytes"`
+	DownBytes      int64     `json:"down_bytes"`
+	BilledBytes    int64     `json:"billed_bytes"`
+	BilledKnown    bool      `json:"billed_known,omitempty"`
+	ClientIPs      []string  `json:"client_ips"`
 	RecordedAt     time.Time `json:"recorded_at"`
 }
 
@@ -469,12 +470,27 @@ type AgentForwardSyncPayload struct {
 	Rules           []AgentForwardRule `json:"rules"`
 }
 
+// ForwardRuleStatus reports per-rule runtime status reported by subseek-agent.
+type ForwardRuleStatus struct {
+	ID          string `json:"id"`
+	Active      bool   `json:"active"`
+	State       string `json:"state,omitempty"`
+	ActiveConns int64  `json:"active_conns"`
+	BytesUp     int64  `json:"bytes_up"`
+	BytesDown   int64  `json:"bytes_down"`
+	RealIPMode  string `json:"real_ip_mode,omitempty"`
+	Note        string `json:"note,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 // AgentForwardStatusPayload is reported on type "forward.status".
 type AgentForwardStatusPayload struct {
-	Version      int64            `json:"version"`
-	ActiveEngine string           `json:"active_engine"`
-	RuleBytes    map[string]int64 `json:"rule_bytes,omitempty"`
-	Error        string           `json:"error,omitempty"`
+	OK           bool                `json:"ok,omitempty"`
+	Version      int64               `json:"version"`
+	ActiveEngine string              `json:"active_engine"`
+	RuleBytes    map[string]int64    `json:"rule_bytes,omitempty"`
+	Rules        []ForwardRuleStatus `json:"rules,omitempty"`
+	Error        string              `json:"error,omitempty"`
 }
 
 // ForwardDelta matches stats.report forward_deltas item schema in section 3.1.
@@ -532,6 +548,8 @@ type AgentTunnelSyncResult struct {
 	Version          int64    `json:"version"`
 	ActiveServers    []string `json:"active_servers"`
 	ConnectedClients []string `json:"connected_clients"`
+	DegradedServers  []string `json:"degraded_servers,omitempty"`
+	DegradedClients  []string `json:"degraded_clients,omitempty"`
 	Error            string   `json:"error,omitempty"`
 }
 

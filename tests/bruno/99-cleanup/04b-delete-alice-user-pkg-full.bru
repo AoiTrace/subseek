@@ -1,0 +1,21 @@
+meta {
+  name: 04b Delete Alice User Pkg Full
+  type: http
+  seq: 7
+}
+
+delete {
+  url: {{baseUrl}}/api/admin/user-packages/{{aliceUserPkgFullId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+tests {
+  test("cleanup delete alice user package full", function() {
+    expect(res.status).to.equal(200);
+  });
+}

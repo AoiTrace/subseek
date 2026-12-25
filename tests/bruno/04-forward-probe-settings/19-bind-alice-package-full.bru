@@ -1,0 +1,31 @@
+meta {
+  name: 19 Bind Alice Package Full
+  type: http
+  seq: 19
+}
+
+post {
+  url: {{baseUrl}}/api/admin/user-packages
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{adminToken}}
+}
+
+body:json {
+  {
+    "username": "{{aliceUser}}",
+    "package_id": {{pkgFullId}},
+    "label": "Alice Quota Full"
+  }
+}
+
+tests {
+  test("P0-02: bind full-quota package to bruno_alice", function() {
+    expect(res.status).to.equal(201);
+    expect(res.body.id).to.be.greaterThan(0);
+    bru.setVar("aliceUserPkgFullId", res.body.id);
+  });
+}

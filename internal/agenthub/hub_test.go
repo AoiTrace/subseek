@@ -512,13 +512,19 @@ func TestLiteLandingProbeConcurrencyClamped(t *testing.T) {
 	hub, store, enc, _ := setupTestHub(t)
 	srv, _, _ := seedServer(t, store, enc, RoleLiteLanding, CommHTTP)
 
+	q := hub.getOrCreateQueue(srv.ID)
+	waitCh := q.waitCh()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _ = hub.ProbeReality(context.Background(), srv.ID, []string{"www.cloudflare.com"}, 16, 200)
 	}()
-	time.Sleep(40 * time.Millisecond)
-	cmds := hub.getOrCreateQueue(srv.ID).drain()
+	select {
+	case <-waitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probe command to be queued")
+	}
+	cmds := q.drain()
 	if len(cmds) != 1 {
 		t.Fatalf("expected 1 probe command queued, got %d", len(cmds))
 	}

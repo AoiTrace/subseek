@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { GitFork, Plus, Route as RouteIcon, Server, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import { reconstructBuildRequestFromInbound } from '@/lib/phase3-workflows-api'
 import {
   createAdminUserExit,
@@ -136,10 +137,19 @@ export function RoutedOutboundDialog({
         enabled: inb.enabled,
       })
     },
-    onSuccess: () => {
-      toast.success('整节点落地策略已更新并同步')
-      void qc.invalidateQueries({ queryKey: ['xray-inbounds'] })
-      void qc.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void qc.invalidateQueries({ queryKey: ['xray-inbounds'] })
+        void qc.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '整节点落地策略已更新，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success('整节点落地策略已更新并同步')
+      }
+      invalidate()
     },
     onError: handleServerError,
   })
@@ -168,17 +178,26 @@ export function RoutedOutboundDialog({
         remark: remark.trim(),
       })
     },
-    onSuccess: () => {
-      toast.success(
-        silentBind ? '已创建静默路由出站绑定' : '已创建虚拟路由出站子节点并同步至节点列表'
-      )
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
+        void qc.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '路由出站已创建，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success(
+          silentBind ? '已创建静默路由出站绑定' : '已创建虚拟路由出站子节点并同步至节点列表'
+        )
+      }
       setExitName('')
       setTargetHost('')
       setTargetUser('')
       setTargetPass('')
       setRemark('')
-      void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
-      void qc.invalidateQueries({ queryKey: ['nodes'] })
+      invalidate()
     },
     onError: handleServerError,
   })
@@ -198,19 +217,35 @@ export function RoutedOutboundDialog({
         enabled: !ex.enabled,
         remark: ex.remark,
       }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
-      void qc.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
+        void qc.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      notifyNodeSyncWarnings(res, {
+        title: '路由出站状态已更新，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      invalidate()
     },
     onError: handleServerError,
   })
 
   const deleteExitMut = useMutation({
     mutationFn: deleteAdminUserExit,
-    onSuccess: () => {
-      toast.success('已删除路由出站子节点')
-      void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
-      void qc.invalidateQueries({ queryKey: ['nodes'] })
+    onSuccess: (res) => {
+      const invalidate = () => {
+        void qc.invalidateQueries({ queryKey: ['admin-user-exits'] })
+        void qc.invalidateQueries({ queryKey: ['nodes'] })
+      }
+      const warned = notifyNodeSyncWarnings(res, {
+        title: '路由出站已删除，但节点同步失败',
+        onReconciled: invalidate,
+      })
+      if (!warned) {
+        toast.success('已删除路由出站子节点')
+      }
+      invalidate()
     },
     onError: handleServerError,
   })

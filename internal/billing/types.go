@@ -245,6 +245,34 @@ const (
 	SyncStateFailed     = "failed"
 )
 
+// Durable revocation tombstone statuses tracked in credential_revocation_tasks.
+const (
+	RevocationPending    = "pending"
+	RevocationDispatched = "dispatched"
+	RevocationApplied    = "applied"
+	RevocationFailed     = "failed"
+)
+
+// CredentialRevocationTask persists a durable revocation tombstone independent of user_packages
+// cascade deletion so offline servers always revoke downgraded/deleted credentials on reconnect.
+type CredentialRevocationTask struct {
+	ID              int64      `json:"id"`
+	UserPackageID   int64      `json:"user_package_id"`
+	Username        string     `json:"username"`
+	ServerID        int64      `json:"server_id"`
+	InboundID       int64      `json:"inbound_id"`
+	InboundTag      string     `json:"inbound_tag"`
+	Protocol        string     `json:"protocol"`
+	CredentialEmail string     `json:"credential_email"`
+	RequiredVersion int64      `json:"required_version"`
+	Status          string     `json:"status"`
+	RetryCount      int        `json:"retry_count"`
+	LastError       string     `json:"last_error"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	AckedAt         *time.Time `json:"acked_at,omitempty"`
+}
+
 // ActiveInboundCredential is the canonical authorization record for an enabled inbound.
 type ActiveInboundCredential struct {
 	UserPackageID    int64  `json:"user_package_id"`
@@ -369,6 +397,8 @@ type EnforceAction struct {
 	ToPackageID     int64  `json:"to_package_id,omitempty"`
 	RemovedCount    int    `json:"removed_count"`
 	UpsertedCount   int    `json:"upserted_count"`
+	Transitioned    bool   `json:"transitioned,omitempty"`
+	PushError       string `json:"push_error,omitempty"`
 	Error           string `json:"error,omitempty"`
 }
 
@@ -466,6 +496,12 @@ type ConfirmedAgentPusher interface {
 type RateLimitHook interface {
 	OnUserPackageChanged(ctx context.Context, userPackageID int64) error
 	OnUserPackageRemoved(ctx context.Context, credentialEmail string, serverIDs []int64) error
+}
+
+// ServerRateLimitHook is an optional extension of RateLimitHook invoked when a package
+// template's limits or node bindings change across affected servers (including removed servers).
+type ServerRateLimitHook interface {
+	OnPackageLimitsOrNodesChanged(ctx context.Context, packageID int64, affectedServerIDs []int64, userPackageEmails []string) error
 }
 
 // RedeemTx exposes transactional operations executed atomically inside RedeemCodeAtomic.

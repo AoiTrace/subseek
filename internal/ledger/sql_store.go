@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
@@ -38,10 +40,14 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
 	}
-	if _, err := db.ExecContext(ctx, hourlyLedgerSchemaSQL); err != nil {
+	return ensureSchemaDBTX(ctx, db)
+}
+
+func ensureSchemaDBTX(ctx context.Context, q storage.DBTX) error {
+	if _, err := q.ExecContext(ctx, hourlyLedgerSchemaSQL); err != nil {
 		return fmt.Errorf("ledger: ensure traffic_ledger_hourly: %w", err)
 	}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(servers)`)
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(servers)`)
 	if err != nil {
 		return err
 	}
@@ -81,11 +87,41 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 		if existing[m.col] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
+		if _, err := q.ExecContext(ctx, m.ddl); err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				continue
 			}
 			return fmt.Errorf("ledger: migrate servers.%s: %w", m.col, err)
+		}
+	}
+	// Idempotently add billed_bytes to traffic_ledger_ip_hops so dimension=hop_chain
+	// reports accurate billed bytes (preserving 0 on unbilled landing hops).
+	hRows, hErr := q.QueryContext(ctx, `PRAGMA table_info(traffic_ledger_ip_hops)`)
+	if hErr == nil {
+		hasBilled := false
+		hasAny := false
+		for hRows.Next() {
+			var (
+				cid        int
+				name, typ  string
+				notNull    int
+				dfltValue  sql.NullString
+				primaryKey int
+			)
+			if err := hRows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+				break
+			}
+			hasAny = true
+			if strings.EqualFold(strings.TrimSpace(name), "billed_bytes") {
+				hasBilled = true
+			}
+		}
+		_ = hRows.Close()
+		if hasAny && !hasBilled {
+			if _, err := q.ExecContext(ctx, `ALTER TABLE traffic_ledger_ip_hops ADD COLUMN billed_bytes INTEGER NOT NULL DEFAULT 0`); err != nil &&
+				!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("ledger: migrate traffic_ledger_ip_hops.billed_bytes: %w", err)
+			}
 		}
 	}
 	return nil
@@ -115,7 +151,7 @@ func (s *SQLStore) ensureSchema(ctx context.Context) error {
 	if s.schemaOK {
 		return nil
 	}
-	if err := EnsureSchema(ctx, s.db); err != nil {
+	if err := ensureSchemaDBTX(ctx, storage.DBTXFromContext(ctx, s.db)); err != nil {
 		return err
 	}
 	s.schemaOK = true
@@ -153,7 +189,7 @@ func (s *SQLStore) ResolveUserPackageByEmail(ctx context.Context, email string) 
 		username string
 		id       int64
 	)
-	err := s.db.QueryRowContext(ctx,
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx,
 		`SELECT username, id FROM user_packages WHERE credential_email = ? LIMIT 1`,
 		strings.TrimSpace(email)).Scan(&username, &id)
 	if err != nil {
@@ -170,7 +206,7 @@ func (s *SQLStore) ResolveInboundID(ctx context.Context, serverID int64, tag str
 		return 0, nil
 	}
 	var id int64
-	err := s.db.QueryRowContext(ctx,
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx,
 		`SELECT id FROM xray_inbounds WHERE server_id = ? AND tag = ? LIMIT 1`,
 		serverID, strings.TrimSpace(tag)).Scan(&id)
 	if err != nil {
@@ -184,7 +220,7 @@ func (s *SQLStore) ResolveInboundID(ctx context.Context, serverID int64, tag str
 
 func (s *SQLStore) VerifyUserPackageOwner(ctx context.Context, userPackageID int64, username string) (bool, error) {
 	var owner string
-	err := s.db.QueryRowContext(ctx, `SELECT username FROM user_packages WHERE id = ?`, userPackageID).Scan(&owner)
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT username FROM user_packages WHERE id = ?`, userPackageID).Scan(&owner)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -196,7 +232,7 @@ func (s *SQLStore) VerifyUserPackageOwner(ctx context.Context, userPackageID int
 
 func (s *SQLStore) UpsertDailyLedger(ctx context.Context, row DailyLedgerUpsert) error {
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO traffic_ledger_daily (
 			ledger_date, server_id, username, user_package_id, inbound_id, forward_chain_id,
 			uplink_bytes, downlink_bytes, billed_bytes, peak_up_bps, peak_down_bps, unattributed_bytes, updated_at
@@ -221,7 +257,7 @@ func (s *SQLStore) UpsertHourlyLedger(ctx context.Context, row HourlyLedgerUpser
 		return err
 	}
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO traffic_ledger_hourly (
 			ledger_hour, server_id, username, user_package_id, inbound_id,
 			uplink_bytes, downlink_bytes, billed_bytes, peak_up_bps, peak_down_bps, updated_at
@@ -241,28 +277,32 @@ func (s *SQLStore) UpsertHourlyLedger(ctx context.Context, row HourlyLedgerUpser
 }
 
 func (s *SQLStore) UpsertIPHop(ctx context.Context, row IPHopUpsert) error {
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
 	seen := row.SeenAt
 	if seen.IsZero() {
 		seen = time.Now().UTC()
 	}
 	ts := formatTime(seen)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO traffic_ledger_ip_hops (
 			ledger_date, server_id, username, user_package_id, inbound_id,
 			client_ip, ip_region, hop_index, hop_server_id,
-			uplink_bytes, downlink_bytes, conn_count, peak_bps, first_seen_at, last_seen_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			uplink_bytes, downlink_bytes, billed_bytes, conn_count, peak_bps, first_seen_at, last_seen_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(ledger_date, server_id, user_package_id, inbound_id, client_ip, hop_index, hop_server_id)
 		DO UPDATE SET
 			ip_region = CASE WHEN excluded.ip_region != '' THEN excluded.ip_region ELSE ip_region END,
 			uplink_bytes = uplink_bytes + excluded.uplink_bytes,
 			downlink_bytes = downlink_bytes + excluded.downlink_bytes,
+			billed_bytes = billed_bytes + excluded.billed_bytes,
 			conn_count = MAX(conn_count, excluded.conn_count),
 			peak_bps = MAX(peak_bps, excluded.peak_bps),
 			last_seen_at = excluded.last_seen_at`,
 		row.LedgerDate, row.ServerID, row.Username, row.UserPackageID, row.InboundID,
 		row.ClientIP, row.IPRegion, row.HopIndex, row.HopServerID,
-		row.UplinkBytes, row.DownlinkBytes, row.ConnCount, row.PeakBPS, ts, ts,
+		row.UplinkBytes, row.DownlinkBytes, row.BilledBytes, row.ConnCount, row.PeakBPS, ts, ts,
 	)
 	return err
 }
@@ -612,6 +652,9 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 		}
 
 	case DimHopChain:
+		if err := s.ensureSchema(ctx); err != nil {
+			return nil, err
+		}
 		where, wArgs := buildIPWhere(f, "h")
 		args = wArgs
 		countSQL = `SELECT COUNT(*) FROM (SELECT h.server_id, h.hop_index, h.hop_server_id, h.username FROM traffic_ledger_ip_hops h` + where + ` GROUP BY h.server_id, h.hop_index, h.hop_server_id, h.username)`
@@ -620,9 +663,11 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			"hop_server_id": "h.hop_server_id",
 			"downlink":      "down_bytes",
 			"uplink":        "up_bytes",
+			"billed":        "billed_bytes",
 		}, "h.server_id ASC, h.hop_index ASC, down_bytes DESC")
 		dataSQL = `SELECT h.server_id, COALESCE(srv.name, ''), h.hop_index, h.hop_server_id, h.username,
 			SUM(h.uplink_bytes) AS up_bytes, SUM(h.downlink_bytes) AS down_bytes,
+			SUM(h.billed_bytes) AS billed_bytes,
 			MAX(h.conn_count), MAX(h.peak_bps)
 			FROM traffic_ledger_ip_hops h
 			LEFT JOIN servers srv ON srv.id = h.server_id` + where + `
@@ -630,7 +675,7 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
 			err := rows.Scan(&r.ServerID, &r.ServerName, &r.HopIndex, &r.HopServerID, &r.Username,
-				&r.UplinkBytes, &r.DownlinkBytes, &r.ConnCount, &r.PeakBPS)
+				&r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes, &r.ConnCount, &r.PeakBPS)
 			return r, err
 		}
 

@@ -1,0 +1,21 @@
+meta {
+  name: 00 Delete Alice Full Rule
+  type: http
+  seq: 1
+}
+
+delete {
+  url: {{baseUrl}}/api/user/forward/rules/{{aliceFullRuleId}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("cleanup delete alice full-quota rule", function() {
+    expect(res.status).to.equal(200);
+  });
+}

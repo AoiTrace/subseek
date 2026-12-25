@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/google/uuid"
 )
 
@@ -51,10 +52,12 @@ type Service struct {
 	nowFn             func() time.Time
 
 	versionCounter atomic.Int64
+	userRuleMu     sync.Mutex
 
-	statusMu      sync.RWMutex
-	activeEngines map[int64]string // serverID -> nftables|iptables|relay
-	hadTunnels    map[int64]bool   // serverID -> whether last tunnel.sync pushed >= 1 active tunnel
+	statusMu          sync.RWMutex
+	activeEngines     map[int64]string                    // serverID -> nftables|iptables|relay
+	lastForwardStatus map[int64]AgentForwardStatusPayload // serverID -> latest forward.status payload
+	hadTunnels        map[int64]bool                      // serverID -> whether last tunnel.sync pushed >= 1 active tunnel
 }
 
 // NewService constructs a forward orchestration Service with zero background goroutines.
@@ -108,9 +111,10 @@ func NewService(deps Deps) (*Service, error) {
 			BlockedLocalPorts:   blockedPorts,
 			Resolver:            resolver,
 		},
-		nowFn:         nowFn,
-		activeEngines: make(map[int64]string),
-		hadTunnels:    make(map[int64]bool),
+		nowFn:             nowFn,
+		activeEngines:     make(map[int64]string),
+		lastForwardStatus: make(map[int64]AgentForwardStatusPayload),
+		hadTunnels:        make(map[int64]bool),
 	}
 	s.versionCounter.Store(nowFn().UnixMilli())
 	return s, nil
@@ -138,17 +142,54 @@ func (s *Service) ResolveInboundEntry(ctx context.Context, inboundID int64, serv
 	return s.store.ResolveInboundEntry(ctx, inboundID, serverHost, port)
 }
 
-// HandleForwardStatus records the active forwarding engine reported by an agent via forward.status.
+// HandleForwardStatus records the active forwarding engine and per-rule runtime status
+// (including degraded rollback failures) reported by an agent via forward.status.
 func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
-	if serverID <= 0 || strings.TrimSpace(status.ActiveEngine) == "" {
+	if serverID <= 0 {
 		return
 	}
+	copied := status
+	if len(status.Rules) > 0 {
+		copied.Rules = append([]ForwardRuleStatus(nil), status.Rules...)
+	}
+	if len(status.RuleBytes) > 0 {
+		rb := make(map[string]int64, len(status.RuleBytes))
+		for k, v := range status.RuleBytes {
+			rb[k] = v
+		}
+		copied.RuleBytes = rb
+	}
 	s.statusMu.Lock()
-	s.activeEngines[serverID] = strings.TrimSpace(status.ActiveEngine)
+	if strings.TrimSpace(status.ActiveEngine) != "" {
+		s.activeEngines[serverID] = strings.TrimSpace(status.ActiveEngine)
+	}
+	s.lastForwardStatus[serverID] = copied
 	s.statusMu.Unlock()
 }
 
-// HandleTunnelSyncResult updates persisted tunnel statuses from tunnel.sync_result frames.
+// GetServerForwardStatus returns the latest forward.status snapshot reported by serverID.
+func (s *Service) GetServerForwardStatus(serverID int64) (AgentForwardStatusPayload, bool) {
+	s.statusMu.RLock()
+	st, ok := s.lastForwardStatus[serverID]
+	s.statusMu.RUnlock()
+	if !ok {
+		return AgentForwardStatusPayload{}, false
+	}
+	if len(st.Rules) > 0 {
+		st.Rules = append([]ForwardRuleStatus(nil), st.Rules...)
+	}
+	if len(st.RuleBytes) > 0 {
+		rb := make(map[string]int64, len(st.RuleBytes))
+		for k, v := range st.RuleBytes {
+			rb[k] = v
+		}
+		st.RuleBytes = rb
+	}
+	return st, true
+}
+
+// HandleTunnelSyncResult updates persisted tunnel statuses from tunnel.sync_result frames,
+// preserving degraded_servers/degraded_clients rollback failures.
 func (s *Service) HandleTunnelSyncResult(ctx context.Context, serverID int64, res AgentTunnelSyncResult) {
 	status := "connected"
 	errMsg := strings.TrimSpace(res.Error)
@@ -161,7 +202,17 @@ func (s *Service) HandleTunnelSyncResult(ctx context.Context, serverID int64, re
 	for _, tid := range res.ConnectedClients {
 		_ = s.store.UpdateTunnelStatus(ctx, tid, "connected", "")
 	}
-	if !res.OK && errMsg != "" {
+	degradedMsg := errMsg
+	if degradedMsg == "" {
+		degradedMsg = "tunnel sync degraded"
+	}
+	for _, tid := range res.DegradedServers {
+		_ = s.store.UpdateTunnelStatus(ctx, tid, StatusDegraded, degradedMsg)
+	}
+	for _, tid := range res.DegradedClients {
+		_ = s.store.UpdateTunnelStatus(ctx, tid, StatusDegraded, degradedMsg)
+	}
+	if !res.OK && errMsg != "" && len(res.DegradedServers) == 0 && len(res.DegradedClients) == 0 {
 		if tunnels, err := s.store.ListTunnelsByServer(ctx, serverID); err == nil {
 			for _, t := range tunnels {
 				_ = s.store.UpdateTunnelStatus(ctx, t.ID, status, errMsg)
@@ -406,18 +457,14 @@ func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpse
 				tunnelServerSet[t.LandingServerID] = true
 			}
 		}
-		var firstErr error
+		serverIDs := make([]int64, 0, len(serverSet))
 		for sid := range serverSet {
-			if err := s.syncServer(ctx, sid, tunnelServerSet[sid]); err != nil && firstErr == nil {
-				firstErr = err
+			if sid > 0 {
+				serverIDs = append(serverIDs, sid)
 			}
 		}
-		now := s.now()
-		if firstErr != nil {
-			_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, firstErr.Error(), chain.ConfigVersion, nil)
-		} else {
-			_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusSynced, "", chain.ConfigVersion, &now)
-		}
+		sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
+		_ = s.syncServersAndRecordStatus(ctx, &chain, serverIDs, tunnelServerSet, chain.ConfigVersion)
 	}
 	out, err := s.GetChain(ctx, chain.ID)
 	return out, report, err
@@ -597,22 +644,36 @@ func (s *Service) setHadTunnels(serverID int64, active bool) {
 }
 
 func (s *Service) syncServer(ctx context.Context, serverID int64, forceTunnelSync bool) error {
+	_, err := s.syncServerWithResult(ctx, serverID, forceTunnelSync)
+	return err
+}
+
+func (s *Service) syncServerWithResult(ctx context.Context, serverID int64, forceTunnelSync bool) (*AgentForwardStatusPayload, error) {
 	if s.dispatcher == nil {
-		return ErrDispatcherUnset
+		return nil, ErrDispatcherUnset
 	}
 	if serverID <= 0 {
-		return nil
+		return nil, nil
 	}
 	fwdPayload, err := s.BuildServerForwardPayload(ctx, serverID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgForwardSync, fwdPayload); err != nil {
-		return err
+	var fwdStatus *AgentForwardStatusPayload
+	rawResp, reqErr := s.dispatcher.RequestCommand(ctx, serverID, MsgForwardSync, fwdPayload, 8*time.Second)
+	if reqErr != nil {
+		return nil, reqErr
+	}
+	if len(rawResp) > 0 {
+		var st AgentForwardStatusPayload
+		if json.Unmarshal(rawResp, &st) == nil {
+			s.HandleForwardStatus(serverID, st)
+			fwdStatus = &st
+		}
 	}
 	tunPayload, err := s.BuildServerTunnelPayload(ctx, serverID)
 	if err != nil {
-		return err
+		return fwdStatus, err
 	}
 	hasActive := len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0
 	shouldSyncTunnel := hasActive || forceTunnelSync || s.getHadTunnels(serverID)
@@ -623,10 +684,66 @@ func (s *Service) syncServer(ctx context.Context, serverID int64, forceTunnelSyn
 	}
 	if shouldSyncTunnel {
 		if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgTunnelSync, tunPayload); err != nil {
-			return err
+			return fwdStatus, err
 		}
 		s.setHadTunnels(serverID, hasActive)
 	}
+	return fwdStatus, nil
+}
+
+func (s *Service) syncServersAndRecordStatus(
+	ctx context.Context,
+	chain *ChainRecord,
+	serverIDs []int64,
+	tunnelServerSet map[int64]bool,
+	ver int64,
+) error {
+	var firstErr error
+	var statusErrMsg string
+	anyDegraded := false
+	anyFailed := false
+	for _, sid := range serverIDs {
+		st, err := s.syncServerWithResult(ctx, sid, tunnelServerSet[sid])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if st != nil {
+			hasDegradedRule := false
+			for _, rs := range st.Rules {
+				if strings.EqualFold(strings.TrimSpace(rs.State), StatusDegraded) {
+					hasDegradedRule = true
+					if statusErrMsg == "" && strings.TrimSpace(rs.Error) != "" {
+						statusErrMsg = strings.TrimSpace(rs.Error)
+					}
+				}
+			}
+			if hasDegradedRule {
+				anyDegraded = true
+			} else if !st.OK {
+				anyFailed = true
+				if statusErrMsg == "" && strings.TrimSpace(st.Error) != "" {
+					statusErrMsg = strings.TrimSpace(st.Error)
+				}
+			}
+		}
+	}
+	if firstErr != nil {
+		_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, firstErr.Error(), ver, nil)
+		return firstErr
+	}
+	now := s.now()
+	status := StatusSynced
+	if !chain.Enabled {
+		status = StatusDisabled
+	} else if anyDegraded {
+		status = StatusDegraded
+	} else if anyFailed {
+		status = StatusError
+	}
+	_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, status, statusErrMsg, ver, &now)
 	return nil
 }
 
@@ -641,23 +758,10 @@ func (s *Service) SyncChain(ctx context.Context, chainID string) (*ChainRecord, 
 	}
 	serverIDs := collectChainServerIDs(ctx, s.store, chainID)
 	tunnelServerSet := collectChainTunnelServerIDs(ctx, s.store, chainID)
-	var firstErr error
-	for _, sid := range serverIDs {
-		if err := s.syncServer(ctx, sid, tunnelServerSet[sid]); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
 	ver := s.nextVersion()
-	if firstErr != nil {
-		_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, StatusError, firstErr.Error(), ver, nil)
-		return nil, firstErr
+	if err := s.syncServersAndRecordStatus(ctx, chain, serverIDs, tunnelServerSet, ver); err != nil {
+		return nil, err
 	}
-	now := s.now()
-	status := StatusSynced
-	if !chain.Enabled {
-		status = StatusDisabled
-	}
-	_ = s.store.UpdateChainSyncStatus(ctx, chain.ID, status, "", ver, &now)
 	return s.GetChain(ctx, chain.ID)
 }
 
@@ -1148,7 +1252,10 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 		}
 
 		// Look up authoritative rule metadata first.
-		existing, _ := s.store.GetRule(ctx, d.RuleID)
+		existing, rerr := s.store.GetRule(ctx, d.RuleID)
+		if rerr != nil && !errors.Is(rerr, ErrNotFound) {
+			return rep, rerr
+		}
 		chainID := d.ChainID
 		hopIdx := d.HopIndex
 		userPkgID := d.UserPackageID
@@ -1170,19 +1277,39 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 
 		mult := 1.0
 		if userPkgID > 0 && s.billing != nil {
-			if m, err := s.billing.GetForwardMultiplier(ctx, userPkgID); err == nil {
-				mult = clampMultiplier(m)
+			m, merr := s.billing.GetForwardMultiplier(ctx, userPkgID)
+			if merr != nil {
+				return rep, merr
+			}
+			mult = clampMultiplier(m)
+		}
+		shouldBill := true
+		if userPkgID > 0 {
+			shouldBill = hopIdx == 0
+			if hopIdx > 0 && s.billing != nil {
+				if lp, ok := s.billing.(LandingHopBillingPolicy); ok {
+					billLanding, lerr := lp.ShouldBillLandingHop(ctx, userPkgID)
+					if lerr != nil {
+						return rep, lerr
+					}
+					shouldBill = billLanding
+				}
 			}
 		}
-		billed := int64(math.Round(float64(d.UpBytes+d.DownBytes) * mult))
+		// P1-04: Compute effectiveBilled consistently according to BillLandingNodes BEFORE
+		// updating rule counters, 8D ledger (with BilledKnown: true), and billing deduction.
+		effectiveBilled := int64(0)
+		if shouldBill {
+			effectiveBilled = int64(math.Round(float64(d.UpBytes+d.DownBytes) * mult))
+		}
 
-		if _, err := s.store.ApplyForwardDelta(ctx, d, billed); err != nil {
+		if _, err := s.store.ApplyForwardDelta(ctx, d, effectiveBilled); err != nil {
 			return rep, err
 		}
 		rep.Processed++
 
 		if s.ledger != nil {
-			_ = s.ledger.RecordForwardTraffic(ctx, ForwardLedgerEntry{
+			if lerr := s.ledger.RecordForwardTraffic(ctx, ForwardLedgerEntry{
 				RuleID:         d.RuleID,
 				ForwardChainID: chainID,
 				HopIndex:       hopIdx,
@@ -1191,34 +1318,26 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 				UserPackageID:  userPkgID,
 				UpBytes:        d.UpBytes,
 				DownBytes:      d.DownBytes,
-				BilledBytes:    billed,
+				BilledBytes:    effectiveBilled,
+				BilledKnown:    true,
 				ClientIPs:      d.ClientIPs,
 				RecordedAt:     s.now(),
-			})
+			}); lerr != nil {
+				return rep, lerr
+			}
 		}
 
-		if userPkgID > 0 && s.billing != nil {
-			shouldBill := hopIdx == 0
-			if hopIdx > 0 {
-				if lp, ok := s.billing.(LandingHopBillingPolicy); ok {
-					if billLanding, lerr := lp.ShouldBillLandingHop(ctx, userPkgID); lerr == nil && billLanding {
-						shouldBill = true
-					}
-				}
-			}
-			if !shouldBill {
-				continue
-			}
+		if userPkgID > 0 && s.billing != nil && shouldBill {
 			bres, err := s.billing.DeductForwardTraffic(ctx, ForwardBillingDeduction{
 				UserPackageID: userPkgID,
 				UpBytes:       d.UpBytes,
 				DownBytes:     d.DownBytes,
-				BilledBytes:   billed,
+				BilledBytes:   effectiveBilled,
 			})
 			if err != nil {
 				return rep, err
 			}
-			if (bres.Exhausted || bres.Expired) {
+			if bres.Exhausted || bres.Expired {
 				if _, already := disabledPkgs[userPkgID]; !already {
 					disabledPkgs[userPkgID] = struct{}{}
 					reason := defaultStr(bres.Reason, "quota_exhausted")
@@ -1241,9 +1360,24 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 			srvs = append(srvs, sid)
 		}
 		sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
-		for _, sid := range srvs {
-			if s.dispatcher != nil {
-				_ = s.SyncServer(ctx, sid)
+		if s.dispatcher != nil {
+			// P0-01: Defer remote SyncServer RPCs until after any enclosing stats tx commits.
+			if storage.TxFromContext(ctx) != nil {
+				postCtx := storage.WithoutTx(ctx)
+				srvsCopy := append([]int64(nil), srvs...)
+				if !storage.OnTxCommit(ctx, func() {
+					for _, sid := range srvsCopy {
+						_ = s.SyncServer(postCtx, sid)
+					}
+				}) {
+					for _, sid := range srvsCopy {
+						_ = s.SyncServer(postCtx, sid)
+					}
+				}
+			} else {
+				for _, sid := range srvs {
+					_ = s.SyncServer(ctx, sid)
+				}
 			}
 		}
 		rep.ResyncedSrvs = srvs
@@ -1353,7 +1487,7 @@ func (s *Service) ListUserRules(ctx context.Context, username string) ([]RuleRec
 	return s.ListRules(ctx, "", username, 0)
 }
 
-func (s *Service) validateUserPackageQuota(ctx context.Context, username string, userPkgID int64, checkLimit bool) (*UserForwardPackageQuota, error) {
+func (s *Service) validateUserPackageQuota(ctx context.Context, username string, userPkgID int64, checkLimit bool, excludeRuleID ...string) (*UserForwardPackageQuota, error) {
 	pkgs, err := s.quotaReader.GetUserForwardPackages(ctx, username)
 	if err != nil {
 		return nil, err
@@ -1374,8 +1508,16 @@ func (s *Service) validateUserPackageQuota(ctx context.Context, username string,
 	if !chosen.AllowSelfForward {
 		return nil, fmt.Errorf("%w: package does not allow self-service forwarding", ErrForbidden)
 	}
-	if checkLimit && chosen.MaxForwardRules > 0 && chosen.UsedForwardRules >= chosen.MaxForwardRules {
-		return nil, fmt.Errorf("%w: reached max_forward_rules limit (%d/%d)", ErrQuotaExceeded, chosen.UsedForwardRules, chosen.MaxForwardRules)
+	if checkLimit && chosen.MaxForwardRules > 0 {
+		used := chosen.UsedForwardRules
+		if len(excludeRuleID) > 0 && excludeRuleID[0] != "" {
+			if cnt, cerr := s.store.CountUserRulesExcluding(ctx, username, userPkgID, excludeRuleID[0]); cerr == nil {
+				used = cnt
+			}
+		}
+		if used >= chosen.MaxForwardRules {
+			return nil, fmt.Errorf("%w: reached max_forward_rules limit (%d/%d)", ErrQuotaExceeded, used, chosen.MaxForwardRules)
+		}
 	}
 	return chosen, nil
 }
@@ -1437,24 +1579,6 @@ func (s *Service) CreateUserRule(ctx context.Context, username string, req UserR
 	if username == "" {
 		return nil, ErrForbidden
 	}
-	pkg, err := s.validateUserPackageQuota(ctx, username, req.UserPackageID, true)
-	if err != nil {
-		return nil, err
-	}
-	chain, err := s.store.GetChain(ctx, strings.TrimSpace(req.ChainID))
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
-		}
-		return nil, err
-	}
-	if !IsChainAuthorizedForPackage(pkg, chain) {
-		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
-	}
-	entryServerID := s.resolveChainEntryServerID(chain)
-	if entryServerID <= 0 {
-		return nil, fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
-	}
 	proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, ProtoBoth)))
 	if !isValidProtocol(proto) {
 		return nil, fmt.Errorf("%w: invalid protocol %q", ErrInvalidInput, proto)
@@ -1462,164 +1586,218 @@ func (s *Service) CreateUserRule(ctx context.Context, username string, req UserR
 	if err := ValidateUserTargetHost(ctx, req.TargetHost, req.TargetPort, req.TargetPortEnd, s.ssrfPolicy); err != nil {
 		return nil, err
 	}
-	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, entryServerID, proto, req.ListenPort, req.PortEnd, req.TargetPort, req.TargetPortEnd, "")
+
+	s.userRuleMu.Lock()
+	defer s.userRuleMu.Unlock()
+
+	var (
+		created       *RuleRecord
+		entryServerID int64
+	)
+	err := s.store.withTx(ctx, func(tx *sql.Tx) error {
+		txCtx := storage.WithTx(ctx, tx)
+		pkg, err := s.validateUserPackageQuota(txCtx, username, req.UserPackageID, true)
+		if err != nil {
+			return err
+		}
+		chain, err := s.store.GetChain(txCtx, strings.TrimSpace(req.ChainID))
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
+			}
+			return err
+		}
+		if !IsChainAuthorizedForPackage(pkg, chain) {
+			return fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
+		}
+		entryServerID = s.resolveChainEntryServerID(chain)
+		if entryServerID <= 0 {
+			return fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
+		}
+		lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(txCtx, entryServerID, proto, req.ListenPort, req.PortEnd, req.TargetPort, req.TargetPortEnd, "")
+		if err != nil {
+			return err
+		}
+
+		enabled := true
+		if req.Enabled != nil {
+			enabled = *req.Enabled
+		}
+		var speedBps int64
+		if pkg.SpeedLimitMbps > 0 {
+			speedBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
+		}
+		proxyProto := ""
+		switch chain.RealIPMode {
+		case RealIPProxyV1:
+			proxyProto = "v1"
+		case RealIPProxyV2:
+			proxyProto = "v2"
+		}
+
+		rule := RuleRecord{
+			ID:            "urule-" + uuid.NewString()[:10],
+			ChainID:       chain.ID,
+			HopIndex:      0,
+			ServerID:      entryServerID,
+			OwnerUsername: username,
+			UserPackageID: pkg.UserPackageID,
+			ListenAddr:    "0.0.0.0",
+			ListenPort:    lPort,
+			PortEnd:       lEnd,
+			TargetHost:    strings.TrimSpace(req.TargetHost),
+			Targets:       []string{strings.TrimSpace(req.TargetHost)},
+			TargetPort:    tPort,
+			TargetPortEnd: tEnd,
+			Protocol:      proto,
+			SpeedLimitBps: speedBps,
+			ProxyProtocol: proxyProto,
+			RealIPMode:    defaultStr(chain.RealIPMode, RealIPNone),
+			UOAEnabled:    chain.UOAEnabled,
+			StickyIP:      chain.StickyIP,
+			StickyTTLSec:  defaultInt(chain.StickyTTLSec, 300),
+			Enabled:       enabled,
+			Remark:        strings.TrimSpace(req.Remark),
+		}
+		if err := s.store.CreateRule(txCtx, rule); err != nil {
+			return err
+		}
+		created, err = s.store.GetRule(txCtx, rule.ID)
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-
-	enabled := true
-	if req.Enabled != nil {
-		enabled = *req.Enabled
-	}
-	var speedBps int64
-	if pkg.SpeedLimitMbps > 0 {
-		speedBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
-	}
-	proxyProto := ""
-	switch chain.RealIPMode {
-	case RealIPProxyV1:
-		proxyProto = "v1"
-	case RealIPProxyV2:
-		proxyProto = "v2"
-	}
-
-	rule := RuleRecord{
-		ID:            "urule-" + uuid.NewString()[:10],
-		ChainID:       chain.ID,
-		HopIndex:      0,
-		ServerID:      entryServerID,
-		OwnerUsername: username,
-		UserPackageID: pkg.UserPackageID,
-		ListenAddr:    "0.0.0.0",
-		ListenPort:    lPort,
-		PortEnd:       lEnd,
-		TargetHost:    strings.TrimSpace(req.TargetHost),
-		Targets:       []string{strings.TrimSpace(req.TargetHost)},
-		TargetPort:    tPort,
-		TargetPortEnd: tEnd,
-		Protocol:      proto,
-		SpeedLimitBps: speedBps,
-		ProxyProtocol: proxyProto,
-		RealIPMode:    defaultStr(chain.RealIPMode, RealIPNone),
-		UOAEnabled:    chain.UOAEnabled,
-		StickyIP:      chain.StickyIP,
-		StickyTTLSec:  defaultInt(chain.StickyTTLSec, 300),
-		Enabled:       enabled,
-		Remark:        strings.TrimSpace(req.Remark),
-	}
-	if err := s.store.CreateRule(ctx, rule); err != nil {
 		return nil, err
 	}
 	if s.dispatcher != nil {
 		_ = s.SyncServer(ctx, entryServerID)
 	}
-	return s.store.GetRule(ctx, rule.ID)
+	return created, nil
 }
 
-// UpdateUserRule enforces strict IDOR ownership validation before updating a user rule.
+// UpdateUserRule enforces strict IDOR ownership validation, persists cross-package migrations,
+// and re-validates target package ownership, chain authorization, and max_forward_rules quota
+// atomically under userRuleMu + SQLite transaction (P0-02).
 func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, req UserRuleUpsertRequest) (*RuleRecord, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, ErrForbidden
 	}
-	existing, err := s.store.GetRule(ctx, ruleID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.OwnerUsername == "" || existing.OwnerUsername != username {
-		return nil, fmt.Errorf("%w: cannot modify rule owned by another user", ErrForbidden)
-	}
-	targetPkgID := existing.UserPackageID
-	if req.UserPackageID > 0 {
-		targetPkgID = req.UserPackageID
-	}
-	pkg, err := s.validateUserPackageQuota(ctx, username, targetPkgID, false)
-	if err != nil {
-		return nil, err
-	}
-	targetChainID := existing.ChainID
-	if strings.TrimSpace(req.ChainID) != "" {
-		targetChainID = strings.TrimSpace(req.ChainID)
-	}
-	chain, err := s.store.GetChain(ctx, targetChainID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
-		}
-		return nil, err
-	}
-	if !IsChainAuthorizedForPackage(pkg, chain) {
-		return nil, fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
-	}
-	entryServerID := s.resolveChainEntryServerID(chain)
-	if entryServerID <= 0 {
-		return nil, fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
-	}
-	oldServerID := existing.ServerID
 
-	proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, existing.Protocol)))
-	if !isValidProtocol(proto) {
-		return nil, fmt.Errorf("%w: invalid protocol %q", ErrInvalidInput, proto)
-	}
-	targetHost := defaultStr(req.TargetHost, existing.TargetHost)
-	targetPort := req.TargetPort
-	if targetPort == 0 {
-		targetPort = existing.TargetPort
-	}
-	targetPortEnd := req.TargetPortEnd
-	if err := ValidateUserTargetHost(ctx, targetHost, targetPort, targetPortEnd, s.ssrfPolicy); err != nil {
-		return nil, err
-	}
-	listenPort := req.ListenPort
-	if listenPort == 0 {
-		listenPort = existing.ListenPort
-	}
-	portEnd := req.PortEnd
-	if portEnd == 0 && req.ListenPort == 0 {
-		portEnd = existing.PortEnd
-	}
-	lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(ctx, entryServerID, proto, listenPort, portEnd, targetPort, targetPortEnd, existing.ID)
-	if err != nil {
-		return nil, err
-	}
+	s.userRuleMu.Lock()
+	defer s.userRuleMu.Unlock()
 
-	existing.ChainID = chain.ID
-	existing.UserPackageID = pkg.UserPackageID
-	existing.ServerID = entryServerID
-	existing.Protocol = proto
-	existing.ListenPort = lPort
-	existing.PortEnd = lEnd
-	existing.TargetHost = targetHost
-	existing.Targets = []string{targetHost}
-	existing.TargetPort = tPort
-	existing.TargetPortEnd = tEnd
-	existing.RealIPMode = defaultStr(chain.RealIPMode, RealIPNone)
-	existing.UOAEnabled = chain.UOAEnabled
-	existing.StickyIP = chain.StickyIP
-	existing.StickyTTLSec = defaultInt(chain.StickyTTLSec, 300)
-	switch chain.RealIPMode {
-	case RealIPProxyV1:
-		existing.ProxyProtocol = "v1"
-	case RealIPProxyV2:
-		existing.ProxyProtocol = "v2"
-	default:
-		existing.ProxyProtocol = ""
-	}
-	if pkg.SpeedLimitMbps > 0 {
-		existing.SpeedLimitBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
-	} else {
-		existing.SpeedLimitBps = 0
-	}
-	if req.Enabled != nil {
-		existing.Enabled = *req.Enabled
-		if existing.Enabled {
-			existing.StatusReason = ""
+	var (
+		updated       *RuleRecord
+		entryServerID int64
+		oldServerID   int64
+	)
+	err := s.store.withTx(ctx, func(tx *sql.Tx) error {
+		txCtx := storage.WithTx(ctx, tx)
+		existing, err := s.store.GetRule(txCtx, ruleID)
+		if err != nil {
+			return err
 		}
-	}
-	if req.Remark != "" {
-		existing.Remark = strings.TrimSpace(req.Remark)
-	}
-	if err := s.store.UpdateRule(ctx, *existing); err != nil {
+		if existing.OwnerUsername == "" || existing.OwnerUsername != username {
+			return fmt.Errorf("%w: cannot modify rule owned by another user", ErrForbidden)
+		}
+		targetPkgID := existing.UserPackageID
+		if req.UserPackageID > 0 {
+			targetPkgID = req.UserPackageID
+		}
+		migratingPkg := targetPkgID != existing.UserPackageID
+		pkg, err := s.validateUserPackageQuota(txCtx, username, targetPkgID, migratingPkg, existing.ID)
+		if err != nil {
+			return err
+		}
+		targetChainID := existing.ChainID
+		if strings.TrimSpace(req.ChainID) != "" {
+			targetChainID = strings.TrimSpace(req.ChainID)
+		}
+		chain, err := s.store.GetChain(txCtx, targetChainID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("%w: entry chain not found", ErrInvalidInput)
+			}
+			return err
+		}
+		if !IsChainAuthorizedForPackage(pkg, chain) {
+			return fmt.Errorf("%w: selected entry chain is not authorized for user package self-forwarding", ErrForbidden)
+		}
+		entryServerID = s.resolveChainEntryServerID(chain)
+		if entryServerID <= 0 {
+			return fmt.Errorf("%w: entry chain has no entry server", ErrInvalidInput)
+		}
+		oldServerID = existing.ServerID
+
+		proto := strings.ToLower(strings.TrimSpace(defaultStr(req.Protocol, existing.Protocol)))
+		if !isValidProtocol(proto) {
+			return fmt.Errorf("%w: invalid protocol %q", ErrInvalidInput, proto)
+		}
+		targetHost := defaultStr(req.TargetHost, existing.TargetHost)
+		targetPort := req.TargetPort
+		if targetPort == 0 {
+			targetPort = existing.TargetPort
+		}
+		targetPortEnd := req.TargetPortEnd
+		if err := ValidateUserTargetHost(txCtx, targetHost, targetPort, targetPortEnd, s.ssrfPolicy); err != nil {
+			return err
+		}
+		listenPort := req.ListenPort
+		if listenPort == 0 {
+			listenPort = existing.ListenPort
+		}
+		portEnd := req.PortEnd
+		if portEnd == 0 && req.ListenPort == 0 {
+			portEnd = existing.PortEnd
+		}
+		lPort, lEnd, tPort, tEnd, err := s.validateUserRulePorts(txCtx, entryServerID, proto, listenPort, portEnd, targetPort, targetPortEnd, existing.ID)
+		if err != nil {
+			return err
+		}
+
+		existing.ChainID = chain.ID
+		existing.UserPackageID = pkg.UserPackageID
+		existing.ServerID = entryServerID
+		existing.Protocol = proto
+		existing.ListenPort = lPort
+		existing.PortEnd = lEnd
+		existing.TargetHost = targetHost
+		existing.Targets = []string{targetHost}
+		existing.TargetPort = tPort
+		existing.TargetPortEnd = tEnd
+		existing.RealIPMode = defaultStr(chain.RealIPMode, RealIPNone)
+		existing.UOAEnabled = chain.UOAEnabled
+		existing.StickyIP = chain.StickyIP
+		existing.StickyTTLSec = defaultInt(chain.StickyTTLSec, 300)
+		switch chain.RealIPMode {
+		case RealIPProxyV1:
+			existing.ProxyProtocol = "v1"
+		case RealIPProxyV2:
+			existing.ProxyProtocol = "v2"
+		default:
+			existing.ProxyProtocol = ""
+		}
+		if pkg.SpeedLimitMbps > 0 {
+			existing.SpeedLimitBps = int64(math.Round(pkg.SpeedLimitMbps * 125000))
+		} else {
+			existing.SpeedLimitBps = 0
+		}
+		if req.Enabled != nil {
+			existing.Enabled = *req.Enabled
+			if existing.Enabled {
+				existing.StatusReason = ""
+			}
+		}
+		if req.Remark != "" {
+			existing.Remark = strings.TrimSpace(req.Remark)
+		}
+		if err := s.store.UpdateRule(txCtx, *existing); err != nil {
+			return err
+		}
+		updated, err = s.store.GetRule(txCtx, existing.ID)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	if s.dispatcher != nil {
@@ -1628,7 +1806,7 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 			_ = s.SyncServer(ctx, oldServerID)
 		}
 	}
-	return s.store.GetRule(ctx, existing.ID)
+	return updated, nil
 }
 
 // DeleteUserRule enforces strict IDOR ownership validation before removing a user rule.

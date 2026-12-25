@@ -10,18 +10,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/google/uuid"
 )
 
 const sqliteTimeLayout = "2006-01-02 15:04:05"
 
 // EnsureSchema idempotently adds Phase 3 extension columns to the packages table
-// and creates the user_package_server_syncs convergence tracking table.
+// and creates the user_package_server_syncs & credential_revocation_tasks convergence tables.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
 	}
-	if _, err := db.ExecContext(ctx, `
+	return ensureSchemaDBTX(ctx, db)
+}
+
+func ensureSchemaDBTX(ctx context.Context, q storage.DBTX) error {
+	if _, err := q.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS user_package_server_syncs (
 			user_package_id  INTEGER NOT NULL,
 			server_id        INTEGER NOT NULL,
@@ -33,10 +38,30 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 			PRIMARY KEY (user_package_id, server_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_up_srv_syncs_srv ON user_package_server_syncs(server_id, state);
+		CREATE TABLE IF NOT EXISTS credential_revocation_tasks (
+			id               INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_package_id  INTEGER NOT NULL DEFAULT 0,
+			username         TEXT NOT NULL DEFAULT '',
+			server_id        INTEGER NOT NULL,
+			inbound_id       INTEGER NOT NULL DEFAULT 0,
+			inbound_tag      TEXT NOT NULL DEFAULT '',
+			protocol         TEXT NOT NULL DEFAULT '',
+			credential_email TEXT NOT NULL,
+			required_version INTEGER NOT NULL DEFAULT 0,
+			status           TEXT NOT NULL DEFAULT 'pending',
+			retry_count      INTEGER NOT NULL DEFAULT 0,
+			last_error       TEXT NOT NULL DEFAULT '',
+			created_at       TEXT NOT NULL,
+			updated_at       TEXT NOT NULL,
+			acked_at         TEXT
+		);
+		CREATE INDEX IF NOT EXISTS idx_cred_rev_srv_status ON credential_revocation_tasks(server_id, status);
+		CREATE INDEX IF NOT EXISTS idx_cred_rev_up ON credential_revocation_tasks(user_package_id, status);
+		CREATE INDEX IF NOT EXISTS idx_cred_rev_email ON credential_revocation_tasks(credential_email, server_id, status);
 	`); err != nil {
-		return fmt.Errorf("billing: ensure user_package_server_syncs: %w", err)
+		return fmt.Errorf("billing: ensure sync/revocation tables: %w", err)
 	}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(packages)`)
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(packages)`)
 	if err != nil {
 		return err
 	}
@@ -78,7 +103,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 		if existing[m.col] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
+		if _, err := q.ExecContext(ctx, m.ddl); err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				continue
 			}
@@ -107,7 +132,7 @@ func (s *SQLStore) ensureSchema(ctx context.Context) error {
 	if s.schemaOK {
 		return nil
 	}
-	if err := EnsureSchema(ctx, s.db); err != nil {
+	if err := ensureSchemaDBTX(ctx, storage.DBTXFromContext(ctx, s.db)); err != nil {
 		return err
 	}
 	s.schemaOK = true
@@ -182,6 +207,9 @@ func isSQLiteBusy(err error) bool {
 }
 
 func (s *SQLStore) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if ambient := storage.TxFromContext(ctx); ambient != nil {
+		return fn(ambient)
+	}
 	var lastErr error
 	for attempt := 0; attempt < 8; attempt++ {
 		tx, err := s.db.BeginTx(ctx, nil)
@@ -412,7 +440,7 @@ func (s *SQLStore) GetPackage(ctx context.Context, id int64) (Package, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return Package{}, err
 	}
-	return getPackageQ(ctx, s.db, id)
+	return getPackageQ(ctx, storage.DBTXFromContext(ctx, s.db), id)
 }
 
 func (s *SQLStore) ListPackages(ctx context.Context, includeDisabled bool) ([]Package, error) {
@@ -472,12 +500,13 @@ func (s *SQLStore) ReplacePackageNodes(ctx context.Context, packageID int64, nod
 	})
 }
 
-func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
+func (s *SQLStore) listPackageNodesQuery(ctx context.Context, packageID int64, includeDisabledOverrides bool) ([]InboundNodeInfo, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
+	q := storage.DBTXFromContext(ctx, s.db)
 	var bindAll int
-	if err := s.db.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return []InboundNodeInfo{}, nil
 		}
@@ -488,7 +517,11 @@ func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]Inb
 		err  error
 	)
 	if bindAll != 0 {
-		rows, err = s.db.QueryContext(ctx, `
+		whereClause := `WHERE xi.enabled = 1 AND (pns.id IS NULL OR pns.enabled = 1)`
+		if includeDisabledOverrides {
+			whereClause = ``
+		}
+		rows, err = q.QueryContext(ctx, `
 			SELECT
 				COALESCE(pns.id, 0), ?, xi.id,
 				xi.server_id, COALESCE(srv.name, ''), COALESCE(srv.host, ''),
@@ -501,10 +534,10 @@ func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]Inb
 			FROM xray_inbounds xi
 			LEFT JOIN servers srv ON srv.id = xi.server_id
 			LEFT JOIN package_node_settings pns ON pns.inbound_id = xi.id AND pns.package_id = ?
-			WHERE xi.enabled = 1 AND (pns.id IS NULL OR pns.enabled = 1)
+			`+whereClause+`
 			ORDER BY CASE WHEN pns.id IS NULL THEN 1 ELSE 0 END ASC, COALESCE(pns.sort_order, 0) ASC, xi.id ASC`, packageID, packageID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT
 				pns.id, pns.package_id, pns.inbound_id,
 				xi.server_id, COALESCE(srv.name, ''), COALESCE(srv.host, ''),
@@ -546,12 +579,20 @@ func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]Inb
 	return out, rows.Err()
 }
 
-func (s *SQLStore) GetInboundTargets(ctx context.Context, packageID int64) ([]InboundTarget, error) {
-	if err := s.ensureSchema(ctx); err != nil {
-		return nil, err
-	}
+// ListPackageNodes returns the runtime effective package nodes (filtering out enabled=0 overrides on bind_all packages).
+func (s *SQLStore) ListPackageNodes(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
+	return s.listPackageNodesQuery(ctx, packageID, false)
+}
+
+// ListPackageNodesAdmin returns all candidate/configured inbounds including explicit enabled=0 overrides
+// on bind_all packages so the admin UI can inspect and preserve disabled node overrides.
+func (s *SQLStore) ListPackageNodesAdmin(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
+	return s.listPackageNodesQuery(ctx, packageID, true)
+}
+
+func getInboundTargetsQ(ctx context.Context, q storage.DBTX, packageID int64) ([]InboundTarget, error) {
 	var bindAll int
-	if err := s.db.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT bind_all_nodes FROM packages WHERE id = ?`, packageID).Scan(&bindAll); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return []InboundTarget{}, nil
 		}
@@ -562,14 +603,14 @@ func (s *SQLStore) GetInboundTargets(ctx context.Context, packageID int64) ([]In
 		err  error
 	)
 	if bindAll != 0 {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT xi.server_id, xi.id, xi.tag, xi.protocol
 			FROM xray_inbounds xi
 			LEFT JOIN package_node_settings pns ON pns.inbound_id = xi.id AND pns.package_id = ?
 			WHERE xi.enabled = 1 AND (pns.id IS NULL OR pns.enabled = 1)
 			ORDER BY xi.server_id ASC, xi.id ASC`, packageID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = q.QueryContext(ctx, `
 			SELECT xi.server_id, xi.id, xi.tag, xi.protocol
 			FROM package_node_settings pns
 			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
@@ -589,6 +630,13 @@ func (s *SQLStore) GetInboundTargets(ctx context.Context, packageID int64) ([]In
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLStore) GetInboundTargets(ctx context.Context, packageID int64) ([]InboundTarget, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	return getInboundTargetsQ(ctx, storage.DBTXFromContext(ctx, s.db), packageID)
 }
 
 func (s *SQLStore) LookupNodeMultiplier(ctx context.Context, packageID, serverID int64, inboundTag string) (float64, float64, bool, error) {
@@ -743,7 +791,7 @@ func (s *SQLStore) ListUserPackageServerSyncs(ctx context.Context, userPackageID
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `
 		SELECT user_package_id, server_id, action, required_version, state, last_error, updated_at
 		FROM user_package_server_syncs
 		WHERE user_package_id = ?
@@ -774,20 +822,26 @@ func (s *SQLStore) RecordUserPackageServerSyncs(ctx context.Context, userPackage
 	allApplied := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		nowStr := formatTime(time.Now().UTC())
-		// Prune stale server rows that are no longer part of the package's target server set.
+		// Prune stale server rows that are no longer part of the package's target server set,
+		// EXCEPT unapplied removal records so offline servers never lose pending revocations (P0-07).
 		if len(validServerIDs) == 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE user_package_id = ?`, userPackageID); err != nil {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM user_package_server_syncs WHERE user_package_id = ? AND NOT (action = 'remove' AND state != ?)`,
+				userPackageID, SyncStateApplied); err != nil {
 				return err
 			}
 		} else {
 			ph := make([]string, len(validServerIDs))
-			args := make([]any, 0, len(validServerIDs)+1)
+			args := make([]any, 0, len(validServerIDs)+2)
 			args = append(args, userPackageID)
 			for i, sid := range validServerIDs {
 				ph[i] = "?"
 				args = append(args, sid)
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE user_package_id = ? AND server_id NOT IN (`+strings.Join(ph, ",")+`)`, args...); err != nil {
+			args = append(args, SyncStateApplied)
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM user_package_server_syncs WHERE user_package_id = ? AND server_id NOT IN (`+strings.Join(ph, ",")+`) AND NOT (action = 'remove' AND state != ?)`,
+				args...); err != nil {
 				return err
 			}
 		}
@@ -826,13 +880,15 @@ func (s *SQLStore) AcknowledgeServerConfigVersion(ctx context.Context, serverID 
 	}
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		nowStr := formatTime(now.UTC())
+		// P0-06: NEVER bypass required_version on full sync!
+		// Only mark rows applied when appliedVersion >= required_version (or legacy unversioned required_version=0 on full sync).
 		rows, err := tx.QueryContext(ctx, `
 			SELECT DISTINCT user_package_id
 			FROM user_package_server_syncs
 			WHERE server_id = ?
 			  AND state IN (?, ?, ?)
-			  AND (? = 1 OR (required_version > 0 AND ? >= required_version))`,
-			serverID, SyncStatePending, SyncStateDispatched, SyncStateFailed, fullFlag, appliedVersion)
+			  AND ((required_version > 0 AND ? >= required_version) OR (? = 1 AND required_version = 0))`,
+			serverID, SyncStatePending, SyncStateDispatched, SyncStateFailed, appliedVersion, fullFlag)
 		if err != nil {
 			return err
 		}
@@ -850,37 +906,234 @@ func (s *SQLStore) AcknowledgeServerConfigVersion(ctx context.Context, serverID 
 			return err
 		}
 		_ = rows.Close()
-		if len(affected) == 0 {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE user_package_server_syncs
-			SET state = ?, last_error = '', updated_at = ?
-			WHERE server_id = ?
-			  AND state IN (?, ?, ?)
-			  AND (? = 1 OR (required_version > 0 AND ? >= required_version))`,
-			SyncStateApplied, nowStr, serverID,
-			SyncStatePending, SyncStateDispatched, SyncStateFailed, fullFlag, appliedVersion); err != nil {
-			return err
-		}
-		for _, upID := range affected {
-			var remaining int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_package_server_syncs WHERE user_package_id = ? AND state != ?`, upID, SyncStateApplied).Scan(&remaining); err != nil {
+		if len(affected) > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE user_package_server_syncs
+				SET state = ?, last_error = '', updated_at = ?
+				WHERE server_id = ?
+				  AND state IN (?, ?, ?)
+				  AND ((required_version > 0 AND ? >= required_version) OR (? = 1 AND required_version = 0))`,
+				SyncStateApplied, nowStr, serverID,
+				SyncStatePending, SyncStateDispatched, SyncStateFailed, appliedVersion, fullFlag); err != nil {
 				return err
 			}
-			if remaining == 0 {
-				res, err := tx.ExecContext(ctx, `UPDATE user_packages SET credentials_synced = 1, updated_at = ? WHERE id = ?`, nowStr, upID)
-				if err != nil {
+			for _, upID := range affected {
+				var remaining int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_package_server_syncs WHERE user_package_id = ? AND state != ?`, upID, SyncStateApplied).Scan(&remaining); err != nil {
 					return err
 				}
-				if aff, _ := res.RowsAffected(); aff > 0 {
-					updatedUPs++
+				if remaining == 0 {
+					res, err := tx.ExecContext(ctx, `UPDATE user_packages SET credentials_synced = 1, updated_at = ? WHERE id = ?`, nowStr, upID)
+					if err != nil {
+						return err
+					}
+					if aff, _ := res.RowsAffected(); aff > 0 {
+						updatedUPs++
+					}
 				}
+			}
+		}
+		// P0-07: Also acknowledge durable revocation tombstones strictly when appliedVersion >= required_version (> 0).
+		if appliedVersion > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE credential_revocation_tasks
+				SET status = ?, last_error = '', updated_at = ?, acked_at = ?
+				WHERE server_id = ?
+				  AND status IN (?, ?, ?)
+				  AND required_version > 0
+				  AND ? >= required_version`,
+				RevocationApplied, nowStr, nowStr, serverID,
+				RevocationPending, RevocationDispatched, RevocationFailed, appliedVersion); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 	return updatedUPs, err
+}
+
+func nextRequiredVersionForServerQ(ctx context.Context, q storage.DBTX, serverID int64) int64 {
+	var ver int64
+	if err := q.QueryRowContext(ctx, `SELECT config_version FROM servers WHERE id = ?`, serverID).Scan(&ver); err != nil {
+		return 0
+	}
+	return ver + 1
+}
+
+func enqueueRevocationTasksQ(ctx context.Context, q storage.DBTX, tasks []CredentialRevocationTask, now time.Time) ([]CredentialRevocationTask, error) {
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	nowStr := formatTime(now.UTC())
+	out := make([]CredentialRevocationTask, 0, len(tasks))
+	for _, task := range tasks {
+		email := strings.TrimSpace(task.CredentialEmail)
+		if task.ServerID <= 0 || email == "" {
+			continue
+		}
+		tag := strings.TrimSpace(task.InboundTag)
+		reqVer := task.RequiredVersion
+		if reqVer <= 0 {
+			reqVer = nextRequiredVersionForServerQ(ctx, q, task.ServerID)
+		}
+		status := strings.TrimSpace(task.Status)
+		if status == "" {
+			status = RevocationPending
+		}
+
+		// Deduplicate against an existing unapplied tombstone for (server_id, inbound_tag, credential_email).
+		var existingID, existingVer int64
+		err := q.QueryRowContext(ctx, `
+			SELECT id, required_version
+			FROM credential_revocation_tasks
+			WHERE server_id = ? AND inbound_tag = ? AND credential_email = ? AND status != ?
+			ORDER BY id DESC LIMIT 1`,
+			task.ServerID, tag, email, RevocationApplied).Scan(&existingID, &existingVer)
+		if err == nil && existingID > 0 {
+			newVer := existingVer
+			if reqVer > newVer {
+				newVer = reqVer
+			}
+			if _, uerr := q.ExecContext(ctx, `
+				UPDATE credential_revocation_tasks
+				SET required_version = ?, updated_at = ?
+				WHERE id = ?`, newVer, nowStr, existingID); uerr != nil {
+				return nil, uerr
+			}
+			task.ID = existingID
+			task.InboundTag = tag
+			task.CredentialEmail = email
+			task.RequiredVersion = newVer
+			task.Status = status
+			task.UpdatedAt = now.UTC()
+			out = append(out, task)
+			continue
+		}
+
+		res, ierr := q.ExecContext(ctx, `
+			INSERT INTO credential_revocation_tasks (
+				user_package_id, username, server_id, inbound_id, inbound_tag, protocol,
+				credential_email, required_version, status, retry_count, last_error, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			task.UserPackageID, strings.TrimSpace(task.Username), task.ServerID, task.InboundID, tag, strings.TrimSpace(task.Protocol),
+			email, reqVer, status, task.RetryCount, task.LastError, nowStr, nowStr)
+		if ierr != nil {
+			return nil, ierr
+		}
+		id, _ := res.LastInsertId()
+		task.ID = id
+		task.InboundTag = tag
+		task.CredentialEmail = email
+		task.RequiredVersion = reqVer
+		task.Status = status
+		task.CreatedAt = now.UTC()
+		task.UpdatedAt = now.UTC()
+		out = append(out, task)
+	}
+	return out, nil
+}
+
+// EnqueueRevocationTasks inserts durable pending revocation tombstones (reusing ambient tx if present).
+func (s *SQLStore) EnqueueRevocationTasks(ctx context.Context, tasks []CredentialRevocationTask, now time.Time) ([]CredentialRevocationTask, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	var out []CredentialRevocationTask
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		out, txErr = enqueueRevocationTasksQ(ctx, tx, tasks, now)
+		return txErr
+	})
+	return out, err
+}
+
+// ListPendingRevocations returns all unapplied (pending/dispatched/failed) revocation tombstones.
+// If serverID > 0, results are scoped to that server.
+func (s *SQLStore) ListPendingRevocations(ctx context.Context, serverID int64) ([]CredentialRevocationTask, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	query := `
+		SELECT id, user_package_id, username, server_id, inbound_id, inbound_tag, protocol,
+		       credential_email, required_version, status, retry_count, last_error, created_at, updated_at, acked_at
+		FROM credential_revocation_tasks
+		WHERE status IN (?, ?, ?)`
+	args := []any{RevocationPending, RevocationDispatched, RevocationFailed}
+	if serverID > 0 {
+		query += ` AND server_id = ?`
+		args = append(args, serverID)
+	}
+	query += ` ORDER BY server_id ASC, id ASC`
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CredentialRevocationTask, 0)
+	for rows.Next() {
+		var (
+			t              CredentialRevocationTask
+			crRaw, updRaw  string
+			ackNS          sql.NullString
+		)
+		if err := rows.Scan(
+			&t.ID, &t.UserPackageID, &t.Username, &t.ServerID, &t.InboundID, &t.InboundTag, &t.Protocol,
+			&t.CredentialEmail, &t.RequiredVersion, &t.Status, &t.RetryCount, &t.LastError, &crRaw, &updRaw, &ackNS,
+		); err != nil {
+			return nil, err
+		}
+		t.CreatedAt, _ = parseSQLiteTime(crRaw)
+		t.UpdatedAt, _ = parseSQLiteTime(updRaw)
+		t.AckedAt = parseNullTime(ackNS)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// UpdateRevocationTaskOutcome updates a revocation tombstone's delivery/ACK state monotonically.
+func (s *SQLStore) UpdateRevocationTaskOutcome(ctx context.Context, id int64, status string, requiredVersion int64, lastError string, now time.Time) error {
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
+	nowStr := formatTime(now.UTC())
+	q := storage.DBTXFromContext(ctx, s.db)
+	if status == RevocationApplied {
+		_, err := q.ExecContext(ctx, `
+			UPDATE credential_revocation_tasks
+			SET status = ?, required_version = MAX(required_version, ?), last_error = '', updated_at = ?, acked_at = ?
+			WHERE id = ?`, status, requiredVersion, nowStr, nowStr, id)
+		return err
+	}
+	incRetry := 0
+	if status == RevocationFailed || status == RevocationDispatched {
+		incRetry = 1
+	}
+	_, err := q.ExecContext(ctx, `
+		UPDATE credential_revocation_tasks
+		SET status = ?, required_version = MAX(required_version, ?), retry_count = retry_count + ?, last_error = ?, updated_at = ?
+		WHERE id = ?`, status, requiredVersion, incRetry, lastError, nowStr, id)
+	return err
+}
+
+// SupersedeRevocationTasks marks unapplied tombstones for re-granted credentials on target servers as applied
+// so a subsequent revocation replay will not remove a freshly re-authorized credential.
+func (s *SQLStore) SupersedeRevocationTasks(ctx context.Context, credentialEmail string, targets []InboundTarget, now time.Time) error {
+	if err := s.ensureSchema(ctx); err != nil || len(targets) == 0 {
+		return err
+	}
+	nowStr := formatTime(now.UTC())
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		for _, t := range targets {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE credential_revocation_tasks
+				SET status = ?, last_error = 'superseded_by_upsert', updated_at = ?, acked_at = ?
+				WHERE server_id = ? AND inbound_tag = ? AND credential_email = ? AND status != ?`,
+				RevocationApplied, nowStr, nowStr, t.ServerID, strings.TrimSpace(t.InboundTag), strings.TrimSpace(credentialEmail), RevocationApplied); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SQLStore) LookupUserPackagesByEmails(ctx context.Context, emails []string) (map[string]UserPackage, error) {
@@ -894,7 +1147,7 @@ func (s *SQLStore) LookupUserPackagesByEmails(ctx context.Context, emails []stri
 		ph[i] = "?"
 		args[i] = e
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx,
 		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id
 		 WHERE up.credential_email IN (`+strings.Join(ph, ",")+`)`, args...)
 	if err != nil {
@@ -925,7 +1178,7 @@ func (s *SQLStore) LookupPackagesByIDs(ctx context.Context, ids []int64) (map[in
 		ph[i] = "?"
 		args[i] = id
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx,
 		`SELECT `+packageColumns+` FROM packages WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
 	if err != nil {
 		return nil, err
@@ -971,8 +1224,9 @@ func (s *SQLStore) LookupNodeMultipliersBatch(ctx context.Context, serverID int6
 	}
 
 	// 1. Load inbound defaults for matching tags on serverID.
+	q := storage.DBTXFromContext(ctx, s.db)
 	inbArgs := append([]any{serverID}, tagArgs...)
-	inbRows, err := s.db.QueryContext(ctx,
+	inbRows, err := q.QueryContext(ctx,
 		`SELECT id, tag, traffic_multiplier FROM xray_inbounds WHERE server_id = ? AND tag IN (`+strings.Join(tagPH, ",")+`)`,
 		inbArgs...)
 	if err != nil {
@@ -1013,7 +1267,7 @@ func (s *SQLStore) LookupNodeMultipliersBatch(ctx context.Context, serverID int6
 			idArgs[i] = id
 		}
 		ovArgs := append(append([]any(nil), pkgArgs...), idArgs...)
-		ovRows, err := s.db.QueryContext(ctx,
+		ovRows, err := q.QueryContext(ctx,
 			`SELECT pns.package_id, xi.tag, pns.multiplier_override
 			 FROM package_node_settings pns
 			 JOIN xray_inbounds xi ON xi.id = pns.inbound_id
@@ -1086,13 +1340,42 @@ func (s *SQLStore) ApplyUsageBatch(ctx context.Context, batch ReportUsageBatch) 
 				ids = append(ids, item.UserPackageID)
 			}
 		}
-		updated = make([]UserPackage, 0, len(ids))
-		for _, id := range ids {
-			up, err := getUserPackageQ(ctx, tx, id)
+		if len(ids) == 0 {
+			updated = []UserPackage{}
+			return nil
+		}
+		// 7.1: Fetch all updated user_package snapshots in ONE query instead of N+1 selects.
+		ph := make([]string, len(ids))
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			ph[i] = "?"
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id WHERE up.id IN (`+strings.Join(ph, ",")+`)`,
+			args...)
+		if err != nil {
+			return err
+		}
+		byID := make(map[int64]UserPackage, len(ids))
+		for rows.Next() {
+			up, err := scanUserPackage(rows)
 			if err != nil {
+				_ = rows.Close()
 				return err
 			}
-			updated = append(updated, up)
+			byID[up.ID] = up
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		updated = make([]UserPackage, 0, len(byID))
+		for _, id := range ids {
+			if up, ok := byID[id]; ok {
+				updated = append(updated, up)
+			}
 		}
 		return nil
 	})
@@ -1201,11 +1484,11 @@ func (s *SQLStore) CreateUserPackage(ctx context.Context, up UserPackage) (UserP
 }
 
 func (s *SQLStore) GetUserPackage(ctx context.Context, id int64) (UserPackage, error) {
-	return getUserPackageQ(ctx, s.db, id)
+	return getUserPackageQ(ctx, storage.DBTXFromContext(ctx, s.db), id)
 }
 
 func (s *SQLStore) GetUserPackageByEmail(ctx context.Context, email string) (UserPackage, error) {
-	return scanUserPackage(s.db.QueryRowContext(ctx,
+	return scanUserPackage(storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx,
 		`SELECT `+userPackageColumns+` FROM user_packages up LEFT JOIN packages p ON p.id = up.package_id WHERE up.credential_email = ?`, email))
 }
 
@@ -1260,7 +1543,7 @@ func (s *SQLStore) ListUserPackages(ctx context.Context, username string) ([]Use
 		args = append(args, strings.TrimSpace(username))
 	}
 	query += ` ORDER BY up.id ASC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1322,20 +1605,170 @@ func (s *SQLStore) ListDueResetUserPackages(ctx context.Context, now time.Time) 
 	return out, rows.Err()
 }
 
+// PatchUserPackageMetadata updates ONLY the metadata columns explicitly present in req,
+// never writing back stale status, package_id, degraded_to_id, cycle_reset_at, or credentials_synced (P0-08).
+func (s *SQLStore) PatchUserPackageMetadata(ctx context.Context, id int64, req UpdateUserPackageRequest, now time.Time) (UserPackage, error) {
+	sets := make([]string, 0, 8)
+	args := make([]any, 0, 9)
+	if req.Label != nil {
+		sets = append(sets, "label = ?")
+		args = append(args, strings.TrimSpace(*req.Label))
+	}
+	if req.TrafficLimitBytes != nil {
+		sets = append(sets, "traffic_limit_bytes = ?")
+		args = append(args, *req.TrafficLimitBytes)
+	}
+	if req.ClearExpiresAt {
+		sets = append(sets, "expires_at = NULL")
+	} else if req.ExpiresAt != nil {
+		t := req.ExpiresAt.UTC()
+		sets = append(sets, "expires_at = ?")
+		args = append(args, formatTime(t))
+	}
+	if req.SpeedOverrideMbps != nil {
+		sets = append(sets, "speed_override_mbps = ?")
+		args = append(args, *req.SpeedOverrideMbps)
+	}
+	if req.DeviceOverride != nil {
+		sets = append(sets, "device_override = ?")
+		args = append(args, *req.DeviceOverride)
+	}
+	if req.OnlineIPOverride != nil {
+		sets = append(sets, "online_ip_override = ?")
+		args = append(args, *req.OnlineIPOverride)
+	}
+	if req.SubShortCode != nil {
+		sets = append(sets, "sub_short_code = ?")
+		args = append(args, strings.TrimSpace(*req.SubShortCode))
+	}
+	if len(sets) == 0 {
+		return s.GetUserPackage(ctx, id)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, formatTime(now.UTC()), id)
+	var updated UserPackage
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE user_packages SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		updated, err = getUserPackageQ(ctx, tx, id)
+		return err
+	})
+	return updated, err
+}
+
+// SetUserPackageStatusCAS executes an explicit admin status change with CAS guarding.
+func (s *SQLStore) SetUserPackageStatusCAS(ctx context.Context, id int64, prevStatus, newStatus string, now time.Time) (UserPackage, bool, error) {
+	var (
+		updated      UserPackage
+		transitioned bool
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(now.UTC())
+		res, err := tx.ExecContext(ctx,
+			`UPDATE user_packages SET status = ?, credentials_synced = 0, updated_at = ? WHERE id = ? AND status = ? AND status != ?`,
+			newStatus, nowStr, id, prevStatus, newStatus)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		transitioned = n > 0
+		updated, err = getUserPackageQ(ctx, tx, id)
+		return err
+	})
+	return updated, transitioned, err
+}
+
 func (s *SQLStore) UpdateUserPackage(ctx context.Context, up UserPackage) (UserPackage, error) {
-	return updateUserPackageQ(ctx, s.db, up)
+	var updated UserPackage
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		updated, txErr = updateUserPackageQ(ctx, tx, up)
+		return txErr
+	})
+	return updated, err
+}
+
+// DeleteUserPackageWithRevocations atomically persists durable revocation tombstones for all
+// servers/inbounds carrying this UserPackage's credentials before deleting the user_packages row (P0-07).
+func (s *SQLStore) DeleteUserPackageWithRevocations(ctx context.Context, id int64, now time.Time) (UserPackage, []InboundTarget, []CredentialRevocationTask, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return UserPackage{}, nil, nil, err
+	}
+	var (
+		deletedUP UserPackage
+		targets   []InboundTarget
+		tasks     []CredentialRevocationTask
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		deletedUP, err = getUserPackageQ(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		targets, err = getInboundTargetsQ(ctx, tx, deletedUP.PackageID)
+		if err != nil {
+			return err
+		}
+		coveredServers := make(map[int64]bool, len(targets))
+		toEnqueue := make([]CredentialRevocationTask, 0, len(targets))
+		for _, t := range targets {
+			coveredServers[t.ServerID] = true
+			toEnqueue = append(toEnqueue, CredentialRevocationTask{
+				UserPackageID:   deletedUP.ID,
+				Username:        deletedUP.Username,
+				ServerID:        t.ServerID,
+				InboundID:       t.InboundID,
+				InboundTag:      t.InboundTag,
+				Protocol:        t.Protocol,
+				CredentialEmail: deletedUP.CredentialEmail,
+				Status:          RevocationPending,
+			})
+		}
+		// Include any extra servers still tracked in user_package_server_syncs (e.g. from prior package switches).
+		sRows, serr := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM user_package_server_syncs WHERE user_package_id = ?`, deletedUP.ID)
+		if serr == nil {
+			for sRows.Next() {
+				var sid int64
+				if sRows.Scan(&sid) == nil && sid > 0 && !coveredServers[sid] {
+					coveredServers[sid] = true
+					toEnqueue = append(toEnqueue, CredentialRevocationTask{
+						UserPackageID:   deletedUP.ID,
+						Username:        deletedUP.Username,
+						ServerID:        sid,
+						CredentialEmail: deletedUP.CredentialEmail,
+						Status:          RevocationPending,
+					})
+				}
+			}
+			_ = sRows.Close()
+		}
+		tasks, err = enqueueRevocationTasksQ(ctx, tx, toEnqueue, now)
+		if err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE user_package_id = ?`, deletedUP.ID)
+		res, err := tx.ExecContext(ctx, `DELETE FROM user_packages WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	return deletedUP, targets, tasks, err
 }
 
 func (s *SQLStore) DeleteUserPackage(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM user_packages WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	_, _, _, err := s.DeleteUserPackageWithRevocations(ctx, id, time.Now().UTC())
+	return err
 }
 
 func (s *SQLStore) AddUserPackageUsage(ctx context.Context, id, upDelta, downDelta, billedDelta int64, now time.Time) (UserPackage, error) {
@@ -1362,7 +1795,7 @@ func (s *SQLStore) AddUserPackageUsage(ctx context.Context, id, upDelta, downDel
 }
 
 func (s *SQLStore) SetUserPackageCredentialsSynced(ctx context.Context, id int64, synced bool) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE user_packages SET credentials_synced = ?, updated_at = ? WHERE id = ?`,
 		boolToInt(synced), formatTime(time.Now().UTC()), id)
 	return err
@@ -1373,14 +1806,29 @@ func (s *SQLStore) TransitionStatus(ctx context.Context, id int64, expectedStatu
 		return false, nil
 	}
 	placeholders := make([]string, len(expectedStatuses))
-	args := make([]any, 0, len(expectedStatuses)+4)
-	args = append(args, newStatus, boolToInt(synced), formatTime(now), id)
+	args := make([]any, 0, len(expectedStatuses)+6)
+	nowStr := formatTime(now.UTC())
+	args = append(args, newStatus, boolToInt(synced), nowStr, id)
 	for i, st := range expectedStatuses {
 		placeholders[i] = "?"
 		args = append(args, st)
 	}
-	query := `UPDATE user_packages SET status = ?, credentials_synced = ?, updated_at = ? WHERE id = ? AND status IN (` + strings.Join(placeholders, ",") + `)`
-	res, err := s.db.ExecContext(ctx, query, args...)
+	// P0-08: Atomically verify business trigger preconditions in SQL WHERE so concurrent
+	// renewals / quota top-ups / cycle resets cannot be overwritten by a stale enforcement check.
+	extraWhere := ""
+	switch newStatus {
+	case StatusExhausted:
+		extraWhere = `
+		  AND (CASE WHEN traffic_limit_bytes > 0 THEN traffic_limit_bytes
+		            ELSE COALESCE((SELECT traffic_limit_bytes FROM packages WHERE id = user_packages.package_id), 0) END) > 0
+		  AND traffic_billed >= (CASE WHEN traffic_limit_bytes > 0 THEN traffic_limit_bytes
+		                              ELSE COALESCE((SELECT traffic_limit_bytes FROM packages WHERE id = user_packages.package_id), 0) END)`
+	case StatusExpired:
+		extraWhere = ` AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= ?`
+		args = append(args, nowStr)
+	}
+	query := `UPDATE user_packages SET status = ?, credentials_synced = ?, updated_at = ? WHERE id = ? AND status IN (` + strings.Join(placeholders, ",") + `)` + extraWhere
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, query, args...)
 	if err != nil {
 		return false, err
 	}
@@ -1392,11 +1840,41 @@ func (s *SQLStore) DegradeUserPackage(ctx context.Context, id int64, expectedSta
 	if len(expectedStatuses) == 0 {
 		return UserPackage{}, false, nil
 	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return UserPackage{}, false, err
+	}
 	var (
-		updated     UserPackage
+		updated      UserPackage
 		transitioned bool
 	)
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// P0-08: Re-read latest row inside tx and verify expiry/exhaustion trigger still holds.
+		current, err := getUserPackageQ(ctx, tx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		allowedStatus := false
+		for _, st := range expectedStatuses {
+			if current.Status == st {
+				allowedStatus = true
+				break
+			}
+		}
+		if !allowedStatus {
+			return nil
+		}
+		isExpired := current.ExpiresAt != nil && !current.ExpiresAt.After(now.UTC())
+		isExhausted := current.EffectiveLimit > 0 && current.TrafficBilled >= current.EffectiveLimit
+		if !isExpired && !isExhausted {
+			return nil
+		}
+
+		oldTargets, _ := getInboundTargetsQ(ctx, tx, current.PackageID)
+		newTargets, _ := getInboundTargetsQ(ctx, tx, fallbackPkg.ID)
+
 		var expPtr *time.Time
 		if fallbackPkg.DurationDays > 0 {
 			e := now.UTC().Add(time.Duration(fallbackPkg.DurationDays) * 24 * time.Hour)
@@ -1439,6 +1917,29 @@ func (s *SQLStore) DegradeUserPackage(ctx context.Context, id int64, expectedSta
 		if n == 0 {
 			return nil
 		}
+
+		// P0-07: Persist durable pending revocation tombstones for every old (server_id, inbound_tag)
+		// no longer present on the fallback package inside the SAME transaction!
+		removeDiff := diffTargets(oldTargets, newTargets)
+		if len(removeDiff) > 0 {
+			toEnqueue := make([]CredentialRevocationTask, 0, len(removeDiff))
+			for _, t := range removeDiff {
+				toEnqueue = append(toEnqueue, CredentialRevocationTask{
+					UserPackageID:   current.ID,
+					Username:        current.Username,
+					ServerID:        t.ServerID,
+					InboundID:       t.InboundID,
+					InboundTag:      t.InboundTag,
+					Protocol:        t.Protocol,
+					CredentialEmail: current.CredentialEmail,
+					Status:          RevocationPending,
+				})
+			}
+			if _, err := enqueueRevocationTasksQ(ctx, tx, toEnqueue, now); err != nil {
+				return err
+			}
+		}
+
 		transitioned = true
 		updated, err = getUserPackageQ(ctx, tx, id)
 		return err

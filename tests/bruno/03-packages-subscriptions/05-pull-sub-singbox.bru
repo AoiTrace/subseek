@@ -21,12 +21,16 @@ headers {
 }
 
 tests {
-  test("C-01: Sing-box subscription is valid JSON with alice UUID and userinfo header", function() {
+  test("C-01/P1-07: Sing-box subscription is valid JSON with alice UUID and matching SS2022 derived key", function() {
     expect(res.status).to.equal(200);
     const ui = String(res.headers["subscription-userinfo"] || "");
     expect(ui).to.include("total=107374182400");
     const parsed = typeof res.body === "object" && res.body !== null ? res.body : JSON.parse(res.body);
     expect(parsed).to.be.an("object");
-    expect(JSON.stringify(parsed)).to.include(bru.getVar("aliceCredUUID"));
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).to.include(bru.getVar("aliceCredUUID"));
+    const ssServerKey = String(bru.getVar("ssServerKey"));
+    const ssDerivedUserKey = String(bru.getVar("ssDerivedUserKey") || "");
+    expect(serialized).to.include(ssServerKey + ":" + ssDerivedUserKey);
   });
 }

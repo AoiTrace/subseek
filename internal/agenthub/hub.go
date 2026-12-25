@@ -33,6 +33,8 @@ const (
 	liteLandingMaxProbeCon = 4
 	defaultProbeCon        = 16
 	maxProbeCon            = 32
+	maxInboundQueueFrames  = 8192
+	maxInboundQueueBytes   = 64 << 20 // 64 MiB
 )
 
 var (
@@ -107,19 +109,114 @@ type Hub struct {
 	closed         atomic.Bool
 }
 
+type inboundQueueItem struct {
+	env  Envelope
+	size int
+}
+
+// inboundQueue is a non-blocking, bounded-memory FIFO deque per WebSocket session so
+// burst stats.report / agent.heartbeat frames never stall wsReadPump or delay RPC replies.
+type inboundQueue struct {
+	mu     sync.Mutex
+	items  []inboundQueueItem
+	head   int
+	bytes  int
+	closed bool
+	notify chan struct{}
+}
+
+func newInboundQueue() *inboundQueue {
+	return &inboundQueue{
+		items:  make([]inboundQueueItem, 0, 64),
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *inboundQueue) push(env Envelope, size int) bool {
+	if size < 0 {
+		size = 0
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	if len(q.items)-q.head >= maxInboundQueueFrames || q.bytes+size > maxInboundQueueBytes {
+		q.mu.Unlock()
+		return false
+	}
+	q.items = append(q.items, inboundQueueItem{env: env, size: size})
+	q.bytes += size
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *inboundQueue) pop(done <-chan struct{}) (Envelope, bool) {
+	for {
+		q.mu.Lock()
+		if q.head < len(q.items) {
+			item := q.items[q.head]
+			q.items[q.head] = inboundQueueItem{}
+			q.head++
+			q.bytes -= item.size
+			if q.bytes < 0 {
+				q.bytes = 0
+			}
+			if q.head == len(q.items) {
+				q.items = q.items[:0]
+				q.head = 0
+			} else if q.head >= 256 && q.head*2 >= len(q.items) {
+				remaining := copy(q.items, q.items[q.head:])
+				for i := remaining; i < len(q.items); i++ {
+					q.items[i] = inboundQueueItem{}
+				}
+				q.items = q.items[:remaining]
+				q.head = 0
+			}
+			q.mu.Unlock()
+			return item.env, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return Envelope{}, false
+		}
+		q.mu.Unlock()
+		select {
+		case <-done:
+			return Envelope{}, false
+		case <-q.notify:
+		}
+	}
+}
+
+func (q *inboundQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
 type wsSession struct {
-	serverID    int64
-	role        string
-	conn        *websocket.Conn
-	send        chan []byte
-	inboundWork chan Envelope
-	done        chan struct{}
-	once        sync.Once
-	seq         atomic.Uint64
+	serverID     int64
+	role         string
+	conn         *websocket.Conn
+	send         chan []byte
+	inboundQueue *inboundQueue
+	done         chan struct{}
+	once         sync.Once
+	seq          atomic.Uint64
 }
 
 func (s *wsSession) close() {
 	s.once.Do(func() {
+		s.inboundQueue.close()
 		close(s.done)
 		_ = s.conn.Close()
 	})
@@ -444,6 +541,22 @@ func (h *Hub) processStatsReport(ctx context.Context, srv *ServerRecord, rep Sta
 	mu.Lock()
 	defer mu.Unlock()
 
+	if runner, ok := h.store.(StatsTxRunner); ok {
+		alreadyProcessed, err := runner.RunInStatsTx(ctx, srv.ID, rep.ReportID, now.Unix(), func(txCtx context.Context) error {
+			return h.ingestStatsReportTx(txCtx, srv, rep)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !alreadyProcessed {
+			h.updateStatsSnapshot(srv, rep, now)
+		}
+		if strings.TrimSpace(rep.ReportID) != "" {
+			return h.buildStatsReportAck(srv.ID, replyTo, rep.ReportID, now), nil
+		}
+		return nil, nil
+	}
+
 	dup, err := h.hasStatsReport(ctx, srv.ID, rep.ReportID)
 	if err != nil {
 		return nil, err
@@ -621,12 +734,12 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := &wsSession{
-		serverID:    srv.ID,
-		role:        srv.Role,
-		conn:        conn,
-		send:        make(chan []byte, 128),
-		inboundWork: make(chan Envelope, 64),
-		done:        make(chan struct{}),
+		serverID:     srv.ID,
+		role:         srv.Role,
+		conn:         conn,
+		send:         make(chan []byte, 512),
+		inboundQueue: newInboundQueue(),
+		done:         make(chan struct{}),
 	}
 
 	h.mu.Lock()
@@ -701,25 +814,42 @@ func (h *Hub) wsWritePump(sess *wsSession) {
 
 func (h *Hub) wsInboundWorker(ctx context.Context, srv *ServerRecord, sess *wsSession) {
 	for {
+		env, ok := sess.inboundQueue.pop(sess.done)
+		if !ok {
+			return
+		}
+		ack, err := h.processIncomingEnvelope(ctx, srv, env)
+		if err != nil || ack == nil {
+			continue
+		}
+		raw, merr := json.Marshal(ack)
+		if merr != nil {
+			continue
+		}
+		// Never drop MsgStatsReportAck via default:; wait for write pump or session close.
 		select {
+		case sess.send <- raw:
 		case <-sess.done:
 			return
-		case env := <-sess.inboundWork:
-			ack, err := h.processIncomingEnvelope(ctx, srv, env)
-			if err != nil || ack == nil {
-				continue
-			}
-			raw, merr := json.Marshal(ack)
-			if merr != nil {
-				continue
-			}
-			// Never drop MsgStatsReportAck via default:; wait for write pump or session close.
-			select {
-			case sess.send <- raw:
-			case <-sess.done:
-				return
-			}
 		}
+	}
+}
+
+func isInlineRPCReplyType(msgType string) bool {
+	switch msgType {
+	case MsgXrayConfigSyncResult,
+		MsgXrayInboundsScanResp,
+		MsgAgentLogsResp,
+		MsgRealityProbeResp,
+		MsgForwardSyncResult,
+		MsgTunnelSyncResult,
+		MsgForwardHopProbeResp,
+		MsgForwardIperf3Resp,
+		MsgProbeNetcheckResp,
+		MsgOpsStream:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -740,12 +870,26 @@ func (h *Hub) wsReadPump(ctx context.Context, srv *ServerRecord, sess *wsSession
 			continue
 		}
 		env.ServerID = srv.ID
-		// Offload stats reports and heartbeats so wsReadPump can immediately deliver
-		// xray.config.sync_result replies while billing enforcement waits for RPC ACKs.
+		// Deliver RPC replies inline and non-blockingly immediately so wsReadPump
+		// can never stall behind queued stats/heartbeat frames.
+		if env.ReplyTo != "" || isInlineRPCReplyType(env.Type) {
+			if ack, err := h.processIncomingEnvelope(ctx, srv, env); err == nil && ack != nil {
+				if raw, merr := json.Marshal(ack); merr == nil {
+					select {
+					case sess.send <- raw:
+					case <-sess.done:
+						return
+					default:
+					}
+				}
+			}
+			continue
+		}
+		// Offload stats reports and heartbeats into the non-blocking bounded FIFO deque
+		// so wsReadPump immediately continues reading xray.config.sync_result frames.
 		if env.Type == MsgStatsReport || env.Type == MsgAgentHeartbeat {
-			select {
-			case sess.inboundWork <- env:
-			case <-sess.done:
+			if !sess.inboundQueue.push(env, len(data)) {
+				// Hard memory/frame cap hit: disconnect slow session so the agent retries unacked reports.
 				return
 			}
 			continue
@@ -871,7 +1015,7 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 		h.publishOpsEvent(srv.ID, stream)
 		return nil, nil
 
-	case MsgForwardStatus:
+	case MsgForwardStatus, MsgForwardSyncResult:
 		var fs ForwardStatusPayload
 		if err := json.Unmarshal(env.Payload, &fs); err != nil {
 			return nil, err
@@ -924,14 +1068,47 @@ func (h *Hub) ingestHeartbeat(ctx context.Context, srv *ServerRecord, hb Heartbe
 	}
 }
 
+func unescapeRuntimeEmailPart(s string) string {
+	if !strings.ContainsRune(s, '~') {
+		return strings.TrimSpace(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '~' && i+1 < len(s) {
+			switch s[i+1] {
+			case 't':
+				b.WriteByte('~')
+				i++
+				continue
+			case 'c':
+				b.WriteByte(':')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// splitCompositeEmail decodes both canonical Contract 1 ("~~" / "~0." with ~t->~ and ~c->:)
+// and legacy ("::") composite runtime emails back into (inboundTag, baseEmail).
 func splitCompositeEmail(raw string) (inboundTag, baseEmail string) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "~0.") {
+		return "", unescapeRuntimeEmailPart(raw[3:])
+	}
+	if idx := strings.Index(raw, "~~"); idx > 0 {
+		return unescapeRuntimeEmailPart(raw[:idx]), unescapeRuntimeEmailPart(raw[idx+2:])
+	}
 	if idx := strings.Index(raw, "::"); idx > 0 {
 		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
 	}
-	return "", strings.TrimSpace(raw)
+	return "", raw
 }
 
-func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, now time.Time) error {
+func (h *Hub) ingestStatsReportTx(ctx context.Context, srv *ServerRecord, rep StatsReportPayload) error {
 	h.mu.RLock()
 	cbs := append([]StatsCallbackE(nil), h.statsCallbacksE...)
 	h.mu.RUnlock()
@@ -963,6 +1140,10 @@ func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep Stat
 			return err
 		}
 	}
+	return nil
+}
+
+func (h *Hub) updateStatsSnapshot(srv *ServerRecord, rep StatsReportPayload, now time.Time) {
 	h.mu.Lock()
 	snap := h.ensureSnapshotLocked(srv)
 	snap.LastSeenAt = now
@@ -1003,6 +1184,13 @@ func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep Stat
 	}
 	snap.OnlineUsers = updated
 	h.mu.Unlock()
+}
+
+func (h *Hub) ingestStatsReport(ctx context.Context, srv *ServerRecord, rep StatsReportPayload, now time.Time) error {
+	if err := h.ingestStatsReportTx(ctx, srv, rep); err != nil {
+		return err
+	}
+	h.updateStatsSnapshot(srv, rep, now)
 	return nil
 }
 
@@ -1158,6 +1346,23 @@ func (h *Hub) handleReportBody(w http.ResponseWriter, r *http.Request, srv *Serv
 	writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": len(envs), "acks": acks})
 }
 
+func filterStaleConfigSyncCommands(cmds []Envelope, fullConfigVersion int64) []Envelope {
+	if len(cmds) == 0 || fullConfigVersion <= 0 {
+		return cmds
+	}
+	out := make([]Envelope, 0, len(cmds))
+	for _, env := range cmds {
+		if env.Type == MsgXrayConfigSync && len(env.Payload) > 0 {
+			var p ConfigSyncPayload
+			if json.Unmarshal(env.Payload, &p) == nil && p.Version > 0 && p.Version <= fullConfigVersion {
+				continue
+			}
+		}
+		out = append(out, env)
+	}
+	return out
+}
+
 // HandlePullConfig returns incremental or full config for Pull-mode agents (GET /api/agent/config?version=<v>).
 func (h *Hub) HandlePullConfig(w http.ResponseWriter, r *http.Request) {
 	srv, _, err := h.extractAndVerify(r)
@@ -1196,6 +1401,9 @@ func (h *Hub) HandlePullConfig(w http.ResponseWriter, r *http.Request) {
 			StatsIntervalSec:     defaultStatsSec,
 			PullIntervalSec:      defaultPullSec,
 		}
+	}
+	if len(resp.Config) > 0 && resp.Version > 0 {
+		pending = filterStaleConfigSyncCommands(pending, resp.Version)
 	}
 	if len(pending) > 0 {
 		resp.PendingCommands = pending

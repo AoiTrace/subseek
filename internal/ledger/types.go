@@ -281,6 +281,7 @@ type IPHopUpsert struct {
 	HopServerID   int64
 	UplinkBytes   int64
 	DownlinkBytes int64
+	BilledBytes   int64
 	ConnCount     int
 	PeakBPS       int64
 	SeenAt        time.Time

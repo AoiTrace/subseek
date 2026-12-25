@@ -1,0 +1,27 @@
+meta {
+  name: 17 Verify Rule Pkg B Persisted
+  type: http
+  seq: 17
+}
+
+get {
+  url: {{baseUrl}}/api/user/forward/rules
+  body: none
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+tests {
+  test("P0-02: GET forward rules confirms user_package_id persisted as package B", function() {
+    expect(res.status).to.equal(200);
+    const rules = res.body.rules || [];
+    const ruleId = String(bru.getVar("aliceRuleId"));
+    const targetPkgId = Number(bru.getVar("aliceUserPkgBId"));
+    const found = rules.find(r => String(r.id) === ruleId);
+    expect(found).to.be.an("object");
+    expect(Number(found.user_package_id)).to.equal(targetPkgId);
+  });
+}

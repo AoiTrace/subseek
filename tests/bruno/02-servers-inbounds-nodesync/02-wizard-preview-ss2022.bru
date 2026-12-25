@@ -28,12 +28,32 @@ body:json {
 }
 
 tests {
-  test("C-02: SS2022 preview sets top-level method and omits clients[0].method", function() {
+  test("C-02/P1-07: SS2022 preview emits valid 16-byte serverKey:derivedUserKey across outputs", function() {
+    function b64ByteLen(s) {
+      if (typeof s !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(s) || s.length % 4 !== 0) return -1;
+      const pad = s.endsWith("==") ? 2 : (s.endsWith("=") ? 1 : 0);
+      return (s.length / 4) * 3 - pad;
+    }
+
     expect(res.status).to.equal(200);
     const settings = JSON.parse(res.body.settings_json);
     expect(settings.method).to.equal("2022-blake3-aes-128-gcm");
     expect(settings.password).to.be.a("string").and.not.empty;
+    expect(b64ByteLen(settings.password)).to.equal(16);
     expect(settings.clients).to.be.an("array").with.length.greaterThan(0);
     expect(settings.clients[0].method).to.satisfy(function(v) { return v === undefined || v === ""; });
+    expect(b64ByteLen(settings.clients[0].password)).to.equal(16);
+
+    const expectedComposite = settings.password + ":" + settings.clients[0].password;
+    expect(res.body.clash_meta).to.be.an("object");
+    expect(res.body.clash_meta.password).to.equal(expectedComposite);
+    expect(res.body.singbox_outbound).to.be.an("object");
+    expect(res.body.singbox_outbound.password).to.equal(expectedComposite);
+
+    const parts = String(res.body.clash_meta.password).split(":");
+    expect(parts.length).to.equal(2);
+    expect(parts[0]).to.equal(settings.password);
+    expect(b64ByteLen(parts[0])).to.equal(16);
+    expect(b64ByteLen(parts[1])).to.equal(16);
   });
 }

@@ -3,6 +3,7 @@ import { useMutation } from '@tanstack/react-query'
 import { Import, Wand2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
+import { notifyNodeSyncWarnings } from '@/lib/node-sync-toast'
 import { batchImportUserExits, batchParseUserExits } from '@/lib/subseek-api'
 import type { ParsedUserExitLine, ServerRecord } from '@/lib/subseek-types'
 import { Badge } from '@/components/ui/badge'
@@ -70,9 +71,15 @@ export function BatchPasteDialog({
         silent_bind: silentBind,
       }),
     onSuccess: (res) => {
-      toast.success(
-        `已导入 ${res.imported.length} 条专属出口${res.skipped.length > 0 ? `，跳过 ${res.skipped.length} 条` : ''}`
-      )
+      const warned = notifyNodeSyncWarnings(res, {
+        title: `已导入 ${res.imported.length} 条专属出口，但部分节点同步失败`,
+        onReconciled: onImported,
+      })
+      if (!warned) {
+        toast.success(
+          `已导入 ${res.imported.length} 条专属出口${res.skipped.length > 0 ? `，跳过 ${res.skipped.length} 条` : ''}`
+        )
+      }
       setParsed([])
       setRawText('')
       onOpenChange(false)

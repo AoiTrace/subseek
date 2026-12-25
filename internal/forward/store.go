@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/storage"
 )
 
 // Store implements parameterized SQLite persistence for internal/forward.
@@ -19,6 +21,21 @@ type Store struct {
 // NewStore wraps an initialized SQLite *sql.DB.
 func NewStore(db *sql.DB) *Store {
 	return &Store{db: db}
+}
+
+func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if ambient := storage.TxFromContext(ctx); ambient != nil {
+		return fn(ambient)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func isNoSuchTable(err error) bool {
@@ -245,7 +262,7 @@ func (s *Store) ResolveInboundEntry(ctx context.Context, inboundID int64, server
 }
 
 func (s *Store) GetChain(ctx context.Context, id string) (*ChainRecord, error) {
-	c, err := scanChain(s.db.QueryRowContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE id = ?`, id))
+	c, err := scanChain(storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT `+chainSelectCols+` FROM forward_chains WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -533,7 +550,7 @@ const ruleSelectCols = `
 	created_at, updated_at`
 
 func (s *Store) GetRule(ctx context.Context, id string) (*RuleRecord, error) {
-	r, err := scanRule(s.db.QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, id))
+	r, err := scanRule(storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -597,15 +614,9 @@ func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([
 }
 
 func (s *Store) CreateRule(ctx context.Context, r RuleRecord) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := insertRuleTx(ctx, tx, r, formatSQLiteTime(time.Now().UTC())); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		return insertRuleTx(ctx, tx, r, formatSQLiteTime(time.Now().UTC()))
+	})
 }
 
 func (s *Store) UpdateRule(ctx context.Context, r RuleRecord) error {
@@ -618,16 +629,16 @@ func (s *Store) UpdateRule(ctx context.Context, r RuleRecord) error {
 	if strings.TrimSpace(r.ChainID) != "" {
 		chainID = r.ChainID
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		UPDATE forward_rules SET
-			chain_id = ?, server_id = ?, listen_addr = ?, listen_port = ?, port_end = ?,
+			chain_id = ?, server_id = ?, user_package_id = ?, listen_addr = ?, listen_port = ?, port_end = ?,
 			target_host = ?, targets_json = ?, target_port = ?, target_port_end = ?,
 			protocol = ?, speed_limit_bps = ?, max_conns = ?,
 			proxy_protocol = ?, accept_proxy_protocol = ?, real_ip_mode = ?,
 			uoa_enabled = ?, sticky_ip = ?, sticky_ttl_sec = ?,
 			enabled = ?, status_reason = ?, remark = ?, updated_at = ?
 		WHERE id = ?`,
-		chainID, r.ServerID, defaultStr(r.ListenAddr, "0.0.0.0"), r.ListenPort, r.PortEnd,
+		chainID, r.ServerID, r.UserPackageID, defaultStr(r.ListenAddr, "0.0.0.0"), r.ListenPort, r.PortEnd,
 		r.TargetHost, string(targetsJSON), r.TargetPort, r.TargetPortEnd,
 		defaultStr(r.Protocol, ProtoBoth), r.SpeedLimitBps, r.MaxConns,
 		r.ProxyProtocol, boolToInt(r.AcceptProxyProtocol), defaultStr(r.RealIPMode, RealIPNone),
@@ -646,7 +657,7 @@ func (s *Store) UpdateRule(ctx context.Context, r RuleRecord) error {
 }
 
 func (s *Store) DeleteRule(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM forward_rules WHERE id = ?`, id)
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `DELETE FROM forward_rules WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -658,87 +669,88 @@ func (s *Store) DeleteRule(ctx context.Context, id string) error {
 }
 
 func (s *Store) CountUserRules(ctx context.Context, username string, userPackageID int64) (int, error) {
+	return s.CountUserRulesExcluding(ctx, username, userPackageID, "")
+}
+
+func (s *Store) CountUserRulesExcluding(ctx context.Context, username string, userPackageID int64, excludeRuleID string) (int, error) {
 	var cnt int
 	var err error
-	if userPackageID > 0 {
-		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ?`, username, userPackageID).Scan(&cnt)
-	} else {
-		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ?`, username).Scan(&cnt)
+	q := storage.DBTXFromContext(ctx, s.db)
+	switch {
+	case userPackageID > 0 && excludeRuleID != "":
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ? AND id != ?`, username, userPackageID, excludeRuleID).Scan(&cnt)
+	case userPackageID > 0:
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ?`, username, userPackageID).Scan(&cnt)
+	case excludeRuleID != "":
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND id != ?`, username, excludeRuleID).Scan(&cnt)
+	default:
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ?`, username).Scan(&cnt)
 	}
 	return cnt, err
 }
 
 func (s *Store) ApplyForwardDelta(ctx context.Context, d ForwardDelta, billedBytes int64) (*RuleRecord, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE forward_rules
-		SET traffic_up = traffic_up + ?,
-		    traffic_down = traffic_down + ?,
-		    billed_bytes = billed_bytes + ?,
-		    active_conns = ?,
-		    updated_at = ?
-		WHERE id = ?`,
-		d.UpBytes, d.DownBytes, billedBytes, d.ActiveConns, formatSQLiteTime(time.Now().UTC()), d.RuleID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	aff, _ := res.RowsAffected()
-	if aff == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, err
+	var out *RuleRecord
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE forward_rules
+			SET traffic_up = traffic_up + ?,
+			    traffic_down = traffic_down + ?,
+			    billed_bytes = billed_bytes + ?,
+			    active_conns = ?,
+			    updated_at = ?
+			WHERE id = ?`,
+			d.UpBytes, d.DownBytes, billedBytes, d.ActiveConns, formatSQLiteTime(time.Now().UTC()), d.RuleID,
+		)
+		if err != nil {
+			return err
 		}
-		return nil, nil
-	}
-	rule, err := scanRule(tx.QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, d.RuleID))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &rule, nil
+		aff, _ := res.RowsAffected()
+		if aff == 0 {
+			return nil
+		}
+		rule, err := scanRule(tx.QueryRowContext(ctx, `SELECT `+ruleSelectCols+` FROM forward_rules WHERE id = ?`, d.RuleID))
+		if err != nil {
+			return err
+		}
+		out = &rule
+		return nil
+	})
+	return out, err
 }
 
 func (s *Store) DisableRulesByUserPackage(ctx context.Context, userPackageID int64, reason string) ([]int64, int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer tx.Rollback()
-
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM forward_rules WHERE user_package_id = ? AND enabled = 1`, userPackageID)
-	if err != nil {
-		return nil, 0, err
-	}
-	var servers []int64
-	for rows.Next() {
-		var sid int64
-		if err := rows.Scan(&sid); err == nil && sid > 0 {
-			servers = append(servers, sid)
-		}
-	}
-	rows.Close()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE forward_rules
-		SET enabled = 0, status_reason = ?, updated_at = ?
-		WHERE user_package_id = ? AND enabled = 1`,
-		reason, formatSQLiteTime(time.Now().UTC()), userPackageID,
+	var (
+		servers []int64
+		count   int
 	)
-	if err != nil {
-		return nil, 0, err
-	}
-	aff, _ := res.RowsAffected()
-	if err := tx.Commit(); err != nil {
-		return nil, 0, err
-	}
-	return servers, int(aff), nil
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM forward_rules WHERE user_package_id = ? AND enabled = 1`, userPackageID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var sid int64
+			if err := rows.Scan(&sid); err == nil && sid > 0 {
+				servers = append(servers, sid)
+			}
+		}
+		_ = rows.Close()
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE forward_rules
+			SET enabled = 0, status_reason = ?, updated_at = ?
+			WHERE user_package_id = ? AND enabled = 1`,
+			reason, formatSQLiteTime(time.Now().UTC()), userPackageID,
+		)
+		if err != nil {
+			return err
+		}
+		aff, _ := res.RowsAffected()
+		count = int(aff)
+		return nil
+	})
+	return servers, count, err
 }
 
 // --- Tunnels ---
@@ -921,7 +933,7 @@ func (s *Store) ListInboundsMeta(ctx context.Context, serverID int64) ([]Inbound
 		args = append(args, serverID)
 	}
 	query += ` ORDER BY server_id ASC, port ASC, id ASC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
 	if err != nil {
 		if isNoSuchTable(err) {
 			return []InboundMeta{}, nil
@@ -953,9 +965,10 @@ type OccupiedPortRange struct {
 // xray_inbounds, and forward_tunnels (excluding rules/tunnels belonging to excludeChainID or excludeRuleID).
 func (s *Store) ListOccupiedPorts(ctx context.Context, serverID int64, excludeChainID, excludeRuleID string) ([]OccupiedPortRange, error) {
 	out := make([]OccupiedPortRange, 0)
+	q := storage.DBTXFromContext(ctx, s.db)
 
 	// 1. Existing forward rules on this server
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT id, COALESCE(chain_id,''), listen_port, port_end, protocol, owner_username
 		FROM forward_rules
 		WHERE server_id = ? AND enabled = 1`, serverID)
@@ -1000,7 +1013,7 @@ func (s *Store) ListOccupiedPorts(ctx context.Context, serverID int64, excludeCh
 	}
 
 	// 3. Existing tunnel listener ports on this entry server
-	tRows, err := s.db.QueryContext(ctx, `
+	tRows, err := q.QueryContext(ctx, `
 		SELECT id, COALESCE(chain_id,''), listen_port
 		FROM forward_tunnels
 		WHERE entry_server_id = ? AND enabled = 1`, serverID)
@@ -1099,7 +1112,7 @@ func NewSQLPackageQuotaReader(store *Store) *SQLPackageQuotaReader {
 
 func (s *Store) tableColumns(ctx context.Context, table string) map[string]bool {
 	cols := make(map[string]bool)
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return cols
 	}
@@ -1130,7 +1143,7 @@ func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, user
 	if pkgCols["bill_landing_nodes"] {
 		billLandingExpr = "COALESCE(p.bill_landing_nodes, 0)"
 	}
-	rows, err := q.store.db.QueryContext(ctx, `
+	rows, err := storage.DBTXFromContext(ctx, q.store.db).QueryContext(ctx, `
 		SELECT up.id, up.package_id, p.name, up.label, up.status,
 		       p.allow_self_forward, `+allowedExpr+`, `+billLandingExpr+`,
 		       p.max_forward_rules, p.forward_multiplier,
@@ -1228,7 +1241,7 @@ func (b *SQLBillingDeductor) GetForwardMultiplier(ctx context.Context, userPacka
 		return 1.0, nil
 	}
 	var mult float64
-	err := b.store.db.QueryRowContext(ctx, `
+	err := storage.DBTXFromContext(ctx, b.store.db).QueryRowContext(ctx, `
 		SELECT p.forward_multiplier
 		FROM user_packages up
 		JOIN packages p ON p.id = up.package_id
@@ -1251,7 +1264,7 @@ func (b *SQLBillingDeductor) ShouldBillLandingHop(ctx context.Context, userPacka
 		return false, nil
 	}
 	var billLanding int
-	err := b.store.db.QueryRowContext(ctx, `
+	err := storage.DBTXFromContext(ctx, b.store.db).QueryRowContext(ctx, `
 		SELECT COALESCE(p.bill_landing_nodes, 0)
 		FROM user_packages up
 		JOIN packages p ON p.id = up.package_id
@@ -1270,82 +1283,76 @@ func (b *SQLBillingDeductor) DeductForwardTraffic(ctx context.Context, req Forwa
 		return ForwardBillingResult{}, nil
 	}
 	hasCredSynced := b.store.tableColumns(ctx, "user_packages")["credentials_synced"]
-	tx, err := b.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ForwardBillingResult{}, err
-	}
-	defer tx.Rollback()
-
-	var (
-		status            string
-		upLimit, pkgLimit int64
-		usedUp, usedDown  int64
-		billed            int64
-		expRaw            sql.NullString
-	)
-	err = tx.QueryRowContext(ctx, `
-		SELECT up.status, up.traffic_limit_bytes, p.traffic_limit_bytes,
-		       up.traffic_used_up, up.traffic_used_down, up.traffic_billed, up.expires_at
-		FROM user_packages up
-		JOIN packages p ON p.id = up.package_id
-		WHERE up.id = ?`, req.UserPackageID).Scan(
-		&status, &upLimit, &pkgLimit, &usedUp, &usedDown, &billed, &expRaw,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || isNoSuchTable(err) {
-			return ForwardBillingResult{}, nil
+	var res ForwardBillingResult
+	err := b.store.withTx(ctx, func(tx *sql.Tx) error {
+		var (
+			status            string
+			upLimit, pkgLimit int64
+			usedUp, usedDown  int64
+			billed            int64
+			expRaw            sql.NullString
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT up.status, up.traffic_limit_bytes, p.traffic_limit_bytes,
+			       up.traffic_used_up, up.traffic_used_down, up.traffic_billed, up.expires_at
+			FROM user_packages up
+			JOIN packages p ON p.id = up.package_id
+			WHERE up.id = ?`, req.UserPackageID).Scan(
+			&status, &upLimit, &pkgLimit, &usedUp, &usedDown, &billed, &expRaw,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || isNoSuchTable(err) {
+				return nil
+			}
+			return err
 		}
-		return ForwardBillingResult{}, err
-	}
 
-	now := b.nowFn().UTC()
-	exp := parseSQLiteTimePtr(expRaw)
-	effLimit := upLimit
-	if effLimit <= 0 {
-		effLimit = pkgLimit
-	}
+		now := b.nowFn().UTC()
+		exp := parseSQLiteTimePtr(expRaw)
+		effLimit := upLimit
+		if effLimit <= 0 {
+			effLimit = pkgLimit
+		}
 
-	newUp := usedUp + req.UpBytes
-	newDown := usedDown + req.DownBytes
-	newBilled := billed + req.BilledBytes
-	res := ForwardBillingResult{}
-	newStatus := status
-	if exp != nil && !exp.After(now) {
-		newStatus = "expired"
-		res.Expired = true
-		res.Reason = "package_expired"
-	} else if effLimit > 0 && newBilled >= effLimit {
-		newStatus = "exhausted"
-		res.Exhausted = true
-		res.Reason = "quota_exhausted"
-	} else if status != "active" && status != "degraded" {
-		res.Reason = "package_" + status
-		if status == "expired" {
+		newUp := usedUp + req.UpBytes
+		newDown := usedDown + req.DownBytes
+		newBilled := billed + req.BilledBytes
+		newStatus := status
+		if exp != nil && !exp.After(now) {
+			newStatus = "expired"
 			res.Expired = true
-		} else if status == "exhausted" {
+			res.Reason = "package_expired"
+		} else if effLimit > 0 && newBilled >= effLimit {
+			newStatus = "exhausted"
 			res.Exhausted = true
+			res.Reason = "quota_exhausted"
+		} else if status != "active" && status != "degraded" {
+			res.Reason = "package_" + status
+			if status == "expired" {
+				res.Expired = true
+			} else if status == "exhausted" {
+				res.Exhausted = true
+			}
 		}
-	}
 
-	if hasCredSynced && newStatus != status {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE user_packages
-			SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, credentials_synced = 0, updated_at = ?
-			WHERE id = ?`,
-			newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
-		)
-	} else {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE user_packages
-			SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, updated_at = ?
-			WHERE id = ?`,
-			newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
-		)
-	}
+		if hasCredSynced && newStatus != status {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE user_packages
+				SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, credentials_synced = 0, updated_at = ?
+				WHERE id = ?`,
+				newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
+			)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE user_packages
+				SET traffic_used_up = ?, traffic_used_down = ?, traffic_billed = ?, status = ?, updated_at = ?
+				WHERE id = ?`,
+				newUp, newDown, newBilled, newStatus, formatSQLiteTime(now), req.UserPackageID,
+			)
+		}
+		return err
+	})
 	if err != nil {
-		return ForwardBillingResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
 		return ForwardBillingResult{}, err
 	}
 	return res, nil

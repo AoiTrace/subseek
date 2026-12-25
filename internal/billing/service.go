@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/google/uuid"
 )
 
@@ -363,6 +364,11 @@ func (s *Service) UpdatePackage(ctx context.Context, p Package) (Package, error)
 			return Package{}, fmt.Errorf("%w: fallback package %d not found", ErrInvalidInput, *p.FallbackPackageID)
 		}
 	}
+	prevPkg, _ := s.store.GetPackage(ctx, p.ID)
+	var oldTargets []InboundTarget
+	if prevPkg.ID > 0 {
+		oldTargets, _ = s.store.GetInboundTargets(ctx, p.ID)
+	}
 	updated, err := s.store.UpdatePackage(ctx, p)
 	if err != nil {
 		return Package{}, err
@@ -372,6 +378,17 @@ func (s *Service) UpdatePackage(ctx context.Context, p Package) (Package, error)
 	s.hookMu.RUnlock()
 	if hook != nil {
 		hook(ctx, updated)
+	}
+	limitsOrNodesChanged := prevPkg.ID == 0 ||
+		prevPkg.SpeedLimitMbps != updated.SpeedLimitMbps ||
+		prevPkg.DeviceLimit != updated.DeviceLimit ||
+		prevPkg.OnlineIPLimit != updated.OnlineIPLimit ||
+		prevPkg.IPExceedAction != updated.IPExceedAction ||
+		prevPkg.BindAllNodes != updated.BindAllNodes ||
+		prevPkg.Enabled != updated.Enabled
+	if limitsOrNodesChanged {
+		newTargets, _ := s.store.GetInboundTargets(ctx, updated.ID)
+		s.notifyPackageLimitsOrNodesChanged(ctx, updated.ID, oldTargets, newTargets)
 	}
 	return updated, nil
 }
@@ -407,11 +424,71 @@ func (s *Service) SetPackageNodes(ctx context.Context, packageID int64, nodes []
 			nodes[i].SpeedOverrideMbps = -1
 		}
 	}
-	return s.store.ReplacePackageNodes(ctx, packageID, nodes)
+	oldTargets, _ := s.store.GetInboundTargets(ctx, packageID)
+	if err := s.store.ReplacePackageNodes(ctx, packageID, nodes); err != nil {
+		return err
+	}
+	newTargets, _ := s.store.GetInboundTargets(ctx, packageID)
+	s.notifyPackageLimitsOrNodesChanged(ctx, packageID, oldTargets, newTargets)
+	return nil
 }
 
-// ListPackageNodes lists joined package node settings and inbound metadata.
+func (s *Service) notifyPackageLimitsOrNodesChanged(ctx context.Context, packageID int64, oldTargets, newTargets []InboundTarget) {
+	if s.rateLimitHook == nil {
+		return
+	}
+	srvSet := make(map[int64]struct{}, len(oldTargets)+len(newTargets))
+	for _, t := range oldTargets {
+		if t.ServerID > 0 {
+			srvSet[t.ServerID] = struct{}{}
+		}
+	}
+	for _, t := range newTargets {
+		if t.ServerID > 0 {
+			srvSet[t.ServerID] = struct{}{}
+		}
+	}
+	serverIDs := make([]int64, 0, len(srvSet))
+	for sid := range srvSet {
+		serverIDs = append(serverIDs, sid)
+	}
+	sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
+
+	var (
+		emails []string
+		upIDs  []int64
+	)
+	if all, err := s.store.ListUserPackages(ctx, ""); err == nil {
+		for _, up := range all {
+			if up.PackageID == packageID && (up.Status == StatusActive || up.Status == StatusDegraded) {
+				emails = append(emails, up.CredentialEmail)
+				upIDs = append(upIDs, up.ID)
+			}
+		}
+	}
+
+	if sh, ok := s.rateLimitHook.(ServerRateLimitHook); ok {
+		_ = sh.OnPackageLimitsOrNodesChanged(ctx, packageID, serverIDs, emails)
+		return
+	}
+	for _, upID := range upIDs {
+		_ = s.rateLimitHook.OnUserPackageChanged(ctx, upID)
+	}
+}
+
+// ListPackageNodes lists runtime effective package node settings (excluding enabled=0 overrides on bind_all packages).
 func (s *Service) ListPackageNodes(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
+	return s.store.ListPackageNodes(ctx, packageID)
+}
+
+// ListPackageNodesAdmin lists all candidate/configured package node settings including explicit enabled=0 overrides (P1-05).
+func (s *Service) ListPackageNodesAdmin(ctx context.Context, packageID int64) ([]InboundNodeInfo, error) {
+	type adminNodesStore interface {
+		ListPackageNodesAdmin(ctx context.Context, packageID int64) ([]InboundNodeInfo, error)
+	}
+	if ans, ok := s.store.(adminNodesStore); ok {
+		return ans.ListPackageNodesAdmin(ctx, packageID)
+	}
 	return s.store.ListPackageNodes(ctx, packageID)
 }
 
@@ -676,61 +753,89 @@ func (s *Service) ListUserPackages(ctx context.Context, username string) ([]User
 	return s.store.ListUserPackages(ctx, username)
 }
 
-// UpdateUserPackage updates overrides/metadata/status on a UserPackage and pushes deltas immediately.
+// UpdateUserPackage patches ONLY explicitly requested metadata fields on a UserPackage
+// (never overwriting concurrent status/package_id/degraded_to_id/cycle_reset_at/credentials_synced)
+// and executes explicit status changes through a dedicated CAS-guarded transition (P0-08).
 func (s *Service) UpdateUserPackage(ctx context.Context, id int64, req UpdateUserPackageRequest) (UserPackage, error) {
-	up, err := s.store.GetUserPackage(ctx, id)
-	if err != nil {
-		return UserPackage{}, err
+	if req.TrafficLimitBytes != nil && *req.TrafficLimitBytes < 0 {
+		return UserPackage{}, fmt.Errorf("%w: traffic_limit_bytes must be >= 0", ErrInvalidInput)
 	}
-	prevStatus := up.Status
-	limitChanged := false
-
-	if req.Label != nil {
-		up.Label = strings.TrimSpace(*req.Label)
-	}
-	if req.TrafficLimitBytes != nil {
-		if *req.TrafficLimitBytes < 0 {
-			return UserPackage{}, fmt.Errorf("%w: traffic_limit_bytes must be >= 0", ErrInvalidInput)
-		}
-		up.TrafficLimitBytes = *req.TrafficLimitBytes
-	}
-	if req.ClearExpiresAt {
-		up.ExpiresAt = nil
-	} else if req.ExpiresAt != nil {
-		t := req.ExpiresAt.UTC()
-		up.ExpiresAt = &t
-	}
-	if req.SpeedOverrideMbps != nil {
-		up.SpeedOverrideMbps = *req.SpeedOverrideMbps
-		limitChanged = true
-	}
-	if req.DeviceOverride != nil {
-		up.DeviceOverride = *req.DeviceOverride
-		limitChanged = true
-	}
-	if req.OnlineIPOverride != nil {
-		up.OnlineIPOverride = *req.OnlineIPOverride
-		limitChanged = true
-	}
-	if req.SubShortCode != nil {
-		up.SubShortCode = strings.TrimSpace(*req.SubShortCode)
-	}
+	var desiredStatus *string
 	if req.Status != nil {
 		st := strings.TrimSpace(*req.Status)
 		switch st {
 		case StatusActive, StatusExpired, StatusExhausted, StatusDisabled, StatusDegraded:
-			up.Status = st
+			desiredStatus = &st
 		default:
 			return UserPackage{}, fmt.Errorf("%w: invalid status %q", ErrInvalidInput, st)
 		}
 	}
+	limitChanged := req.SpeedOverrideMbps != nil || req.DeviceOverride != nil || req.OnlineIPOverride != nil
+	now := s.now()
 
-	updated, err := s.store.UpdateUserPackage(ctx, up)
-	if err != nil {
-		return UserPackage{}, err
+	type patchStore interface {
+		PatchUserPackageMetadata(ctx context.Context, id int64, req UpdateUserPackageRequest, now time.Time) (UserPackage, error)
+		SetUserPackageStatusCAS(ctx context.Context, id int64, prevStatus, newStatus string, now time.Time) (UserPackage, bool, error)
+	}
+	var (
+		updated    UserPackage
+		prevStatus string
+		statusChg  bool
+		err        error
+	)
+	if ps, ok := s.store.(patchStore); ok {
+		updated, err = ps.PatchUserPackageMetadata(ctx, id, req, now)
+		if err != nil {
+			return UserPackage{}, err
+		}
+		prevStatus = updated.Status
+		if desiredStatus != nil && *desiredStatus != updated.Status {
+			updated, statusChg, err = ps.SetUserPackageStatusCAS(ctx, id, prevStatus, *desiredStatus, now)
+			if err != nil {
+				return UserPackage{}, err
+			}
+		}
+	} else {
+		up, gerr := s.store.GetUserPackage(ctx, id)
+		if gerr != nil {
+			return UserPackage{}, gerr
+		}
+		prevStatus = up.Status
+		if req.Label != nil {
+			up.Label = strings.TrimSpace(*req.Label)
+		}
+		if req.TrafficLimitBytes != nil {
+			up.TrafficLimitBytes = *req.TrafficLimitBytes
+		}
+		if req.ClearExpiresAt {
+			up.ExpiresAt = nil
+		} else if req.ExpiresAt != nil {
+			t := req.ExpiresAt.UTC()
+			up.ExpiresAt = &t
+		}
+		if req.SpeedOverrideMbps != nil {
+			up.SpeedOverrideMbps = *req.SpeedOverrideMbps
+		}
+		if req.DeviceOverride != nil {
+			up.DeviceOverride = *req.DeviceOverride
+		}
+		if req.OnlineIPOverride != nil {
+			up.OnlineIPOverride = *req.OnlineIPOverride
+		}
+		if req.SubShortCode != nil {
+			up.SubShortCode = strings.TrimSpace(*req.SubShortCode)
+		}
+		if desiredStatus != nil {
+			up.Status = *desiredStatus
+		}
+		updated, err = s.store.UpdateUserPackage(ctx, up)
+		if err != nil {
+			return UserPackage{}, err
+		}
+		statusChg = prevStatus != updated.Status
 	}
 
-	if prevStatus != updated.Status {
+	if statusChg {
 		if updated.Status == StatusDisabled || updated.Status == StatusExpired || updated.Status == StatusExhausted {
 			targets, _ := s.store.GetInboundTargets(ctx, updated.PackageID)
 			allApplied, _ := s.syncRemoveCredentialsDetailed(ctx, updated.ID, updated.CredentialEmail, targets, targets)
@@ -853,8 +958,26 @@ func applyRenewFields(up *UserPackage, pkg Package, addDays int, addTraffic int6
 	}
 }
 
-// DeleteUserPackage removes credentials from all associated servers and deletes the instance.
+// DeleteUserPackage atomically records durable revocation tombstones for all servers/inbounds
+// carrying the package's credentials, deletes the instance, and pushes removals to online servers (P0-07).
 func (s *Service) DeleteUserPackage(ctx context.Context, id int64) error {
+	now := s.now()
+	type revokeDeleteStore interface {
+		DeleteUserPackageWithRevocations(ctx context.Context, id int64, now time.Time) (UserPackage, []InboundTarget, []CredentialRevocationTask, error)
+	}
+	if rds, ok := s.store.(revokeDeleteStore); ok {
+		up, targets, tasks, err := rds.DeleteUserPackageWithRevocations(ctx, id, now)
+		if err != nil {
+			return err
+		}
+		if s.pusher != nil && len(targets) > 0 {
+			s.dispatchAndRecordRevocations(ctx, up.CredentialEmail, targets, tasks, now)
+		}
+		if s.rateLimitHook != nil {
+			_ = s.rateLimitHook.OnUserPackageRemoved(ctx, up.CredentialEmail, uniqueServerIDs(targets))
+		}
+		return nil
+	}
 	up, err := s.store.GetUserPackage(ctx, id)
 	if err != nil {
 		return err
@@ -865,6 +988,121 @@ func (s *Service) DeleteUserPackage(ctx context.Context, id int64) error {
 		_ = s.rateLimitHook.OnUserPackageRemoved(ctx, up.CredentialEmail, uniqueServerIDs(targets))
 	}
 	return s.store.DeleteUserPackage(ctx, id)
+}
+
+func (s *Service) dispatchAndRecordRevocations(ctx context.Context, email string, targets []InboundTarget, tasks []CredentialRevocationTask, now time.Time) error {
+	if s.pusher == nil || len(targets) == 0 {
+		return nil
+	}
+	type taskOutcomeStore interface {
+		UpdateRevocationTaskOutcome(ctx context.Context, id int64, status string, requiredVersion int64, lastError string, now time.Time) error
+	}
+	tos, hasTaskStore := s.store.(taskOutcomeStore)
+	if cp, ok := s.pusher.(ConfirmedAgentPusher); ok {
+		outcomes, err := cp.RemoveUserFromServersConfirmed(ctx, email, targets)
+		firstErr := err
+		for _, task := range tasks {
+			oc, hasOC := outcomes[task.ServerID]
+			switch {
+			case hasOC && oc.Applied && oc.Err == nil:
+				if hasTaskStore {
+					_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationApplied, oc.Version, "", now)
+				}
+			case hasOC && oc.Queued:
+				msg := ""
+				if oc.Err != nil {
+					msg = oc.Err.Error()
+					if firstErr == nil {
+						firstErr = oc.Err
+					}
+				} else if firstErr == nil {
+					firstErr = fmt.Errorf("billing: revocation queued on server %d", task.ServerID)
+				}
+				if hasTaskStore {
+					_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationDispatched, oc.Version, msg, now)
+				}
+			default:
+				msg := ""
+				if hasOC && oc.Err != nil {
+					msg = oc.Err.Error()
+					if firstErr == nil {
+						firstErr = oc.Err
+					}
+				} else if err != nil {
+					msg = err.Error()
+				} else if firstErr == nil {
+					firstErr = fmt.Errorf("billing: revocation unconfirmed on server %d", task.ServerID)
+					msg = firstErr.Error()
+				}
+				if hasTaskStore {
+					_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationFailed, oc.Version, msg, now)
+				}
+			}
+		}
+		return firstErr
+	}
+	err := s.pusher.RemoveUserFromServers(ctx, email, targets)
+	if hasTaskStore {
+		for _, task := range tasks {
+			if err == nil {
+				_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationApplied, task.RequiredVersion, "", now)
+			} else {
+				_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationFailed, task.RequiredVersion, err.Error(), now)
+			}
+		}
+	}
+	return err
+}
+
+// ReplayPendingRevocations replays durable pending/dispatched/failed credential revocation
+// tombstones (for serverID > 0, or all servers when serverID == 0). Tombstones transition
+// to "applied" strictly after the target server confirms business ACK (P0-07).
+func (s *Service) ReplayPendingRevocations(ctx context.Context, serverID int64) error {
+	if s.pusher == nil {
+		return nil
+	}
+	type revokeListStore interface {
+		ListPendingRevocations(ctx context.Context, serverID int64) ([]CredentialRevocationTask, error)
+	}
+	rls, ok := s.store.(revokeListStore)
+	if !ok {
+		return nil
+	}
+	tasks, err := rls.ListPendingRevocations(ctx, serverID)
+	if err != nil || len(tasks) == 0 {
+		return err
+	}
+	type groupKey struct {
+		serverID int64
+		email    string
+	}
+	order := make([]groupKey, 0)
+	grouped := make(map[groupKey][]CredentialRevocationTask)
+	for _, t := range tasks {
+		k := groupKey{serverID: t.ServerID, email: t.CredentialEmail}
+		if _, exists := grouped[k]; !exists {
+			order = append(order, k)
+		}
+		grouped[k] = append(grouped[k], t)
+	}
+	now := s.now()
+	var firstErr error
+	for _, k := range order {
+		gTasks := grouped[k]
+		targets := make([]InboundTarget, 0, len(gTasks))
+		for _, t := range gTasks {
+			targets = append(targets, InboundTarget{
+				ServerID:   t.ServerID,
+				InboundID:  t.InboundID,
+				InboundTag: t.InboundTag,
+				Protocol:   t.Protocol,
+			})
+		}
+		if derr := s.dispatchAndRecordRevocations(ctx, k.email, targets, gTasks, now); derr != nil && firstErr == nil {
+			firstErr = derr
+		}
+	}
+	return firstErr
 }
 
 // GetUserPackageForwardPolicy returns the package's forward multiplier and whether landing hops are billed.
@@ -904,6 +1142,10 @@ func (s *Service) DeductForwardUsage(ctx context.Context, userPackageID, upBytes
 	s.enforceMu.Unlock()
 
 	if act != nil {
+		// P0-08: Strict 3-way outcome distinction: DB transition error must NOT report exhausted.
+		if !act.Transitioned && act.Error != "" {
+			return false, false, false, "", errors.New(act.Error)
+		}
 		switch act.Action {
 		case "degraded":
 			fbPkg, fbErr := s.store.GetPackage(ctx, act.ToPackageID)
@@ -917,6 +1159,8 @@ func (s *Service) DeductForwardUsage(ctx context.Context, userPackageID, upBytes
 			return false, true, false, "package_expired", nil
 		}
 	}
+	// If enforcement did not trigger a transition (e.g. concurrent top-up cleared the trigger),
+	// return clean non-exhausted state rather than trusting a stale snapshot.
 	switch updated.Status {
 	case StatusExpired:
 		return false, true, false, "package_expired", nil
@@ -1247,12 +1491,20 @@ func (s *Service) ScanAndEnforce(ctx context.Context) (*EnforceReport, error) {
 			tallyEnforceAction(report, *act)
 		}
 	}
+	// P0-07: Replay any durable pending revocation tombstones for offline/reconnected servers.
+	_ = s.ReplayPendingRevocations(ctx, 0)
 	return report, nil
 }
 
 func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time, pkgCache map[int64]Package) *EnforceAction {
 	// Retry credential removal if a previous revoke/disable attempt failed or was queued offline.
 	if (up.Status == StatusExpired || up.Status == StatusExhausted || up.Status == StatusDisabled) && !up.CredentialsSynced {
+		// P0-01: Never perform synchronous retry RPCs while an outer SQLite tx is open;
+		// ScanAndEnforce retries pending revocations outside transactions, and any transition
+		// performed earlier in this same tx already registered a post-commit revocation hook.
+		if storage.TxFromContext(ctx) != nil {
+			return nil
+		}
 		targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 		if err != nil {
 			return &EnforceAction{
@@ -1305,6 +1557,10 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 	if reason == "" {
 		// Converge previously failed/queued credential upserts for active/degraded packages.
 		if !up.CredentialsSynced {
+			// P0-01: Never perform synchronous retry RPCs while an outer SQLite tx is open.
+			if storage.TxFromContext(ctx) != nil {
+				return nil
+			}
 			targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 			if err != nil {
 				return &EnforceAction{
@@ -1349,7 +1605,7 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			if dErr != nil {
 				return &EnforceAction{
 					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
-					Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Error: dErr.Error(),
+					Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Transitioned: false, Error: dErr.Error(),
 				}
 			}
 			if !transitioned {
@@ -1357,31 +1613,63 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			}
 			newTargets, _ := s.store.GetInboundTargets(ctx, fbPkg.ID)
 			removeDiff := diffTargets(oldTargets, newTargets)
-			var pushErr error
-			allApplied := true
-			if len(removeDiff) > 0 {
-				var ok bool
-				ok, pushErr = s.syncRemoveCredentialsDetailed(ctx, degraded.ID, degraded.CredentialEmail, removeDiff, removeDiff)
-				if !ok {
-					allApplied = false
+			// Capture any durable tombstones persisted by DegradeUserPackage for removeDiff.
+			var degradeTasks []CredentialRevocationTask
+			if rls, ok := s.store.(interface {
+				ListPendingRevocations(context.Context, int64) ([]CredentialRevocationTask, error)
+			}); ok && len(removeDiff) > 0 {
+				if allPending, err := rls.ListPendingRevocations(ctx, 0); err == nil {
+					for _, t := range allPending {
+						if t.UserPackageID == degraded.ID && t.CredentialEmail == degraded.CredentialEmail {
+							degradeTasks = append(degradeTasks, t)
+						}
+					}
 				}
 			}
-			if len(newTargets) > 0 {
-				ok, err := s.syncUpsertTargetsDetailed(ctx, degraded, newTargets, newTargets)
-				if !ok {
-					allApplied = false
-				}
-				if err != nil && pushErr == nil {
+			runSideEffects := func(sideCtx context.Context) string {
+				var pushErr error
+				allApplied := true
+				if len(removeDiff) > 0 {
+					ok, err := s.syncRemoveCredentialsDetailed(sideCtx, degraded.ID, degraded.CredentialEmail, removeDiff, removeDiff)
+					if !ok {
+						allApplied = false
+					}
 					pushErr = err
+					if len(degradeTasks) > 0 {
+						s.updateDegradeTaskOutcomes(sideCtx, degraded.ID, degraded.CredentialEmail, degradeTasks, err, ok, now)
+					}
 				}
+				if len(newTargets) > 0 {
+					ok, err := s.syncUpsertTargetsDetailed(sideCtx, degraded, newTargets, newTargets)
+					if !ok {
+						allApplied = false
+					}
+					if err != nil && pushErr == nil {
+						pushErr = err
+					}
+				}
+				if allApplied && pushErr == nil {
+					_ = s.store.SetUserPackageCredentialsSynced(sideCtx, degraded.ID, true)
+				}
+				if s.rateLimitHook != nil {
+					_ = s.rateLimitHook.OnUserPackageChanged(sideCtx, degraded.ID)
+				}
+				if pushErr != nil {
+					return pushErr.Error()
+				}
+				return ""
 			}
-			if allApplied && pushErr == nil {
-				_ = s.store.SetUserPackageCredentialsSynced(ctx, degraded.ID, true)
+			var pushErrMsg string
+			// P0-01: Never perform synchronous network RPC pushes while an outer SQLite tx is open.
+			if storage.TxFromContext(ctx) != nil {
+				postCtx := storage.WithoutTx(ctx)
+				if !storage.OnTxCommit(ctx, func() { _ = runSideEffects(postCtx) }) {
+					pushErrMsg = runSideEffects(postCtx)
+				}
+			} else {
+				pushErrMsg = runSideEffects(ctx)
 			}
-			if s.rateLimitHook != nil {
-				_ = s.rateLimitHook.OnUserPackageChanged(ctx, degraded.ID)
-			}
-			act := &EnforceAction{
+			return &EnforceAction{
 				UserPackageID:   degraded.ID,
 				Username:        degraded.Username,
 				CredentialEmail: degraded.CredentialEmail,
@@ -1390,44 +1678,123 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 				ToPackageID:     fbPkg.ID,
 				RemovedCount:    len(removeDiff),
 				UpsertedCount:   len(newTargets),
+				Transitioned:    true,
+				PushError:       pushErrMsg,
+				Error:           pushErrMsg,
 			}
-			if pushErr != nil {
-				act.Error = pushErr.Error()
-			}
-			return act
 		}
 	}
 
-	// Hard revoke: atomically mark expired/exhausted and remove user credentials from all associated servers.
+	// Hard revoke: atomically mark expired/exhausted (CAS-guarded in SQL) and remove user credentials from all associated servers.
 	transitioned, err := s.store.TransitionStatus(ctx, up.ID, []string{StatusActive, StatusDegraded}, reason, false, now)
 	if err != nil {
 		return &EnforceAction{
 			UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
-			Action: reason, Error: err.Error(),
+			Action: reason, Transitioned: false, Error: err.Error(),
 		}
 	}
 	if !transitioned {
 		return nil
 	}
-	allApplied, pushErr := s.syncRemoveCredentialsDetailed(ctx, up.ID, up.CredentialEmail, oldTargets, oldTargets)
-	if allApplied && pushErr == nil {
-		_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
+	// Persist durable pending revocation tombstones inside the active transaction as well (P0-07).
+	var revokeTasks []CredentialRevocationTask
+	if enq, ok := s.store.(interface {
+		EnqueueRevocationTasks(context.Context, []CredentialRevocationTask, time.Time) ([]CredentialRevocationTask, error)
+	}); ok && len(oldTargets) > 0 {
+		toEnqueue := make([]CredentialRevocationTask, 0, len(oldTargets))
+		for _, t := range oldTargets {
+			toEnqueue = append(toEnqueue, CredentialRevocationTask{
+				UserPackageID:   up.ID,
+				Username:        up.Username,
+				ServerID:        t.ServerID,
+				InboundID:       t.InboundID,
+				InboundTag:      t.InboundTag,
+				Protocol:        t.Protocol,
+				CredentialEmail: up.CredentialEmail,
+				Status:          RevocationPending,
+			})
+		}
+		revokeTasks, _ = enq.EnqueueRevocationTasks(ctx, toEnqueue, now)
 	}
-	if s.rateLimitHook != nil {
-		_ = s.rateLimitHook.OnUserPackageRemoved(ctx, up.CredentialEmail, uniqueServerIDs(oldTargets))
+	runRevokeEffects := func(sideCtx context.Context) string {
+		allApplied, pushErr := s.syncRemoveCredentialsDetailed(sideCtx, up.ID, up.CredentialEmail, oldTargets, oldTargets)
+		if len(revokeTasks) > 0 {
+			s.updateDegradeTaskOutcomes(sideCtx, up.ID, up.CredentialEmail, revokeTasks, pushErr, allApplied, now)
+		}
+		if allApplied && pushErr == nil {
+			_ = s.store.SetUserPackageCredentialsSynced(sideCtx, up.ID, true)
+		}
+		if s.rateLimitHook != nil {
+			_ = s.rateLimitHook.OnUserPackageRemoved(sideCtx, up.CredentialEmail, uniqueServerIDs(oldTargets))
+		}
+		if pushErr != nil {
+			return pushErr.Error()
+		}
+		return ""
 	}
-	act := &EnforceAction{
+	var pushErrMsg string
+	if storage.TxFromContext(ctx) != nil {
+		postCtx := storage.WithoutTx(ctx)
+		if !storage.OnTxCommit(ctx, func() { _ = runRevokeEffects(postCtx) }) {
+			pushErrMsg = runRevokeEffects(postCtx)
+		}
+	} else {
+		pushErrMsg = runRevokeEffects(ctx)
+	}
+	return &EnforceAction{
 		UserPackageID:   up.ID,
 		Username:        up.Username,
 		CredentialEmail: up.CredentialEmail,
 		Action:          reason,
 		FromPackageID:   pkg.ID,
 		RemovedCount:    len(oldTargets),
+		Transitioned:    true,
+		PushError:       pushErrMsg,
+		Error:           pushErrMsg,
 	}
-	if pushErr != nil {
-		act.Error = pushErr.Error()
+}
+
+func (s *Service) updateDegradeTaskOutcomes(ctx context.Context, upID int64, _ string, tasks []CredentialRevocationTask, pushErr error, allApplied bool, now time.Time) {
+	tos, hasTaskStore := s.store.(interface {
+		UpdateRevocationTaskOutcome(context.Context, int64, string, int64, string, time.Time) error
+	})
+	if !hasTaskStore {
+		return
 	}
-	return act
+	syncBySrv := make(map[int64]UserPackageServerSync)
+	if ls, ok := s.store.(interface {
+		ListUserPackageServerSyncs(context.Context, int64) ([]UserPackageServerSync, error)
+	}); ok {
+		if rows, err := ls.ListUserPackageServerSyncs(ctx, upID); err == nil {
+			for _, r := range rows {
+				if r.Action == "remove" {
+					syncBySrv[r.ServerID] = r
+				}
+			}
+		}
+	}
+	for _, task := range tasks {
+		if sr, ok := syncBySrv[task.ServerID]; ok {
+			switch sr.State {
+			case SyncStateApplied:
+				_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationApplied, sr.RequiredVersion, "", now)
+			case SyncStateDispatched:
+				_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationDispatched, sr.RequiredVersion, sr.LastError, now)
+			default:
+				_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationFailed, sr.RequiredVersion, sr.LastError, now)
+			}
+			continue
+		}
+		if allApplied && pushErr == nil {
+			_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationApplied, task.RequiredVersion, "", now)
+		} else {
+			msg := ""
+			if pushErr != nil {
+				msg = pushErr.Error()
+			}
+			_ = tos.UpdateRevocationTaskOutcome(ctx, task.ID, RevocationFailed, task.RequiredVersion, msg, now)
+		}
+	}
 }
 
 func tallyEnforceAction(r *EnforceReport, a EnforceAction) {

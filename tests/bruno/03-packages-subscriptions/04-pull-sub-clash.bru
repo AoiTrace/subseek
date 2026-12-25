@@ -20,7 +20,13 @@ headers {
 }
 
 tests {
-  test("C-01/C-02: Clash subscription has userinfo header, alice UUID, and SS2022 composite password", function() {
+  test("C-01/C-02/P1-07: Clash subscription has userinfo header, alice UUID, and valid 16B:16B SS2022 password", function() {
+    function b64ByteLen(s) {
+      if (typeof s !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(s) || s.length % 4 !== 0) return -1;
+      const pad = s.endsWith("==") ? 2 : (s.endsWith("=") ? 1 : 0);
+      return (s.length / 4) * 3 - pad;
+    }
+
     expect(res.status).to.equal(200);
     const ui = String(res.headers["subscription-userinfo"] || "");
     expect(ui).to.include("upload=");
@@ -29,7 +35,13 @@ tests {
     expect(ui).to.include("expire=");
     const body = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
     expect(body).to.include(bru.getVar("aliceCredUUID"));
-    const ssServerKey = bru.getVar("ssServerKey");
-    expect(body).to.include(ssServerKey + ":");
+
+    const ssServerKey = String(bru.getVar("ssServerKey"));
+    expect(b64ByteLen(ssServerKey)).to.equal(16);
+    const escapedKey = ssServerKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = body.match(new RegExp(escapedKey + ":([A-Za-z0-9+/=]+)"));
+    expect(m).to.not.equal(null);
+    expect(b64ByteLen(m[1])).to.equal(16);
+    bru.setVar("ssDerivedUserKey", m[1]);
   });
 }

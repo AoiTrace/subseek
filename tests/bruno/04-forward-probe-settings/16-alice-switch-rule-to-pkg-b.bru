@@ -1,0 +1,33 @@
+meta {
+  name: 16 Alice Switch Rule To Pkg B
+  type: http
+  seq: 16
+}
+
+put {
+  url: {{baseUrl}}/api/user/forward/rules/{{aliceRuleId}}
+  body: json
+  auth: inherit
+}
+
+headers {
+  MM-Authorization: {{aliceToken}}
+}
+
+body:json {
+  {
+    "user_package_id": {{aliceUserPkgBId}},
+    "chain_id": "{{allowedChainId}}",
+    "target_host": "1.1.1.1",
+    "target_port": 8080,
+    "protocol": "tcp",
+    "remark": "bruno switched to pkg B"
+  }
+}
+
+tests {
+  test("P0-02: PUT forward rule switches user_package_id to package B", function() {
+    expect(res.status).to.equal(200);
+    expect(Number(res.body.user_package_id)).to.equal(Number(bru.getVar("aliceUserPkgBId")));
+  });
+}
