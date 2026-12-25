@@ -54,6 +54,7 @@ const (
 	MsgRealityProbe         = "reality.probe"
 	MsgRealityProbeResp     = "reality.probe_result"
 	MsgNginxDeploy          = "nginx.deploy"
+	MsgNginxDeployResult    = "nginx.deploy_result"
 	MsgForwardSync          = "forward.sync"
 	MsgForwardSyncResult    = "forward.sync_result"
 	MsgForwardStatus        = "forward.status"
@@ -166,6 +167,7 @@ type ServerRecord struct {
 
 // RegisterPayload is sent by an agent during handshake.
 type RegisterPayload struct {
+	BootID        string   `json:"boot_id,omitempty"`
 	AgentVersion  string   `json:"agent_version"`
 	Role          string   `json:"role"`
 	XrayMode      string   `json:"xray_mode"`
@@ -196,6 +198,9 @@ type RegisterAckPayload struct {
 
 // HeartbeatPayload carries periodic system metrics from an agent.
 type HeartbeatPayload struct {
+	BootID        string  `json:"boot_id,omitempty"`
+	AgentVersion  string  `json:"agent_version,omitempty"`
+	XrayVersion   string  `json:"xray_version,omitempty"`
 	UptimeSec     int64   `json:"uptime_sec"`
 	CPUPct        float64 `json:"cpu_pct"`
 	MemUsed       uint64  `json:"mem_used"`
@@ -264,6 +269,7 @@ type NICDelta struct {
 // ForwardTrafficDelta holds per-rule incremental forwarding metrics matching subseek-agent.
 type ForwardTrafficDelta struct {
 	RuleID        string   `json:"rule_id"`
+	Revision      int64    `json:"revision,omitempty"`
 	ChainID       string   `json:"chain_id,omitempty"`
 	HopIndex      int      `json:"hop_index,omitempty"`
 	UserPackageID int64    `json:"user_package_id,omitempty"`
@@ -327,6 +333,7 @@ type ConfigDelta struct {
 // ConfigSyncPayload pushes full or incremental Xray config.
 type ConfigSyncPayload struct {
 	Mode        string          `json:"mode"` // "full" or "delta"
+	OpID        string          `json:"op_id,omitempty"`
 	Version     int64           `json:"version"`
 	BaseVersion int64           `json:"base_version,omitempty"`
 	ConfigHash  string          `json:"config_hash,omitempty"`
@@ -337,6 +344,8 @@ type ConfigSyncPayload struct {
 // ConfigSyncResultPayload reports the agent's business ACK for xray.config.sync.
 type ConfigSyncResultPayload struct {
 	OK           bool   `json:"ok"`
+	OpID         string `json:"op_id,omitempty"`
+	ReplyTo      string `json:"reply_to,omitempty"`
 	Version      int64  `json:"version"`
 	Applied      int    `json:"applied"`
 	NeedFullSync bool   `json:"need_full_sync,omitempty"`
@@ -449,6 +458,15 @@ type NginxDeployPayload struct {
 	Reload        bool   `json:"reload"`
 }
 
+// NginxDeployResultPayload reports the outcome of nginx.deploy from an agent.
+type NginxDeployResultPayload struct {
+	OK         bool   `json:"ok"`
+	SiteID     string `json:"site_id,omitempty"`
+	RolledBack bool   `json:"rolled_back,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
 // ForwardRule represents a single port-forwarding rule synced to an agent.
 type ForwardRule struct {
 	ID            string `json:"id"`
@@ -522,14 +540,23 @@ type OnlineUserSnapshot struct {
 
 // ServerSnapshot holds live in-memory telemetry for a server.
 type ServerSnapshot struct {
-	ServerID      int64                         `json:"server_id"`
-	Status        string                        `json:"status"`
-	CommMode      string                        `json:"comm_mode"`
-	Role          string                        `json:"role"`
-	XrayMode      string                        `json:"xray_mode"`
-	Connected     bool                          `json:"connected"`
-	LastSeenAt    time.Time                     `json:"last_seen_at"`
-	Metrics       HeartbeatPayload              `json:"metrics"`
-	OnlineUsers   map[string]OnlineUserSnapshot `json:"online_users"`
-	ForwardStatus *ForwardStatusPayload         `json:"forward_status,omitempty"`
+	ServerID             int64                         `json:"server_id"`
+	Status               string                        `json:"status"`
+	CommMode             string                        `json:"comm_mode"`
+	Role                 string                        `json:"role"`
+	XrayMode             string                        `json:"xray_mode"`
+	Connected            bool                          `json:"connected"`
+	LastSeenAt           time.Time                     `json:"last_seen_at"`
+	Metrics              HeartbeatPayload              `json:"metrics"`
+	OnlineUsers          map[string]OnlineUserSnapshot `json:"online_users"`
+	ForwardStatus        *ForwardStatusPayload         `json:"forward_status,omitempty"`
+	LastObservedBootID   string                        `json:"-"`
+	RegCallbackBootID    string                        `json:"-"`
+	RegCallbackFired     bool                          `json:"-"`
+	DrainedBootID        string                        `json:"-"`
+	DrainBootstrapped    bool                          `json:"-"`
+	PendingColdBootDrain bool                          `json:"-"`
+	LastPullClientVer    int64                         `json:"-"`
+	HasHeartbeat         bool                          `json:"-"`
+	HasPullXrayStatus    bool                          `json:"-"`
 }

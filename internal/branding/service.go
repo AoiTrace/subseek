@@ -378,13 +378,14 @@ func (s *Service) StartAutoSyncIfNeeded(parent context.Context) error {
 		s.syncMu.Unlock()
 		return nil
 	}
-	cfg, err := s.GetConfig(parent)
+	qCtx := context.WithoutCancel(parent)
+	cfg, err := s.GetConfig(qCtx)
 	if err != nil {
 		s.syncMu.Unlock()
 		return err
 	}
 	var remoteCount int
-	if err := s.db.QueryRowContext(parent, `SELECT COUNT(1) FROM branding_css_profiles WHERE enabled = 1 AND source_type = 'remote_url'`).Scan(&remoteCount); err != nil {
+	if err := s.db.QueryRowContext(qCtx, `SELECT COUNT(1) FROM branding_css_profiles WHERE enabled = 1 AND source_type = 'remote_url'`).Scan(&remoteCount); err != nil {
 		s.syncMu.Unlock()
 		return err
 	}

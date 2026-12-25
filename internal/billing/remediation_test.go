@@ -46,7 +46,11 @@ func TestRemediationP006FullSyncDoesNotAckNewerVersion(t *testing.T) {
 	}
 
 	// T3: full sync v20 ACK arrives -> MUST ack v20, MUST leave v21 pending!
-	if err := svc.AcknowledgeServerConfigVersion(ctx, 1, 20, true); err != nil {
+	snapSeq, err := store.CurrentSyncSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AcknowledgeFullConfigSnapshot(ctx, 1, 20, 20, "hash-20", "hash-20", snapSeq); err != nil {
 		t.Fatal(err)
 	}
 

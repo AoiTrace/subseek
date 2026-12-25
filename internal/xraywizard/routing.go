@@ -16,10 +16,20 @@ import (
 )
 
 var (
-	ErrInboundNotFound      = errors.New("xray inbound not found")
-	ErrLoadBalancerNotFound = errors.New("load balancer not found")
-	ErrUserExitNotFound     = errors.New("user exit not found")
+	ErrInboundNotFound         = errors.New("xray inbound not found")
+	ErrInboundTagConflict      = errors.New("xray inbound tag already exists on this server")
+	ErrLoadBalancerNotFound    = errors.New("load balancer not found")
+	ErrLoadBalancerTagConflict = errors.New("load balancer tag already exists")
+	ErrUserExitNotFound        = errors.New("user exit not found")
 )
+
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint failed: unique")
+}
 
 // LoadBalancerRecord maps to the load_balancers table.
 type LoadBalancerRecord struct {
@@ -216,6 +226,9 @@ func (s *SQLInboundStore) CreateInbound(ctx context.Context, rec *InboundRecord)
 		rec.TrafficMultiplier, rec.RateLimitMbps, boolInt(rec.IsClaimed), boolInt(rec.Enabled), rec.Version, now, now,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrInboundTagConflict, rec.Tag)
+		}
 		return err
 	}
 	rec.ID, _ = res.LastInsertId()
@@ -238,6 +251,9 @@ func (s *SQLInboundStore) UpdateInbound(ctx context.Context, rec *InboundRecord)
 		rec.TrafficMultiplier, rec.RateLimitMbps, boolInt(rec.Enabled), now, rec.ID,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrInboundTagConflict, rec.Tag)
+		}
 		return err
 	}
 	n, _ := res.RowsAffected()
@@ -315,6 +331,9 @@ func (s *SQLInboundStore) CreateLoadBalancer(ctx context.Context, lb *LoadBalanc
 		lb.Tag, lb.Name, lb.Strategy, string(selJSON), lb.FallbackTag, lb.ProbeURL, lb.ProbeInterval, boolInt(lb.Enabled), now, now,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrLoadBalancerTagConflict, lb.Tag)
+		}
 		return err
 	}
 	lb.ID, _ = res.LastInsertId()
@@ -331,6 +350,9 @@ func (s *SQLInboundStore) UpdateLoadBalancer(ctx context.Context, lb *LoadBalanc
 		lb.Tag, lb.Name, lb.Strategy, string(selJSON), lb.FallbackTag, lb.ProbeURL, lb.ProbeInterval, boolInt(lb.Enabled), now, lb.ID,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrLoadBalancerTagConflict, lb.Tag)
+		}
 		return err
 	}
 	n, _ := res.RowsAffected()

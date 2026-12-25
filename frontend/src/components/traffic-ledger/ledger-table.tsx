@@ -31,6 +31,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { formatHopChainIdentity } from './hop-chain-identity.ts'
 
 interface LedgerTableProps {
   isAdmin: boolean
@@ -275,7 +276,7 @@ export function LedgerTable({
                 {dimension === 'forward' && <TableHead>转发规则链 ID</TableHead>}
                 {dimension === 'hop_chain' && (
                   <>
-                    <TableHead>用户 / IP</TableHead>
+                    <TableHead>用户 / 套餐实例</TableHead>
                     <TableHead>逐跳服务器对账</TableHead>
                   </>
                 )}
@@ -324,6 +325,8 @@ export function LedgerTable({
                     supportsWeighted && !weighted
                       ? (row.raw_total_bytes ?? displayUp + displayDown)
                       : row.billed_bytes
+                  const hopIdentity =
+                    dimension === 'hop_chain' ? formatHopChainIdentity(row) : null
                   return (
                     <TableRow key={`${row.ledger_date ?? row.bucket ?? ''}-${idx}`}>
                       <TableCell className='whitespace-nowrap font-mono text-xs'>
@@ -391,10 +394,13 @@ export function LedgerTable({
                           {row.forward_chain_id || 'direct'}
                         </TableCell>
                       )}
-                      {dimension === 'hop_chain' && (
+                      {dimension === 'hop_chain' && hopIdentity && (
                         <>
                           <TableCell className='text-xs'>
-                            {row.username || '—'} ({row.client_ip || '—'})
+                            <div className='font-medium'>{hopIdentity.username}</div>
+                            <span className='text-muted-foreground text-xs'>
+                              {hopIdentity.packageLabel}
+                            </span>
                           </TableCell>
                           <TableCell className='font-mono text-xs'>
                             Hop #{row.hop_index ?? 0} →{' '}

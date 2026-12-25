@@ -876,7 +876,15 @@ func ruleToAgentRule(r RuleRecord) AgentForwardRule {
 		StickyTTLSec:        r.StickyTTLSec,
 		TunnelID:            r.TunnelID,
 		Enabled:             r.Enabled,
+		Revision:            maxInt64(r.Revision, 1),
 	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func generateTunnelToken() (raw, hash, prefix string, err error) {

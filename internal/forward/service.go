@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AoiTrace/subseek/internal/agenthub"
 	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/google/uuid"
 )
@@ -53,11 +54,18 @@ type Service struct {
 
 	versionCounter atomic.Int64
 	userRuleMu     sync.Mutex
+	flushMu        sync.Mutex
+	closeMu        sync.Mutex
+	closed         bool
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	bgWG           sync.WaitGroup
 
 	statusMu          sync.RWMutex
 	activeEngines     map[int64]string                    // serverID -> nftables|iptables|relay
 	lastForwardStatus map[int64]AgentForwardStatusPayload // serverID -> latest forward.status payload
 	hadTunnels        map[int64]bool                      // serverID -> whether last tunnel.sync pushed >= 1 active tunnel
+	hydratedDirtyAt   map[int64]string                    // serverID -> dirty_forward_servers.updated_at served to HTTP/Pull
 }
 
 // NewService constructs a forward orchestration Service with zero background goroutines.
@@ -70,6 +78,7 @@ func NewService(deps Deps) (*Service, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	store.nowFn = nowFn
 	resolver := deps.Resolver
 	if resolver == nil {
 		resolver = stdDNSResolver{}
@@ -96,6 +105,7 @@ func NewService(deps Deps) (*Service, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Service{
 		store:             store,
 		enc:               deps.Encryptor,
@@ -112,9 +122,12 @@ func NewService(deps Deps) (*Service, error) {
 			Resolver:            resolver,
 		},
 		nowFn:             nowFn,
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 		activeEngines:     make(map[int64]string),
 		lastForwardStatus: make(map[int64]AgentForwardStatusPayload),
 		hadTunnels:        make(map[int64]bool),
+		hydratedDirtyAt:   make(map[int64]string),
 	}
 	s.versionCounter.Store(nowFn().UnixMilli())
 	return s, nil
@@ -142,9 +155,7 @@ func (s *Service) ResolveInboundEntry(ctx context.Context, inboundID int64, serv
 	return s.store.ResolveInboundEntry(ctx, inboundID, serverHost, port)
 }
 
-// HandleForwardStatus records the active forwarding engine and per-rule runtime status
-// (including degraded rollback failures) reported by an agent via forward.status.
-func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
+func (s *Service) recordForwardStatus(serverID int64, status AgentForwardStatusPayload) {
 	if serverID <= 0 {
 		return
 	}
@@ -165,6 +176,25 @@ func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusP
 	}
 	s.lastForwardStatus[serverID] = copied
 	s.statusMu.Unlock()
+}
+
+// HandleForwardStatus records the active forwarding engine and per-rule runtime status
+// (including degraded rollback failures) reported by an agent via forward.status or forward.sync_result.
+// When status.OK confirms a previously hydrated HTTP/Pull snapshot, it clears dirty_forward_servers via CAS.
+func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
+	s.recordForwardStatus(serverID, status)
+	if serverID <= 0 || !status.OK || s.store == nil {
+		return
+	}
+	s.statusMu.Lock()
+	snapAt, ok := s.hydratedDirtyAt[serverID]
+	if ok {
+		delete(s.hydratedDirtyAt, serverID)
+	}
+	s.statusMu.Unlock()
+	if ok && snapAt != "" {
+		_ = s.store.clearDirtyServerIfUnchanged(context.Background(), serverID, snapAt)
+	}
 }
 
 // GetServerForwardStatus returns the latest forward.status snapshot reported by serverID.
@@ -465,6 +495,9 @@ func (s *Service) UpdateChain(ctx context.Context, chainID string, req ChainUpse
 		}
 		sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
 		_ = s.syncServersAndRecordStatus(ctx, &chain, serverIDs, tunnelServerSet, chain.ConfigVersion)
+	} else if s.dispatcher != nil && (!chain.Enabled || !chain.AllowUserSelfForward) {
+		// R3-07: Immediately tear down user self-forward listeners when chain self-forward is revoked.
+		_ = s.FlushDirtyServers(ctx)
 	}
 	out, err := s.GetChain(ctx, chain.ID)
 	return out, report, err
@@ -478,10 +511,8 @@ func (s *Service) DeleteChain(ctx context.Context, chainID string) error {
 	if err != nil {
 		return err
 	}
-	if s.dispatcher != nil {
-		for _, sid := range affected {
-			_ = s.syncServer(ctx, sid, tunnelServerSet[sid])
-		}
+	if s.dispatcher != nil && len(affected) > 0 {
+		_ = s.flushDirtyServerIDs(ctx, affected, tunnelServerSet)
 	}
 	return nil
 }
@@ -667,7 +698,7 @@ func (s *Service) syncServerWithResult(ctx context.Context, serverID int64, forc
 	if len(rawResp) > 0 {
 		var st AgentForwardStatusPayload
 		if json.Unmarshal(rawResp, &st) == nil {
-			s.HandleForwardStatus(serverID, st)
+			s.recordForwardStatus(serverID, st)
 			fwdStatus = &st
 		}
 	}
@@ -702,6 +733,12 @@ func (s *Service) syncServersAndRecordStatus(
 	var statusErrMsg string
 	anyDegraded := false
 	anyFailed := false
+	dirtyBefore := make(map[int64]string)
+	if entries, derr := s.store.listDirtyServerEntries(storage.WithoutTx(ctx)); derr == nil {
+		for _, e := range entries {
+			dirtyBefore[e.ServerID] = e.UpdatedAt
+		}
+	}
 	for _, sid := range serverIDs {
 		st, err := s.syncServerWithResult(ctx, sid, tunnelServerSet[sid])
 		if err != nil {
@@ -711,6 +748,11 @@ func (s *Service) syncServersAndRecordStatus(
 			continue
 		}
 		if st != nil {
+			if st.OK {
+				if snapAt := dirtyBefore[sid]; snapAt != "" {
+					_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), sid, snapAt)
+				}
+			}
 			hasDegradedRule := false
 			for _, rs := range st.Rules {
 				if strings.EqualFold(strings.TrimSpace(rs.State), StatusDegraded) {
@@ -1105,7 +1147,20 @@ func (a *billingServiceAdapter) ShouldBillLandingHop(ctx context.Context, userPa
 }
 
 func (a *billingServiceAdapter) DeductForwardTraffic(ctx context.Context, req ForwardBillingDeduction) (ForwardBillingResult, error) {
-	exhausted, expired, _, reason, err := a.svc.DeductForwardUsage(ctx, req.UserPackageID, req.UpBytes, req.DownBytes, req.BilledBytes)
+	var (
+		exhausted, expired bool
+		reason             string
+		err                error
+	)
+	if req.ExpectedPackageID > 0 {
+		if cas, ok := a.svc.(PackageCASForwardBillingService); ok {
+			exhausted, expired, _, reason, err = cas.DeductForwardUsageForPackage(ctx, req.UserPackageID, req.ExpectedPackageID, req.UpBytes, req.DownBytes, req.BilledBytes)
+		} else {
+			exhausted, expired, _, reason, err = a.svc.DeductForwardUsage(ctx, req.UserPackageID, req.UpBytes, req.DownBytes, req.BilledBytes)
+		}
+	} else {
+		exhausted, expired, _, reason, err = a.svc.DeductForwardUsage(ctx, req.UserPackageID, req.UpBytes, req.DownBytes, req.BilledBytes)
+	}
 	if err != nil {
 		return ForwardBillingResult{}, err
 	}
@@ -1123,106 +1178,719 @@ func IsChainAuthorizedForPackage(pkg *UserForwardPackageQuota, chain *ChainRecor
 	if pkg == nil || !pkg.AllowSelfForward || chain == nil || !chain.Enabled || !chain.AllowUserSelfForward {
 		return false
 	}
-	if len(pkg.AllowedForwardChains) == 0 {
+	return isChainIDAllowed(chain.ID, pkg.AllowedForwardChains)
+}
+
+func isNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 		return true
 	}
-	for _, id := range pkg.AllowedForwardChains {
-		if strings.TrimSpace(id) == chain.ID {
-			return true
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "resource not found") || strings.Contains(lower, "not found")
+}
+
+func isTerminalDirtySyncErr(err error) bool {
+	return errors.Is(err, agenthub.ErrServerNotFound) ||
+		errors.Is(err, agenthub.ErrRoleForbidden) ||
+		errors.Is(err, ErrNotFound)
+}
+
+// FlushDirtyServers retries forward.sync / tunnel.sync for all servers persisted in dirty_forward_servers.
+// A dirty marker is cleared only after a live {ok:true} ACK (or terminal server/role error)
+// and only if the row was not concurrently updated.
+func (s *Service) FlushDirtyServers(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if s.dispatcher == nil {
+		return ErrDispatcherUnset
+	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	entries, err := s.store.listDirtyServerEntries(storage.WithoutTx(ctx))
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if e.ServerID <= 0 {
+			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+			continue
+		}
+		st, serr := s.syncServerWithResult(storage.WithoutTx(ctx), e.ServerID, false)
+		if serr != nil {
+			if isTerminalDirtySyncErr(serr) {
+				_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("server %d: %w", e.ServerID, serr))
+			continue
+		}
+		if st != nil && st.OK {
+			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
 		}
 	}
-	return false
+	return errors.Join(errs...)
+}
+
+// flushDirtyServerIDs flushes dirty markers only for targetIDs, clearing each marker via
+// timestamp CAS only after a live {ok:true} ACK (or terminal error) so offline/queued pushes
+// remain persisted in dirty_forward_servers until acknowledged.
+func (s *Service) flushDirtyServerIDs(ctx context.Context, targetIDs []int64, forceTunnel map[int64]bool) error {
+	if s == nil || len(targetIDs) == 0 {
+		return nil
+	}
+	if s.dispatcher == nil {
+		return ErrDispatcherUnset
+	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	want := make(map[int64]struct{}, len(targetIDs))
+	for _, sid := range targetIDs {
+		if sid > 0 {
+			want[sid] = struct{}{}
+		}
+	}
+	entries, err := s.store.listDirtyServerEntries(storage.WithoutTx(ctx))
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if _, ok := want[e.ServerID]; !ok {
+			continue
+		}
+		st, serr := s.syncServerWithResult(storage.WithoutTx(ctx), e.ServerID, forceTunnel[e.ServerID])
+		if serr != nil {
+			if isTerminalDirtySyncErr(serr) {
+				_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("server %d: %w", e.ServerID, serr))
+			continue
+		}
+		if st != nil && st.OK {
+			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// BootstrapServerSession re-pushes forward.sync / tunnel.sync on agent reconnect/cold-boot
+// whenever serverID has enabled rules, any tunnels, or a pending dirty_forward_servers marker.
+func (s *Service) BootstrapServerSession(ctx context.Context, serverID int64) error {
+	if s == nil || s.dispatcher == nil || serverID <= 0 {
+		return nil
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	needSync := s.getHadTunnels(serverID)
+	if !needSync {
+		if rules, err := s.store.ListEnabledRulesByServer(baseCtx, serverID); err == nil && len(rules) > 0 {
+			needSync = true
+		}
+	}
+	if !needSync {
+		if hasAny, err := s.store.HasAnyTunnelOnServer(baseCtx, serverID); err == nil && hasAny {
+			needSync = true
+		}
+	}
+	var dirtySnapAt string
+	if entries, err := s.store.listDirtyServerEntries(baseCtx); err == nil {
+		for _, e := range entries {
+			if e.ServerID == serverID {
+				dirtySnapAt = e.UpdatedAt
+				needSync = true
+				break
+			}
+		}
+	}
+	if !needSync {
+		return nil
+	}
+	st, err := s.syncServerWithResult(baseCtx, serverID, false)
+	if err == nil && st != nil && st.OK && dirtySnapAt != "" {
+		_ = s.store.clearDirtyServerIfUnchanged(baseCtx, serverID, dirtySnapAt)
+	}
+	return err
+}
+
+// HydrateDirtyServer enqueues forward.sync / tunnel.sync into the dispatcher for an HTTP/Pull
+// agent when serverID has a pending dirty_forward_servers marker, without clearing SQLite dirty.
+func (s *Service) HydrateDirtyServer(ctx context.Context, serverID int64) error {
+	return s.HydrateServerOutbox(ctx, serverID, false)
+}
+
+// HydrateServerOutbox enqueues forward.sync / tunnel.sync into the dispatcher for an HTTP/Pull
+// agent when serverID has a pending dirty_forward_servers marker or is undergoing a cold boot,
+// without clearing SQLite dirty until confirmed by forward.sync_result.
+func (s *Service) HydrateServerOutbox(ctx context.Context, serverID int64, coldBoot bool) error {
+	if s == nil || s.dispatcher == nil || serverID <= 0 {
+		return nil
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	entries, err := s.store.listDirtyServerEntries(baseCtx)
+	if err != nil {
+		return err
+	}
+	var snapAt string
+	for _, e := range entries {
+		if e.ServerID == serverID {
+			snapAt = e.UpdatedAt
+			break
+		}
+	}
+	isDirty := snapAt != ""
+	if !isDirty && !coldBoot {
+		return nil
+	}
+	fwdPayload, err := s.BuildServerForwardPayload(baseCtx, serverID)
+	if err != nil {
+		return err
+	}
+	tunPayload, err := s.BuildServerTunnelPayload(baseCtx, serverID)
+	if err != nil {
+		return err
+	}
+	hasAnyTunnel, _ := s.store.HasAnyTunnelOnServer(baseCtx, serverID)
+	hadTunnels := s.getHadTunnels(serverID)
+	hasRules := len(fwdPayload.Rules) > 0
+	hasActiveTunnels := len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0
+	needForward := isDirty || (coldBoot && (hasRules || hasActiveTunnels || hasAnyTunnel || hadTunnels))
+	needTunnel := (isDirty || coldBoot) && (hasActiveTunnels || hasAnyTunnel || hadTunnels)
+	if isDirty {
+		s.statusMu.Lock()
+		s.hydratedDirtyAt[serverID] = snapAt
+		s.statusMu.Unlock()
+	}
+	if needForward {
+		if _, err := s.dispatcher.DispatchCommand(baseCtx, serverID, MsgForwardSync, fwdPayload); err != nil {
+			return err
+		}
+	}
+	if needTunnel {
+		if _, err := s.dispatcher.DispatchCommand(baseCtx, serverID, MsgTunnelSync, tunPayload); err != nil {
+			return err
+		}
+		s.setHadTunnels(serverID, hasActiveTunnels)
+	}
+	return nil
+}
+
+func (s *Service) trySpawnBG(fn func(ctx context.Context)) bool {
+	if s == nil || fn == nil {
+		return false
+	}
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return false
+	}
+	s.bgWG.Add(1)
+	ctx := s.bgCtx
+	s.closeMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		fn(ctx)
+	}()
+	return true
+}
+
+// Close cancels and waits for all background dirty-flush goroutines to exit cleanly.
+func (s *Service) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.closeMu.Unlock()
+	s.bgWG.Wait()
+	return nil
+}
+
+func (s *Service) scheduleDirtyFlush(ctx context.Context, servers []int64) {
+	if len(servers) == 0 || s.dispatcher == nil {
+		return
+	}
+	runAsync := func() {
+		s.trySpawnBG(func(bgCtx context.Context) {
+			if bgCtx.Err() != nil {
+				return
+			}
+			flushCtx, cancel := context.WithTimeout(bgCtx, 30*time.Second)
+			defer cancel()
+			_ = s.FlushDirtyServers(flushCtx)
+		})
+	}
+	if storage.OnTxCommit(ctx, runAsync) {
+		return
+	}
+	if storage.TxFromContext(ctx) != nil {
+		// Ambient transaction without a commit hook collector: leave persisted in dirty_forward_servers.
+		return
+	}
+	runAsync()
+}
+
+// HandleUserPackageDeletedTx disables all enabled forward rules belonging to userPackageID inside
+// the caller's transaction, persists dirty server markers, and schedules an async FlushDirtyServers after commit.
+func (s *Service) HandleUserPackageDeletedTx(txCtx context.Context, userPackageID int64) ([]int64, int, error) {
+	if userPackageID <= 0 {
+		return nil, 0, nil
+	}
+	srvs, count, err := s.store.DisableRulesByUserPackage(txCtx, userPackageID, "package_deleted")
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(srvs) > 0 {
+		s.scheduleDirtyFlush(txCtx, srvs)
+	}
+	return srvs, count, nil
+}
+
+type packagePolicy struct {
+	enabled           bool
+	allowSelfForward  bool
+	allowedChains     []string
+	forwardMultiplier float64
+	billLandingNodes  bool
+	speedLimitMbps    float64
+}
+
+func (s *Service) readPackagePolicyTx(ctx context.Context, packageID int64) (packagePolicy, bool, error) {
+	if packageID <= 0 || !s.store.tableExists(ctx, "packages") {
+		return packagePolicy{}, false, nil
+	}
+	pkgCols := s.store.tableColumns(ctx, "packages")
+	enabledExpr := "1"
+	if pkgCols["enabled"] {
+		enabledExpr = "COALESCE(enabled, 1)"
+	}
+	allowExpr := "0"
+	if pkgCols["allow_self_forward"] {
+		allowExpr = "COALESCE(allow_self_forward, 0)"
+	}
+	allowedExpr := "'[]'"
+	if pkgCols["allowed_forward_chains_json"] {
+		allowedExpr = "COALESCE(allowed_forward_chains_json, '[]')"
+	}
+	multExpr := "1.0"
+	if pkgCols["forward_multiplier"] {
+		multExpr = "COALESCE(forward_multiplier, 1.0)"
+	}
+	billExpr := "0"
+	if pkgCols["bill_landing_nodes"] {
+		billExpr = "COALESCE(bill_landing_nodes, 0)"
+	}
+	speedExpr := "0.0"
+	if pkgCols["speed_limit_mbps"] {
+		speedExpr = "COALESCE(speed_limit_mbps, 0.0)"
+	}
+	var (
+		enInt, allowInt, billInt int
+		allowedJSON              string
+		pol                      packagePolicy
+	)
+	qerr := storage.DBTXFromContext(ctx, s.store.db).QueryRowContext(
+		ctx,
+		`SELECT `+enabledExpr+`, `+allowExpr+`, `+allowedExpr+`, `+multExpr+`, `+billExpr+`, `+speedExpr+` FROM packages WHERE id = ?`,
+		packageID,
+	).Scan(&enInt, &allowInt, &allowedJSON, &pol.forwardMultiplier, &billInt, &pol.speedLimitMbps)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return packagePolicy{}, false, nil
+	}
+	if qerr != nil {
+		if isNoSuchTable(qerr) {
+			return packagePolicy{}, false, nil
+		}
+		return packagePolicy{}, false, qerr
+	}
+	pol.enabled = enInt != 0
+	pol.allowSelfForward = allowInt != 0
+	pol.allowedChains = parseAllowedChainsJSON(allowedJSON)
+	pol.forwardMultiplier = clampMultiplier(pol.forwardMultiplier)
+	pol.billLandingNodes = billInt != 0
+	return pol, true, nil
+}
+
+// latestRuleRevisionTx reads the highest revision snapshot for ruleID.
+func (s *Service) latestRuleRevisionTx(ctx context.Context, db storage.DBTX, ruleID string) (packageID int64, mult float64, billLanding bool, found bool, err error) {
+	var billInt int
+	qerr := db.QueryRowContext(ctx, `
+		SELECT package_id, traffic_multiplier, bill_landing_nodes
+		FROM forward_rule_revisions
+		WHERE rule_id = ?
+		ORDER BY revision DESC
+		LIMIT 1`, ruleID).Scan(&packageID, &mult, &billInt)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return 0, 1.0, false, false, nil
+	}
+	if qerr != nil {
+		return 0, 1.0, false, false, qerr
+	}
+	return packageID, clampMultiplier(mult), billInt != 0, true, nil
+}
+
+// bumpEnabledUserRuleRevisionsTx advances revision, recomputes speed_limit_bps (honoring user speed_override_mbps),
+// and inserts a new immutable forward_rule_revisions snapshot for every enabled rule whose policy drifted.
+func (s *Service) bumpEnabledUserRuleRevisionsTx(txCtx context.Context, tx *sql.Tx, rules []RuleRecord, packageID int64, policy packagePolicy, nowStr string) ([]int64, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	hasSpeedOverride := s.store.tableColumns(txCtx, "user_packages")["speed_override_mbps"]
+	srvSet := make(map[int64]struct{})
+	for _, r := range rules {
+		desiredMbps := policy.speedLimitMbps
+		if hasSpeedOverride && r.UserPackageID > 0 {
+			var override float64
+			if err := tx.QueryRowContext(txCtx, `SELECT COALESCE(speed_override_mbps, -1) FROM user_packages WHERE id = ?`, r.UserPackageID).Scan(&override); err == nil && override >= 0 {
+				desiredMbps = override
+			}
+		}
+		var desiredSpeedBps int64
+		if desiredMbps > 0 {
+			desiredSpeedBps = int64(math.Round(desiredMbps * 125000))
+		}
+		revPkgID, revMult, revBill, revFound, err := s.latestRuleRevisionTx(txCtx, tx, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if revFound &&
+			revPkgID == packageID &&
+			math.Abs(revMult-policy.forwardMultiplier) <= 1e-9 &&
+			revBill == policy.billLandingNodes &&
+			r.SpeedLimitBps == desiredSpeedBps {
+			continue
+		}
+		nextRev, err := s.store.nextRuleRevisionTx(txCtx, tx, r.ID, r.Revision)
+		if err != nil {
+			return nil, err
+		}
+		r.Revision = nextRev
+		r.SpeedLimitBps = desiredSpeedBps
+		if _, err := tx.ExecContext(txCtx, `
+			UPDATE forward_rules
+			SET revision = ?, speed_limit_bps = ?, updated_at = ?
+			WHERE id = ?`, nextRev, desiredSpeedBps, nowStr, r.ID); err != nil {
+			return nil, err
+		}
+		if err := s.store.recordRuleRevisionTx(txCtx, tx, r, nowStr); err != nil {
+			return nil, err
+		}
+		if r.ServerID > 0 {
+			srvSet[r.ServerID] = struct{}{}
+		}
+	}
+	out := make([]int64, 0, len(srvSet))
+	for sid := range srvSet {
+		out = append(out, sid)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+// HandleUserPackageStateTx reconciles or disables forward rules for userPackageID inside the caller's
+// transaction upon lifecycle state changes, persists dirty markers, and schedules FlushDirtyServers after commit.
+func (s *Service) HandleUserPackageStateTx(txCtx context.Context, userPackageID, packageID int64, status string) ([]int64, int, error) {
+	if userPackageID <= 0 {
+		return nil, 0, nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(status))
+	if norm == "active" {
+		return nil, 0, nil
+	}
+	if norm == "degraded" {
+		policy, found, err := s.readPackagePolicyTx(txCtx, packageID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !found || !policy.enabled || !policy.allowSelfForward {
+			srvs, count, derr := s.store.DisableRulesByUserPackage(txCtx, userPackageID, "degraded_no_self_forward")
+			if derr != nil {
+				return nil, 0, derr
+			}
+			if len(srvs) > 0 {
+				s.scheduleDirtyFlush(txCtx, srvs)
+			}
+			return srvs, count, nil
+		}
+		var (
+			srvs  []int64
+			count int
+		)
+		err = s.store.withTx(txCtx, func(tx *sql.Tx) error {
+			innerCtx := storage.WithTx(txCtx, tx)
+			rows, err := tx.QueryContext(innerCtx, `
+				SELECT `+ruleSelectCols+`
+				FROM forward_rules
+				WHERE user_package_id = ? AND (owner_username != '' OR user_package_id > 0) AND enabled = 1`, userPackageID)
+			if err != nil {
+				return err
+			}
+			var (
+				toDisable []RuleRecord
+				toKeep    []RuleRecord
+			)
+			for rows.Next() {
+				r, serr := scanRule(rows)
+				if serr != nil {
+					_ = rows.Close()
+					return serr
+				}
+				if len(policy.allowedChains) > 0 && !isChainIDAllowed(r.ChainID, policy.allowedChains) {
+					toDisable = append(toDisable, r)
+				} else {
+					toKeep = append(toKeep, r)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			nowStr := formatSQLiteTime(s.now())
+			srvSet := make(map[int64]struct{})
+			for _, r := range toDisable {
+				res, err := tx.ExecContext(innerCtx, `
+					UPDATE forward_rules
+					SET enabled = 0, status_reason = 'package_policy_revoked', updated_at = ?
+					WHERE id = ? AND enabled = 1`, nowStr, r.ID)
+				if err != nil {
+					return err
+				}
+				if aff, _ := res.RowsAffected(); aff > 0 {
+					count++
+					if r.ServerID > 0 {
+						srvSet[r.ServerID] = struct{}{}
+					}
+				}
+			}
+			bumpedSrvs, berr := s.bumpEnabledUserRuleRevisionsTx(innerCtx, tx, toKeep, packageID, policy, nowStr)
+			if berr != nil {
+				return berr
+			}
+			for _, sid := range bumpedSrvs {
+				srvSet[sid] = struct{}{}
+			}
+			for sid := range srvSet {
+				srvs = append(srvs, sid)
+			}
+			sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
+			if len(srvs) > 0 {
+				return markServersDirtyTx(innerCtx, tx, srvs, "package_degraded")
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(srvs) > 0 {
+			s.scheduleDirtyFlush(txCtx, srvs)
+		}
+		return srvs, count, nil
+	}
+	reason := defaultStr(norm, "package_inactive")
+	srvs, count, err := s.store.DisableRulesByUserPackage(txCtx, userPackageID, reason)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(srvs) > 0 {
+		s.scheduleDirtyFlush(txCtx, srvs)
+	}
+	return srvs, count, nil
+}
+
+// ReconcileUserPackageLimitsTx reconciles speed_limit_bps and rule revisions for enabled user
+// self-forward rules belonging to userPackageID inside the caller's transaction, persists dirty
+// server markers, and schedules an async flush after commit.
+func (s *Service) ReconcileUserPackageLimitsTx(txCtx context.Context, userPackageID, packageID int64) ([]int64, error) {
+	if userPackageID <= 0 {
+		return nil, nil
+	}
+	var srvs []int64
+	err := s.store.withTx(txCtx, func(tx *sql.Tx) error {
+		innerCtx := storage.WithTx(txCtx, tx)
+		rows, err := tx.QueryContext(innerCtx, `
+			SELECT `+ruleSelectCols+`
+			FROM forward_rules
+			WHERE user_package_id = ? AND (owner_username != '' OR user_package_id > 0) AND enabled = 1`, userPackageID)
+		if err != nil {
+			return err
+		}
+		var rules []RuleRecord
+		for rows.Next() {
+			r, serr := scanRule(rows)
+			if serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			rules = append(rules, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(rules) == 0 {
+			return nil
+		}
+		policy, found, err := s.readPackagePolicyTx(innerCtx, packageID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			policy = packagePolicy{enabled: true, forwardMultiplier: 1.0}
+		}
+		nowStr := formatSQLiteTime(s.now())
+		bumpedSrvs, berr := s.bumpEnabledUserRuleRevisionsTx(innerCtx, tx, rules, packageID, policy, nowStr)
+		if berr != nil {
+			return berr
+		}
+		srvs = bumpedSrvs
+		if len(srvs) > 0 {
+			return markServersDirtyTx(innerCtx, tx, srvs, "user_package_limits_changed")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(srvs) > 0 {
+		s.scheduleDirtyFlush(txCtx, srvs)
+	}
+	return srvs, nil
+}
+
+// ReconcilePackageByID loads current package policy (enabled, allow_self_forward, allowed_forward_chains_json,
+// forward_multiplier, bill_landing_nodes, speed_limit_mbps) from SQLite and reconciles all existing user rules.
+func (s *Service) ReconcilePackageByID(ctx context.Context, packageID int64) (int, error) {
+	if packageID <= 0 {
+		return 0, nil
+	}
+	policy, found, err := s.readPackagePolicyTx(ctx, packageID)
+	if err != nil || !found {
+		return 0, err
+	}
+	return s.reconcilePackageWithPolicy(ctx, packageID, policy)
 }
 
 // ReconcilePackageAuthorization disables enabled user forward rules belonging to packageID
-// that are no longer authorized under allowSelfForward/allowedChains, and re-syncs affected servers.
+// that are no longer authorized under packages.enabled / allowSelfForward / allowedChains,
+// advances revisions for remaining enabled rules whose policy changed, persists dirty markers
+// in the same transaction, and schedules an async flush after commit.
 func (s *Service) ReconcilePackageAuthorization(ctx context.Context, packageID int64, allowSelfForward bool, allowedChains []string) (int, error) {
 	if packageID <= 0 {
 		return 0, nil
 	}
-	allowedSet := make(map[string]struct{}, len(allowedChains))
-	for _, cid := range allowedChains {
-		if trimmed := strings.TrimSpace(cid); trimmed != "" {
-			allowedSet[trimmed] = struct{}{}
-		}
-	}
-	rows, err := s.store.db.QueryContext(ctx, `
-		SELECT fr.id, COALESCE(fr.chain_id, ''), fr.server_id
-		FROM forward_rules fr
-		JOIN user_packages up ON up.id = fr.user_package_id
-		WHERE up.package_id = ? AND fr.owner_username != '' AND fr.enabled = 1`, packageID)
-	if err != nil {
-		if isNoSuchTable(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	type ruleTarget struct {
-		id       string
-		chainID  string
-		serverID int64
-	}
-	var toDisable []ruleTarget
-	for rows.Next() {
-		var rt ruleTarget
-		if err := rows.Scan(&rt.id, &rt.chainID, &rt.serverID); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		if !allowSelfForward {
-			toDisable = append(toDisable, rt)
-			continue
-		}
-		if len(allowedSet) > 0 {
-			if _, ok := allowedSet[rt.chainID]; !ok {
-				toDisable = append(toDisable, rt)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, err
-	}
-	_ = rows.Close()
-	if len(toDisable) == 0 {
-		return 0, nil
-	}
-
-	nowStr := formatSQLiteTime(s.now())
-	tx, err := s.store.db.BeginTx(ctx, nil)
+	policy, found, err := s.readPackagePolicyTx(ctx, packageID)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	if !found {
+		policy = packagePolicy{enabled: true, forwardMultiplier: 1.0}
+	}
+	policy.allowSelfForward = policy.enabled && allowSelfForward
+	policy.allowedChains = allowedChains
+	return s.reconcilePackageWithPolicy(ctx, packageID, policy)
+}
 
-	serverSet := make(map[int64]struct{})
-	disabled := 0
-	for _, rt := range toDisable {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE forward_rules
-			SET enabled = 0, status_reason = 'package_policy_revoked', updated_at = ?
-			WHERE id = ? AND enabled = 1`, nowStr, rt.id)
+func (s *Service) reconcilePackageWithPolicy(ctx context.Context, packageID int64, policy packagePolicy) (int, error) {
+	allowSelfForward := policy.enabled && policy.allowSelfForward
+	var (
+		disabled  int
+		serverIDs []int64
+	)
+	err := s.store.withTx(ctx, func(tx *sql.Tx) error {
+		txCtx := storage.WithTx(ctx, tx)
+		rows, err := tx.QueryContext(txCtx, `
+			SELECT `+ruleSelectColsAliased+`
+			FROM forward_rules fr
+			JOIN user_packages up ON up.id = fr.user_package_id
+			WHERE up.package_id = ? AND (fr.owner_username != '' OR fr.user_package_id > 0) AND fr.enabled = 1`, packageID)
 		if err != nil {
-			return 0, err
+			if isNoSuchTable(err) {
+				return nil
+			}
+			return err
 		}
-		if aff, _ := res.RowsAffected(); aff > 0 {
-			disabled++
-			if rt.serverID > 0 {
-				serverSet[rt.serverID] = struct{}{}
+		var (
+			toDisable []RuleRecord
+			toKeep    []RuleRecord
+		)
+		for rows.Next() {
+			r, serr := scanRule(rows)
+			if serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			if !allowSelfForward || !isChainIDAllowed(r.ChainID, policy.allowedChains) {
+				toDisable = append(toDisable, r)
+			} else {
+				toKeep = append(toKeep, r)
 			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		nowStr := formatSQLiteTime(s.now())
+		serverSet := make(map[int64]struct{})
+		for _, r := range toDisable {
+			res, err := tx.ExecContext(txCtx, `
+				UPDATE forward_rules
+				SET enabled = 0, status_reason = 'package_policy_revoked', updated_at = ?
+				WHERE id = ? AND enabled = 1`, nowStr, r.ID)
+			if err != nil {
+				return err
+			}
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				disabled++
+				if r.ServerID > 0 {
+					serverSet[r.ServerID] = struct{}{}
+				}
+			}
+		}
+		bumpedSrvs, berr := s.bumpEnabledUserRuleRevisionsTx(txCtx, tx, toKeep, packageID, policy, nowStr)
+		if berr != nil {
+			return berr
+		}
+		for _, sid := range bumpedSrvs {
+			serverSet[sid] = struct{}{}
+		}
+		for sid := range serverSet {
+			serverIDs = append(serverIDs, sid)
+		}
+		sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
+		if len(serverIDs) > 0 {
+			reason := "package_policy_updated"
+			if disabled > 0 {
+				reason = "package_policy_revoked"
+			}
+			return markServersDirtyTx(txCtx, tx, serverIDs, reason)
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	if s.dispatcher != nil && len(serverSet) > 0 {
-		srvs := make([]int64, 0, len(serverSet))
-		for sid := range serverSet {
-			srvs = append(srvs, sid)
-		}
-		sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
-		for _, sid := range srvs {
-			_ = s.SyncServer(ctx, sid)
+	if len(serverIDs) > 0 {
+		if storage.TxFromContext(ctx) != nil {
+			s.scheduleDirtyFlush(ctx, serverIDs)
+		} else {
+			_ = s.flushDirtyServerIDs(ctx, serverIDs, nil)
 		}
 	}
 	return disabled, nil
@@ -1231,14 +1899,15 @@ func (s *Service) ReconcilePackageAuthorization(ctx context.Context, packageID i
 // --- Traffic delta ingestion & multiplier-based quota deduction ---
 
 // IngestForwardDeltas processes stats.report forward_deltas:
-//  1. Updates forward_rules cumulative traffic counters.
-//  2. Records 8-dimensional hop attribution via LedgerRecorder.
-//  3. Multiplies user self-forward traffic by package forward_multiplier (0.1x-100x), deducts
-//     quota via BillingDeductor, and disables + re-syncs all rules for exhausted/expired packages.
+//  1. Resolves authoritative historical attribution from forward_rule_revisions when d.Revision > 0 (C3-04 / T-06).
+//  2. Updates forward_rules cumulative traffic counters and records 8-dimensional hop attribution.
+//  3. Multiplies user self-forward traffic by the authoritative multiplier, deducts quota, and gracefully
+//     handles physically deleted user packages without aborting the stats batch (C3-05 / T-07).
 func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, deltas []ForwardDelta) (DeltaIngestReport, error) {
 	var rep DeltaIngestReport
 	resyncSet := make(map[int64]struct{})
 	disabledPkgs := make(map[int64]struct{})
+	deletedPkgs := make(map[int64]struct{})
 
 	for _, d := range deltas {
 		if strings.TrimSpace(d.RuleID) == "" {
@@ -1251,17 +1920,42 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 			d.DownBytes = 0
 		}
 
-		// Look up authoritative rule metadata first.
+		// Look up current rule row and immutable historical revision snapshot (if provided).
 		existing, rerr := s.store.GetRule(ctx, d.RuleID)
 		if rerr != nil && !errors.Is(rerr, ErrNotFound) {
 			return rep, rerr
 		}
+		var revRec *RuleRevisionRecord
+		if d.Revision > 0 {
+			rr, rverr := s.store.GetRuleRevision(ctx, d.RuleID, d.Revision)
+			if rverr != nil && !errors.Is(rverr, ErrNotFound) {
+				return rep, rverr
+			}
+			revRec = rr
+		}
+
 		chainID := d.ChainID
 		hopIdx := d.HopIndex
 		userPkgID := d.UserPackageID
 		owner := ""
 		hopServerID := serverID
-		if existing != nil {
+		hasRevSnapshot := false
+		mult := 1.0
+		billLanding := false
+
+		if revRec != nil {
+			// Authoritative historical attribution: never overwrite with latest existing.UserPackageID or client-supplied d.UserPackageID.
+			hasRevSnapshot = true
+			chainID = revRec.ChainID
+			hopIdx = revRec.HopIndex
+			userPkgID = revRec.UserPackageID
+			owner = revRec.OwnerUsername
+			if revRec.ServerID > 0 {
+				hopServerID = revRec.ServerID
+			}
+			mult = clampMultiplier(revRec.TrafficMultiplier)
+			billLanding = revRec.BillLandingNodes
+		} else if existing != nil {
 			if chainID == "" {
 				chainID = existing.ChainID
 			}
@@ -1275,27 +1969,42 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 			}
 		}
 
-		mult := 1.0
-		if userPkgID > 0 && s.billing != nil {
-			m, merr := s.billing.GetForwardMultiplier(ctx, userPkgID)
-			if merr != nil {
-				return rep, merr
-			}
-			mult = clampMultiplier(m)
-		}
+		pkgDeleted := false
 		shouldBill := true
 		if userPkgID > 0 {
-			shouldBill = hopIdx == 0
-			if hopIdx > 0 && s.billing != nil {
-				if lp, ok := s.billing.(LandingHopBillingPolicy); ok {
-					billLanding, lerr := lp.ShouldBillLandingHop(ctx, userPkgID)
-					if lerr != nil {
-						return rep, lerr
+			if hasRevSnapshot {
+				shouldBill = hopIdx == 0 || billLanding
+			} else {
+				if s.billing != nil {
+					m, merr := s.billing.GetForwardMultiplier(ctx, userPkgID)
+					if merr != nil {
+						if isNotFoundErr(merr) {
+							pkgDeleted = true
+						} else {
+							return rep, merr
+						}
+					} else {
+						mult = clampMultiplier(m)
 					}
-					shouldBill = billLanding
+				}
+				shouldBill = hopIdx == 0
+				if !pkgDeleted && hopIdx > 0 && s.billing != nil {
+					if lp, ok := s.billing.(LandingHopBillingPolicy); ok {
+						bl, lerr := lp.ShouldBillLandingHop(ctx, userPkgID)
+						if lerr != nil {
+							if isNotFoundErr(lerr) {
+								pkgDeleted = true
+							} else {
+								return rep, lerr
+							}
+						} else {
+							shouldBill = bl
+						}
+					}
 				}
 			}
 		}
+
 		// P1-04: Compute effectiveBilled consistently according to BillLandingNodes BEFORE
 		// updating rule counters, 8D ledger (with BilledKnown: true), and billing deduction.
 		effectiveBilled := int64(0)
@@ -1327,17 +2036,25 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 			}
 		}
 
-		if userPkgID > 0 && s.billing != nil && shouldBill {
+		if userPkgID > 0 && s.billing != nil && shouldBill && !pkgDeleted {
+			var expectedPkgID int64
+			if revRec != nil && revRec.PackageID > 0 {
+				expectedPkgID = revRec.PackageID
+			}
 			bres, err := s.billing.DeductForwardTraffic(ctx, ForwardBillingDeduction{
-				UserPackageID: userPkgID,
-				UpBytes:       d.UpBytes,
-				DownBytes:     d.DownBytes,
-				BilledBytes:   effectiveBilled,
+				UserPackageID:     userPkgID,
+				ExpectedPackageID: expectedPkgID,
+				UpBytes:           d.UpBytes,
+				DownBytes:         d.DownBytes,
+				BilledBytes:       effectiveBilled,
 			})
 			if err != nil {
-				return rep, err
-			}
-			if bres.Exhausted || bres.Expired {
+				if isNotFoundErr(err) {
+					pkgDeleted = true
+				} else {
+					return rep, err
+				}
+			} else if bres.Exhausted || bres.Expired {
 				if _, already := disabledPkgs[userPkgID]; !already {
 					disabledPkgs[userPkgID] = struct{}{}
 					reason := defaultStr(bres.Reason, "quota_exhausted")
@@ -1352,6 +2069,28 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 				}
 			}
 		}
+
+		// C3-05 / T-07: If historical user_package_id was physically deleted, disable any lingering enabled rules
+		// and mark affected servers dirty for cleanup re-sync instead of returning HTTP 500.
+		if pkgDeleted && userPkgID > 0 {
+			if _, already := deletedPkgs[userPkgID]; !already {
+				deletedPkgs[userPkgID] = struct{}{}
+				srvs, count, derr := s.store.DisableRulesByUserPackage(ctx, userPkgID, "package_deleted")
+				if derr != nil {
+					return rep, derr
+				}
+				rep.DisabledRules += count
+				for _, sid := range srvs {
+					resyncSet[sid] = struct{}{}
+				}
+				if count == 0 && existing != nil && existing.UserPackageID == userPkgID && serverID > 0 {
+					if merr := s.store.MarkServersDirty(ctx, []int64{serverID}, "package_deleted"); merr != nil {
+						return rep, merr
+					}
+					resyncSet[serverID] = struct{}{}
+				}
+			}
+		}
 	}
 
 	if len(resyncSet) > 0 {
@@ -1361,24 +2100,8 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 		}
 		sort.Slice(srvs, func(i, j int) bool { return srvs[i] < srvs[j] })
 		if s.dispatcher != nil {
-			// P0-01: Defer remote SyncServer RPCs until after any enclosing stats tx commits.
-			if storage.TxFromContext(ctx) != nil {
-				postCtx := storage.WithoutTx(ctx)
-				srvsCopy := append([]int64(nil), srvs...)
-				if !storage.OnTxCommit(ctx, func() {
-					for _, sid := range srvsCopy {
-						_ = s.SyncServer(postCtx, sid)
-					}
-				}) {
-					for _, sid := range srvsCopy {
-						_ = s.SyncServer(postCtx, sid)
-					}
-				}
-			} else {
-				for _, sid := range srvs {
-					_ = s.SyncServer(ctx, sid)
-				}
-			}
+			// CA1-R05: Never block stats.report_ack synchronously on slow/offline servers.
+			s.scheduleDirtyFlush(ctx, srvs)
 		}
 		rep.ResyncedSrvs = srvs
 	}
@@ -1669,7 +2392,7 @@ func (s *Service) CreateUserRule(ctx context.Context, username string, req UserR
 		return nil, err
 	}
 	if s.dispatcher != nil {
-		_ = s.SyncServer(ctx, entryServerID)
+		_ = s.flushDirtyServerIDs(ctx, []int64{entryServerID}, nil)
 	}
 	return created, nil
 }
@@ -1801,10 +2524,11 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 		return nil, err
 	}
 	if s.dispatcher != nil {
-		_ = s.SyncServer(ctx, entryServerID)
+		srvs := []int64{entryServerID}
 		if oldServerID > 0 && oldServerID != entryServerID {
-			_ = s.SyncServer(ctx, oldServerID)
+			srvs = append(srvs, oldServerID)
 		}
+		_ = s.flushDirtyServerIDs(ctx, srvs, nil)
 	}
 	return updated, nil
 }
@@ -1826,7 +2550,7 @@ func (s *Service) DeleteUserRule(ctx context.Context, username, ruleID string) e
 		return err
 	}
 	if s.dispatcher != nil {
-		_ = s.SyncServer(ctx, existing.ServerID)
+		_ = s.flushDirtyServerIDs(ctx, []int64{existing.ServerID}, nil)
 	}
 	return nil
 }

@@ -490,23 +490,26 @@ func (s *Service) RenewDue(ctx context.Context) (*RenewResult, error) {
 	return res, nil
 }
 
-// StartAutoRenewer runs RenewDue periodically until ctx is cancelled.
-func (s *Service) StartAutoRenewer(ctx context.Context, interval time.Duration) {
+// RunAutoRenewer runs RenewDue periodically until ctx is cancelled.
+func (s *Service) RunAutoRenewer(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 6 * time.Hour
 	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_, _ = s.RenewDue(ctx)
-			}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = s.RenewDue(ctx)
 		}
-	}()
+	}
+}
+
+// StartAutoRenewer starts RenewDue periodically in a background goroutine until ctx is cancelled.
+func (s *Service) StartAutoRenewer(ctx context.Context, interval time.Duration) {
+	go s.RunAutoRenewer(ctx, interval)
 }
 
 // FingerprintCheckTarget specifies an outbound TLS endpoint to validate against stored SHA-256 fingerprint.

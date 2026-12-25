@@ -29,7 +29,8 @@ traffic-info-*
 .claude 
 build
 
-internal/web/dist
+internal/web/dist/*
+!internal/web/dist/.gitkeep
 data/*
 .vscode
 VERSION.md
@@ -40,6 +41,7 @@ subseek.db
 VALIDATION_INTEGRATION_PLAN.md
 *.md
 !README.md
+!THIRD_PARTY_NOTICES.md
 !docs/
 !docs/*.md
 bin/*

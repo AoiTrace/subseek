@@ -266,19 +266,33 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 		t.Fatalf("write register: %v", err)
 	}
 
-	waitForType := func(want string) agenthub.Envelope {
+	var backlog []agenthub.Envelope
+	waitForMatch := func(want string, match func(agenthub.Envelope) bool) agenthub.Envelope {
 		t.Helper()
+		for i, env := range backlog {
+			if env.Type == want && (match == nil || match(env)) {
+				backlog = append(backlog[:i], backlog[i+1:]...)
+				return env
+			}
+		}
 		deadline := time.After(5 * time.Second)
 		for {
 			select {
 			case env := <-received:
-				if env.Type == want {
+				if env.Type == want && (match == nil || match(env)) {
 					return env
 				}
+				if env.Type != want {
+					backlog = append(backlog, env)
+				}
 			case <-deadline:
-				t.Fatalf("timed out waiting for envelope type %q", want)
+				t.Fatalf("timed out waiting for matching envelope type %q", want)
 			}
 		}
+	}
+	waitForType := func(want string) agenthub.Envelope {
+		t.Helper()
+		return waitForMatch(want, nil)
 	}
 	waitForType(agenthub.MsgAgentRegisterAck)
 
@@ -334,13 +348,16 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 	}
 	_ = json.Unmarshal(raw, &inbResp)
 
-	syncEnv := waitForType(agenthub.MsgXrayConfigSync)
+	syncEnv := waitForMatch(agenthub.MsgXrayConfigSync, func(env agenthub.Envelope) bool {
+		var p agenthub.ConfigSyncPayload
+		return json.Unmarshal(env.Payload, &p) == nil &&
+			p.Mode == "full" &&
+			strings.Contains(string(p.FullConfig), "statsUserUplink") &&
+			strings.Contains(string(p.FullConfig), "vless-e2e")
+	})
 	var syncPayload agenthub.ConfigSyncPayload
 	if err := json.Unmarshal(syncEnv.Payload, &syncPayload); err != nil {
 		t.Fatalf("unmarshal sync payload: %v", err)
-	}
-	if syncPayload.Mode != "full" || !strings.Contains(string(syncPayload.FullConfig), "statsUserUplink") || !strings.Contains(string(syncPayload.FullConfig), "vless-e2e") {
-		t.Fatalf("unexpected full config sync: mode=%s cfg=%s", syncPayload.Mode, string(syncPayload.FullConfig))
 	}
 
 	// 4. Create package, attach inbound, bind alice's UserPackage, create sustained SpeedMonitor rule.
@@ -371,15 +388,13 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 		t.Fatalf("bind user package: %v", err)
 	}
 
-	// Drain upsert_users sync and initial RateLimitHook push triggered by BindUserPackage.
-	upsertEnv := waitForType(agenthub.MsgXrayConfigSync)
-	if !strings.Contains(string(upsertEnv.Payload), up.CredentialEmail) {
-		t.Fatalf("expected upsert_users with %s, got %s", up.CredentialEmail, string(upsertEnv.Payload))
-	}
-	initRL := waitForType(agenthub.MsgRateLimitPush)
-	if !strings.Contains(string(initRL.Payload), up.CredentialEmail) {
-		t.Fatalf("expected initial ratelimit.push for %s, got %s", up.CredentialEmail, string(initRL.Payload))
-	}
+	// Drain async bootstrap / SetPackageNodes empty snapshots until BindUserPackage frames arrive.
+	waitForMatch(agenthub.MsgXrayConfigSync, func(env agenthub.Envelope) bool {
+		return strings.Contains(string(env.Payload), up.CredentialEmail)
+	})
+	waitForMatch(agenthub.MsgRateLimitPush, func(env agenthub.Envelope) bool {
+		return strings.Contains(string(env.Payload), up.CredentialEmail)
+	})
 
 	// Also verify Pull-mode GET /api/agent/config returns compiled full config + rate_limits.
 	pullHdr := signAgentHTTP(srvResp.AgentToken, srvResp.HMACSecret, http.MethodGet, "/api/agent/config", nil)
@@ -441,10 +456,10 @@ func TestSubseekWiring_EndToEndClosedLoop(t *testing.T) {
 	})
 
 	// Wait for SpeedMonitor-triggered ratelimit.push (with temp_until_unix > 0).
-	rlEnv := waitForType(agenthub.MsgRateLimitPush)
-	if !strings.Contains(string(rlEnv.Payload), up.CredentialEmail) || !strings.Contains(string(rlEnv.Payload), `"temp_until_unix"`) {
-		t.Fatalf("expected SpeedMonitor ratelimit.push with temp_until_unix for %s, got %s", up.CredentialEmail, string(rlEnv.Payload))
-	}
+	waitForMatch(agenthub.MsgRateLimitPush, func(env agenthub.Envelope) bool {
+		return strings.Contains(string(env.Payload), up.CredentialEmail) &&
+			strings.Contains(string(env.Payload), `"temp_until_unix"`)
+	})
 
 	// Wait for billing & 8D ledger callbacks to finish committing.
 	billDeadline := time.Now().Add(3 * time.Second)

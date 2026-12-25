@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AxiosError } from 'axios'
-import { AlertTriangle } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Loader2, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { listForwardChains } from '@/features/forward/api'
 import type { ChainRecord } from '@/features/forward/types'
@@ -30,12 +30,21 @@ import type {
   InboundNodeInfo,
   InboundRecord,
   IPExceedAction,
-  PackageNodeSetting,
   RateLimitMode,
   RateLimitRule,
   ResetMode,
   ServerRecord,
 } from '@/lib/subseek-types'
+import {
+  assertPackageFormNodesCanSave,
+  buildEditablePackageNodeRows,
+  buildPackageNodeSavePayload,
+  derivePackageFormNodesState,
+  refetchFailedPackageNodeQueries,
+  togglePackageNodeRow,
+  type EditableNodeRow,
+  type PackageFormNodesState,
+} from '@/components/packages/package-nodes-state'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -107,20 +116,222 @@ function extractErrMsg(error: unknown): string {
   return '保存失败，请稍后重试'
 }
 
-interface NodeCheckRow {
-  inbound_id: number
-  selected: boolean
-  server_name: string
-  tag: string
-  protocol: string
-  port: number
-  custom_name: string
-  default_multiplier: number
-  multiplier_override: string
-  sort_order: number
-  has_bound_sort: boolean
-  speed_override_mbps: number
-  enabled: boolean
+export interface PackageFormNodesSectionProps {
+  bindAllNodes: boolean
+  nodesState: PackageFormNodesState
+  nodeRows: EditableNodeRow[]
+  isSaving: boolean
+  isRetrying?: boolean
+  onRetry: () => void
+  onToggleBindAll: (checked: boolean) => void
+  onSelectAll: () => void
+  onClearAll: () => void
+  onToggleRow: (inboundId: number, checked: boolean) => void
+  onUpdateMultiplier: (inboundId: number, value: string) => void
+}
+
+export function PackageFormNodesSection({
+  bindAllNodes,
+  nodesState,
+  nodeRows,
+  isSaving,
+  isRetrying = false,
+  onRetry,
+  onToggleBindAll,
+  onSelectAll,
+  onClearAll,
+  onToggleRow,
+  onUpdateMultiplier,
+}: PackageFormNodesSectionProps) {
+  const controlsDisabled = !nodesState.isReady || isSaving
+  const selectedNodeCount = nodeRows.filter((r) => r.selected).length
+  const explicitOverrideCount = nodeRows.filter((r) => r.has_explicit_setting).length
+  const disabledOverrideCount = nodeRows.filter(
+    (r) => r.has_explicit_setting && !r.enabled
+  ).length
+
+  const summaryText = nodesState.hasQueryError
+    ? '加载失败'
+    : !nodesState.isReady
+      ? '加载中...'
+      : bindAllNodes
+        ? '全部节点'
+        : `已选 ${selectedNodeCount}/${nodeRows.length}`
+
+  return (
+    <div className='space-y-2 rounded-md border p-3'>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <div>
+          <Label className='text-sm font-medium'>关联受管入站节点（{summaryText}）</Label>
+          <p className='text-muted-foreground text-xs'>
+            {bindAllNodes
+              ? '已开启关联全部节点，保存时将保留既有单节点覆写配置。'
+              : '不勾选任何节点时保存将提示确认并默认关联【全部节点】（含后续新增入站）。'}
+          </p>
+        </div>
+        <div className='flex items-center gap-2'>
+          <Label htmlFor='pkg-bind-all-nodes' className='text-xs'>
+            关联全部节点（含后续新增入站）
+          </Label>
+          <Switch
+            id='pkg-bind-all-nodes'
+            checked={bindAllNodes}
+            disabled={controlsDisabled}
+            onCheckedChange={onToggleBindAll}
+          />
+        </div>
+      </div>
+
+      {nodesState.hasQueryError ? (
+        <div
+          role='alert'
+          className='border-destructive/50 bg-destructive/10 text-destructive flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-sm'
+        >
+          <div className='flex items-start gap-2'>
+            <AlertCircle className='mt-0.5 size-4 shrink-0' />
+            <div className='space-y-0.5'>
+              <div className='font-medium'>加载节点绑定配置失败，已禁止保存以防覆盖原有数据</div>
+              <div className='text-xs opacity-90'>
+                {nodesState.errorItems.map((item) => `${item.label}：${item.message}`).join('；')}
+              </div>
+            </div>
+          </div>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={isRetrying}
+            onClick={onRetry}
+          >
+            <RefreshCw className={`mr-1.5 size-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
+            {isRetrying ? '重试中...' : '重试加载'}
+          </Button>
+        </div>
+      ) : !nodesState.isReady ? (
+        <div className='text-muted-foreground flex items-center justify-center gap-2 rounded border border-dashed py-4 text-xs'>
+          <Loader2 className='size-4 animate-spin' />
+          正在加载受管入站节点与绑定配置...
+        </div>
+      ) : bindAllNodes ? (
+        <div className='text-muted-foreground space-y-1 rounded border border-dashed py-3 text-center text-xs'>
+          <div>
+            当前为【关联全部节点】模式（共 {nodeRows.length} 个已发现入站，含后续新增入站）。关闭开关可切换为手动勾选指定节点。
+          </div>
+          {explicitOverrideCount > 0 && (
+            <div>
+              已保留 {explicitOverrideCount} 项显式覆写（含 {disabledOverrideCount} 项已禁用），可在“节点配置”弹窗中细调。
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {nodeRows.length > 0 && (
+            <div className='flex justify-end gap-1.5'>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 text-xs'
+                disabled={controlsDisabled}
+                onClick={onSelectAll}
+              >
+                全选
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                className='h-7 text-xs'
+                disabled={controlsDisabled}
+                onClick={onClearAll}
+              >
+                清空
+              </Button>
+            </div>
+          )}
+          {nodeRows.length === 0 ? (
+            <div className='text-muted-foreground rounded border border-dashed py-4 text-center text-xs'>
+              暂无受管 Xray 入站节点。保存后默认关联未来新增的全部节点。
+            </div>
+          ) : (
+            <div className='max-h-56 space-y-1.5 overflow-y-auto pr-1'>
+              {nodeRows.map((row) => (
+                <div
+                  key={row.inbound_id}
+                  className='flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
+                >
+                  <Checkbox
+                    checked={row.selected}
+                    disabled={controlsDisabled}
+                    onCheckedChange={(v) => onToggleRow(row.inbound_id, Boolean(v))}
+                  />
+                  <div className='min-w-[160px] flex-1'>
+                    <span className='font-medium'>{row.server_name}</span>
+                    <span className='text-muted-foreground mx-1.5 font-mono'>
+                      {row.inbound_tag}
+                    </span>
+                    <Badge variant='outline' className='font-mono text-[10px]'>
+                      {row.protocol}:{row.port}
+                    </Badge>
+                    {row.selected && !row.enabled && (
+                      <Badge variant='secondary' className='ml-1 text-[10px]'>
+                        已停用
+                      </Badge>
+                    )}
+                    {row.selected && row.speed_override_mbps.trim() !== '' && (
+                      <Badge variant='secondary' className='ml-1 text-[10px]'>
+                        限速 {row.speed_override_mbps}Mbps
+                      </Badge>
+                    )}
+                  </div>
+                  <div className='flex items-center gap-1.5'>
+                    <span className='text-muted-foreground'>倍率</span>
+                    <Input
+                      type='number'
+                      step='0.1'
+                      min={0}
+                      disabled={controlsDisabled || !row.selected}
+                      placeholder={`默认 ${row.default_multiplier}`}
+                      value={row.multiplier_override}
+                      onChange={(e) => onUpdateMultiplier(row.inbound_id, e.target.value)}
+                      className='h-7 w-24 text-xs'
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+export interface PackageFormFooterProps {
+  name: string
+  canSave: boolean
+  isSaving: boolean
+  onClose: () => void
+  onSave: () => void
+}
+
+export function PackageFormFooter({
+  name,
+  canSave,
+  isSaving,
+  onClose,
+  onSave,
+}: PackageFormFooterProps) {
+  return (
+    <DialogFooter>
+      <Button variant='outline' onClick={onClose}>
+        取消
+      </Button>
+      <Button disabled={!name.trim() || !canSave || isSaving} onClick={onSave}>
+        {isSaving ? '保存中...' : '保存'}
+      </Button>
+    </DialogFooter>
+  )
 }
 
 export function PackageFormDialog({
@@ -159,12 +370,13 @@ export function PackageFormDialog({
   const [bindAllNodes, setBindAllNodes] = useState(false)
   const [nodesDirty, setNodesDirty] = useState(false)
   const [persistedPkg, setPersistedPkg] = useState<Phase3PackageRecord | null>(null)
-  const [nodeRows, setNodeRows] = useState<NodeCheckRow[]>([])
+  const [nodeRows, setNodeRows] = useState<EditableNodeRow[]>([])
+  const [initializedNodesSession, setInitializedNodesSession] = useState<string | null>(null)
+  const [rlInitializedSession, setRlInitializedSession] = useState<string | null>(null)
   const [confirmAllNodesOpen, setConfirmAllNodesOpen] = useState(false)
 
   // Session refs prevent query refetches from clobbering user edits mid-session
   const baseInitRef = useRef<string | null>(null)
-  const nodesInitRef = useRef<string | null>(null)
   const rlInitRef = useRef<string | null>(null)
   const nodesExplicitlyWrittenRef = useRef(false)
 
@@ -192,37 +404,57 @@ export function PackageFormDialog({
     enabled: open,
     staleTime: 30_000,
   })
-  const { data: servers = EMPTY_SERVERS, isFetched: serversFetched } = useQuery({
+  const isEdit = Boolean(pkg)
+  const isPkgBindAll = Boolean(pkg?.bind_all_nodes)
+
+  const serversQuery = useQuery({
     queryKey: ['servers'],
     queryFn: listServers,
     enabled: open,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    retry: false,
   })
-  const { data: allInbounds = EMPTY_INBOUNDS, isFetched: inboundsFetched } = useQuery({
+  const inboundsQuery = useQuery({
     queryKey: ['xray-inbounds', 'all'],
     queryFn: () => listInbounds(),
     enabled: open,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    retry: false,
   })
-  const { data: boundNodes = EMPTY_BOUND_NODES, isFetched: boundNodesFetched } = useQuery({
+  const boundNodesQuery = useQuery({
     queryKey: ['package-nodes', pkg?.id],
     queryFn: () => listPackageNodes(pkg!.id),
-    enabled: open && Boolean(pkg),
+    enabled: open && isEdit,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    retry: false,
   })
-  const { data: existingRlRules = EMPTY_RATE_LIMIT_RULES, isFetched: rlRulesFetched } = useQuery({
+  const rlRulesQuery = useQuery({
     queryKey: ['ratelimit-rules', 'package', pkg?.id],
     queryFn: () => listRateLimitRules('package', pkg!.id),
-    enabled: open && Boolean(pkg),
+    enabled: open && isEdit,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    retry: false,
   })
+  const existingRlRules = rlRulesQuery.data ?? EMPTY_RATE_LIMIT_RULES
+
+  const servers = serversQuery.data ?? EMPTY_SERVERS
+  const allInbounds = inboundsQuery.data ?? EMPTY_INBOUNDS
+  const boundNodes = boundNodesQuery.data ?? EMPTY_BOUND_NODES
 
   const sessionKey = pkg ? String(pkg.id) : 'new'
 
   useEffect(() => {
     if (!open) {
       baseInitRef.current = null
-      nodesInitRef.current = null
       rlInitRef.current = null
       nodesExplicitlyWrittenRef.current = false
       setPersistedPkg(null)
       setNodesDirty(false)
+      setRlInitializedSession(null)
       setConfirmAllNodesOpen(false)
       return
     }
@@ -286,62 +518,8 @@ export function PackageFormDialog({
 
   useEffect(() => {
     if (!open) return
-    if (nodesInitRef.current === sessionKey) return
-    if (!serversFetched || !inboundsFetched) return
-    if (pkg && !boundNodesFetched) return
-
-    const srvMap = new Map(servers.map((s) => [s.id, s.name]))
-    const boundMap = new Map((pkg ? boundNodes : []).map((b) => [b.inbound_id, b]))
-    const isPkgBindAll = Boolean(pkg?.bind_all_nodes)
-
-    const merged: NodeCheckRow[] = allInbounds.map((inb, idx) => {
-      const bound = boundMap.get(inb.id)
-      const hasExplicitSetting = Boolean(bound && bound.setting_id > 0)
-      // For bind_all_nodes packages, rows with setting_id === 0 are virtual all-node entries;
-      // preserve only explicit override rows (setting_id > 0) as static selections.
-      const selected = pkg ? (isPkgBindAll ? hasExplicitSetting : Boolean(bound)) : false
-      const hasBoundSort = hasExplicitSetting || (Boolean(bound) && !isPkgBindAll)
-      return {
-        inbound_id: inb.id,
-        selected,
-        server_name: bound?.server_name ?? srvMap.get(inb.server_id) ?? `#${inb.server_id}`,
-        tag: inb.tag,
-        protocol: `${inb.protocol}/${inb.transport}`,
-        port: inb.port,
-        custom_name: bound?.custom_name ?? inb.remark ?? inb.tag,
-        default_multiplier: inb.traffic_multiplier || 1,
-        multiplier_override:
-          bound && bound.multiplier_override >= 0 ? String(bound.multiplier_override) : '',
-        sort_order: bound ? bound.sort_order : idx + 1,
-        has_bound_sort: hasBoundSort,
-        speed_override_mbps: bound ? bound.speed_override_mbps : -1,
-        enabled: bound ? bound.setting_enabled : true,
-      }
-    })
-    merged.sort((a, b) => {
-      if (a.has_bound_sort !== b.has_bound_sort) {
-        return a.has_bound_sort ? -1 : 1
-      }
-      return a.sort_order - b.sort_order
-    })
-    setNodeRows(merged)
-    nodesInitRef.current = sessionKey
-  }, [
-    open,
-    pkg,
-    sessionKey,
-    servers,
-    allInbounds,
-    boundNodes,
-    serversFetched,
-    inboundsFetched,
-    boundNodesFetched,
-  ])
-
-  useEffect(() => {
-    if (!open) return
     if (rlInitRef.current === sessionKey) return
-    if (pkg && !rlRulesFetched) return
+    if (isEdit && !(rlRulesQuery.isSuccess && !rlRulesQuery.isFetching)) return
     const rule = pkg ? existingRlRules[0] : undefined
     if (rule) {
       setRlId(rule.id)
@@ -367,10 +545,28 @@ export function PackageFormDialog({
       setRlCooldownSec('600')
     }
     rlInitRef.current = sessionKey
-  }, [open, pkg, sessionKey, existingRlRules, rlRulesFetched])
+    setRlInitializedSession(sessionKey)
+  }, [
+    open,
+    pkg,
+    isEdit,
+    sessionKey,
+    existingRlRules,
+    rlRulesQuery.isSuccess,
+    rlRulesQuery.isFetching,
+  ])
 
   const saveMutation = useMutation({
     mutationFn: async (effectiveBindAllNodes: boolean) => {
+      assertPackageFormNodesCanSave({
+        isEdit,
+        pkg,
+        isReady: nodesState.isReady,
+        hasQueryError: nodesState.hasQueryError,
+      })
+      if (isEdit && (rlRulesQuery.isError || rlInitRef.current !== sessionKey)) {
+        throw new Error('套餐自动限速规则尚未就绪或加载失败，已禁止保存以防重复创建规则')
+      }
       const cleanedTemplates: Partial<Record<ClientTemplateKey, string>> = {}
       for (const field of CLIENT_TEMPLATE_FIELDS) {
         const val = clientTemplates[field.key]?.trim()
@@ -424,25 +620,13 @@ export function PackageFormDialog({
             if (switchingToBindAll && hadExplicitSettings) {
               await setPackageNodes(saved.id, [])
               nodesExplicitlyWrittenRef.current = false
+              await qc.invalidateQueries({ queryKey: ['package-nodes', saved.id] })
             }
           } else {
-            let nextSort = nodeRows.reduce(
-              (max, r) => (r.has_bound_sort && r.sort_order > max ? r.sort_order : max),
-              0
-            )
-            const selectedPayload: PackageNodeSetting[] = nodeRows
-              .filter((r) => r.selected)
-              .map((r) => ({
-                inbound_id: r.inbound_id,
-                custom_name: r.custom_name.trim(),
-                sort_order: r.has_bound_sort ? r.sort_order : ++nextSort,
-                multiplier_override:
-                  r.multiplier_override.trim() === '' ? -1 : Number(r.multiplier_override),
-                speed_override_mbps: r.speed_override_mbps,
-                enabled: r.enabled,
-              }))
+            const selectedPayload = buildPackageNodeSavePayload(false, nodeRows, false)
             await setPackageNodes(saved.id, selectedPayload)
             nodesExplicitlyWrittenRef.current = selectedPayload.length > 0
+            await qc.invalidateQueries({ queryKey: ['package-nodes', saved.id] })
           }
           void qc.invalidateQueries({ queryKey: ['package-nodes'] })
         } catch (err) {
@@ -472,6 +656,7 @@ export function PackageFormDialog({
             const createdRule = await createRateLimitRule(rlPayload)
             setRlId(createdRule.id)
           }
+          await qc.invalidateQueries({ queryKey: ['ratelimit-rules', 'package', saved.id] })
           void qc.invalidateQueries({ queryKey: ['ratelimit-rules'] })
         } catch (err) {
           throw new Error(`套餐主体与节点已保存，但自动限速规则保存失败: ${extractErrMsg(err)}`)
@@ -496,11 +681,67 @@ export function PackageFormDialog({
     },
   })
 
+  const nodesState = derivePackageFormNodesState({
+    open,
+    pkg,
+    initializedSession: initializedNodesSession,
+    serversQuery,
+    inboundsQuery,
+    boundNodesQuery,
+    isSaving: saveMutation.isPending,
+  })
+
+  const isNodesRetrying =
+    (serversQuery.isError && serversQuery.isFetching) ||
+    (inboundsQuery.isError && inboundsQuery.isFetching) ||
+    (isEdit && boundNodesQuery.isError && boundNodesQuery.isFetching)
+
+  const rlQueryHasError = isEdit && rlRulesQuery.isError
+  const rlQueryReady =
+    !isEdit || (rlInitializedSession === sessionKey && !rlQueryHasError)
+  const isRlRetrying = isEdit && rlRulesQuery.isError && rlRulesQuery.isFetching
+  const rlControlsDisabled = !rlQueryReady || saveMutation.isPending
+  const dialogCanSave = nodesState.canSave && rlQueryReady
+
+  useEffect(() => {
+    if (!nodesState.sessionKey || nodesState.hasQueryError) {
+      setNodeRows((prev) => (prev.length === 0 ? prev : []))
+      setInitializedNodesSession((prev) => (prev === null ? prev : null))
+      return
+    }
+    if (initializedNodesSession === nodesState.sessionKey) return
+    if (!nodesState.canInitialize) {
+      setNodeRows((prev) => (prev.length === 0 ? prev : []))
+      setInitializedNodesSession((prev) => (prev === null ? prev : null))
+      return
+    }
+
+    setNodeRows(
+      buildEditablePackageNodeRows(
+        isPkgBindAll,
+        servers,
+        allInbounds,
+        isEdit ? boundNodes : EMPTY_BOUND_NODES
+      )
+    )
+    setInitializedNodesSession(nodesState.sessionKey)
+  }, [
+    nodesState.sessionKey,
+    nodesState.hasQueryError,
+    nodesState.canInitialize,
+    initializedNodesSession,
+    isEdit,
+    isPkgBindAll,
+    servers,
+    allInbounds,
+    boundNodes,
+  ])
+
   const selectedNodeCount = nodeRows.filter((r) => r.selected).length
   const enabledChains = forwardChains.filter((c) => c.enabled)
 
   const handleSaveClick = () => {
-    if (!name.trim()) return
+    if (!name.trim() || !dialogCanSave) return
     if (bindAllNodes) {
       saveMutation.mutate(true)
       return
@@ -758,13 +999,50 @@ export function PackageFormDialog({
                   支持 sustained 持续超速或 burst 突发超速自动临时降速
                 </p>
               </div>
-              <Switch id='pkg-rl-enabled' checked={rlEnabled} onCheckedChange={setRlEnabled} />
+              <Switch
+                id='pkg-rl-enabled'
+                checked={rlEnabled}
+                disabled={rlControlsDisabled}
+                onCheckedChange={setRlEnabled}
+              />
             </div>
-            {rlEnabled && (
+            {rlQueryHasError ? (
+              <div
+                role='alert'
+                className='border-destructive/50 bg-destructive/10 text-destructive flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-sm'
+              >
+                <div className='flex items-start gap-2'>
+                  <AlertCircle className='mt-0.5 size-4 shrink-0' />
+                  <div className='space-y-0.5'>
+                    <div className='font-medium'>加载套餐自动限速规则失败，已禁止保存以防重复创建规则</div>
+                    <div className='text-xs opacity-90'>{extractErrMsg(rlRulesQuery.error)}</div>
+                  </div>
+                </div>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  disabled={isRlRetrying}
+                  onClick={() => void rlRulesQuery.refetch()}
+                >
+                  <RefreshCw className={`mr-1.5 size-3.5 ${isRlRetrying ? 'animate-spin' : ''}`} />
+                  {isRlRetrying ? '重试中...' : '重试加载'}
+                </Button>
+              </div>
+            ) : !rlQueryReady ? (
+              <div className='text-muted-foreground flex items-center justify-center gap-2 rounded border border-dashed py-3 text-xs'>
+                <Loader2 className='size-4 animate-spin' />
+                正在加载套餐自动限速规则...
+              </div>
+            ) : rlEnabled && (
               <div className='grid gap-2.5 pt-1 sm:grid-cols-3'>
                 <div className='space-y-1'>
                   <Label className='text-xs'>检测模式</Label>
-                  <Select value={rlMode} onValueChange={(v) => setRlMode(v as RateLimitMode)}>
+                  <Select
+                    value={rlMode}
+                    disabled={rlControlsDisabled}
+                    onValueChange={(v) => setRlMode(v as RateLimitMode)}
+                  >
                     <SelectTrigger className='h-8 text-xs'>
                       <SelectValue />
                     </SelectTrigger>
@@ -778,6 +1056,7 @@ export function PackageFormDialog({
                   <Label className='text-xs'>触发阈值 (Mbps)</Label>
                   <Input
                     type='number'
+                    disabled={rlControlsDisabled}
                     value={rlThresholdMbps}
                     onChange={(e) => setRlThresholdMbps(e.target.value)}
                     className='h-8 text-xs'
@@ -788,6 +1067,7 @@ export function PackageFormDialog({
                     <Label className='text-xs'>持续秒数</Label>
                     <Input
                       type='number'
+                      disabled={rlControlsDisabled}
                       value={rlSustainSec}
                       onChange={(e) => setRlSustainSec(e.target.value)}
                       className='h-8 text-xs'
@@ -799,6 +1079,7 @@ export function PackageFormDialog({
                       <Label className='text-xs'>窗口秒数</Label>
                       <Input
                         type='number'
+                        disabled={rlControlsDisabled}
                         value={rlWindowSec}
                         onChange={(e) => setRlWindowSec(e.target.value)}
                         className='h-8 text-xs'
@@ -808,6 +1089,7 @@ export function PackageFormDialog({
                       <Label className='text-xs'>突发次数</Label>
                       <Input
                         type='number'
+                        disabled={rlControlsDisabled}
                         value={rlBurstCount}
                         onChange={(e) => setRlBurstCount(e.target.value)}
                         className='h-8 text-xs'
@@ -819,6 +1101,7 @@ export function PackageFormDialog({
                   <Label className='text-xs'>临时限速 (Mbps)</Label>
                   <Input
                     type='number'
+                    disabled={rlControlsDisabled}
                     value={rlLimitMbps}
                     onChange={(e) => setRlLimitMbps(e.target.value)}
                     className='h-8 text-xs'
@@ -828,6 +1111,7 @@ export function PackageFormDialog({
                   <Label className='text-xs'>惩罚时长 (秒)</Label>
                   <Input
                     type='number'
+                    disabled={rlControlsDisabled}
                     value={rlDurationSec}
                     onChange={(e) => setRlDurationSec(e.target.value)}
                     className='h-8 text-xs'
@@ -837,6 +1121,7 @@ export function PackageFormDialog({
                   <Label className='text-xs'>冷却时长 (秒)</Label>
                   <Input
                     type='number'
+                    disabled={rlControlsDisabled}
                     value={rlCooldownSec}
                     onChange={(e) => setRlCooldownSec(e.target.value)}
                     className='h-8 text-xs'
@@ -943,154 +1228,67 @@ export function PackageFormDialog({
           </div>
 
           {/* Phase 3: Same-dialog associated managed inbound nodes */}
-          <div className='space-y-2 rounded-md border p-3'>
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <div>
-                <Label className='text-sm font-medium'>
-                  关联受管入站节点（
-                  {bindAllNodes
-                    ? '全部节点'
-                    : `已选 ${selectedNodeCount}/${nodeRows.length}`}
-                  ）
-                </Label>
-                <p className='text-muted-foreground text-xs'>
-                  {bindAllNodes
-                    ? '已开启关联全部节点，保存时将保留既有单节点覆写配置。'
-                    : '不勾选任何节点时保存将提示确认并默认关联【全部节点】（含后续新增入站）。'}
-                </p>
-              </div>
-              <div className='flex items-center gap-2'>
-                <Label htmlFor='pkg-bind-all-nodes' className='text-xs'>
-                  关联全部节点（含后续新增入站）
-                </Label>
-                <Switch
-                  id='pkg-bind-all-nodes'
-                  checked={bindAllNodes}
-                  onCheckedChange={(checked) => {
-                    setBindAllNodes(checked)
-                    setNodesDirty(true)
-                  }}
-                />
-              </div>
-            </div>
-            {bindAllNodes ? (
-              <div className='text-muted-foreground rounded border border-dashed py-3 text-center text-xs'>
-                当前为【关联全部节点】模式（共 {nodeRows.length} 个已发现入站，含后续新增入站）。关闭开关可切换为手动勾选指定节点。
-              </div>
-            ) : (
-              <>
-                {nodeRows.length > 0 && (
-                  <div className='flex justify-end gap-1.5'>
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='outline'
-                      className='h-7 text-xs'
-                      onClick={() => {
-                        setNodeRows((prev) => prev.map((r) => ({ ...r, selected: true })))
-                        setNodesDirty(true)
-                      }}
-                    >
-                      全选
-                    </Button>
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='ghost'
-                      className='h-7 text-xs'
-                      onClick={() => {
-                        setNodeRows((prev) => prev.map((r) => ({ ...r, selected: false })))
-                        setNodesDirty(true)
-                      }}
-                    >
-                      清空
-                    </Button>
-                  </div>
-                )}
-                {nodeRows.length === 0 ? (
-                  <div className='text-muted-foreground rounded border border-dashed py-4 text-center text-xs'>
-                    暂无受管 Xray 入站节点。保存后默认关联未来新增的全部节点。
-                  </div>
-                ) : (
-                  <div className='max-h-56 space-y-1.5 overflow-y-auto pr-1'>
-                    {nodeRows.map((row) => (
-                      <div
-                        key={row.inbound_id}
-                        className='flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-xs'
-                      >
-                        <Checkbox
-                          checked={row.selected}
-                          onCheckedChange={(v) => {
-                            setNodeRows((prev) =>
-                              prev.map((item) =>
-                                item.inbound_id === row.inbound_id
-                                  ? { ...item, selected: Boolean(v) }
-                                  : item
-                              )
-                            )
-                            setNodesDirty(true)
-                          }}
-                        />
-                        <div className='min-w-[160px] flex-1'>
-                          <span className='font-medium'>{row.server_name}</span>
-                          <span className='text-muted-foreground mx-1.5 font-mono'>
-                            {row.tag}
-                          </span>
-                          <Badge variant='outline' className='font-mono text-[10px]'>
-                            {row.protocol}:{row.port}
-                          </Badge>
-                          {row.selected && !row.enabled && (
-                            <Badge variant='secondary' className='ml-1 text-[10px]'>
-                              已停用
-                            </Badge>
-                          )}
-                          {row.selected && row.speed_override_mbps >= 0 && (
-                            <Badge variant='secondary' className='ml-1 text-[10px]'>
-                              限速 {row.speed_override_mbps}Mbps
-                            </Badge>
-                          )}
-                        </div>
-                        <div className='flex items-center gap-1.5'>
-                          <span className='text-muted-foreground'>倍率</span>
-                          <Input
-                            type='number'
-                            step='0.1'
-                            min={0}
-                            disabled={!row.selected}
-                            placeholder={`默认 ${row.default_multiplier}`}
-                            value={row.multiplier_override}
-                            onChange={(e) => {
-                              setNodeRows((prev) =>
-                                prev.map((item) =>
-                                  item.inbound_id === row.inbound_id
-                                    ? { ...item, multiplier_override: e.target.value }
-                                    : item
-                                )
-                              )
-                              setNodesDirty(true)
-                            }}
-                            className='h-7 w-24 text-xs'
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+          <PackageFormNodesSection
+            bindAllNodes={bindAllNodes}
+            nodesState={nodesState}
+            nodeRows={nodeRows}
+            isSaving={saveMutation.isPending}
+            isRetrying={isNodesRetrying}
+            onRetry={() => {
+              void refetchFailedPackageNodeQueries(
+                isEdit
+                  ? { serversQuery, inboundsQuery, boundNodesQuery }
+                  : { serversQuery, inboundsQuery }
+              )
+            }}
+            onToggleBindAll={(checked) => {
+              if (!nodesState.isReady || saveMutation.isPending) return
+              setBindAllNodes(checked)
+              setNodesDirty(true)
+            }}
+            onSelectAll={() => {
+              if (!nodesState.isReady || saveMutation.isPending) return
+              setNodeRows((prev) =>
+                prev.map((r) => ({
+                  ...r,
+                  selected: true,
+                  enabled: isPkgBindAll ? true : r.enabled,
+                }))
+              )
+              setNodesDirty(true)
+            }}
+            onClearAll={() => {
+              if (!nodesState.isReady || saveMutation.isPending) return
+              setNodeRows((prev) => prev.map((r) => ({ ...r, selected: false })))
+              setNodesDirty(true)
+            }}
+            onToggleRow={(inboundId, checked) => {
+              if (!nodesState.isReady || saveMutation.isPending) return
+              setNodeRows((prev) =>
+                togglePackageNodeRow(prev, inboundId, checked, isPkgBindAll)
+              )
+              setNodesDirty(true)
+            }}
+            onUpdateMultiplier={(inboundId, value) => {
+              if (!nodesState.isReady || saveMutation.isPending) return
+              setNodeRows((prev) =>
+                prev.map((item) =>
+                  item.inbound_id === inboundId
+                    ? { ...item, multiplier_override: value }
+                    : item
+                )
+              )
+              setNodesDirty(true)
+            }}
+          />
 
-          <DialogFooter>
-            <Button variant='outline' onClick={() => onOpenChange(false)}>
-              取消
-            </Button>
-            <Button
-              disabled={!name.trim() || saveMutation.isPending}
-              onClick={handleSaveClick}
-            >
-              {saveMutation.isPending ? '保存中...' : '保存'}
-            </Button>
-          </DialogFooter>
+          <PackageFormFooter
+            name={name}
+            canSave={dialogCanSave}
+            isSaving={saveMutation.isPending}
+            onClose={() => onOpenChange(false)}
+            onSave={handleSaveClick}
+          />
         </DialogContent>
       </Dialog>
 
@@ -1109,8 +1307,9 @@ export function PackageFormDialog({
           <AlertDialogFooter>
             <AlertDialogCancel>返回勾选</AlertDialogCancel>
             <AlertDialogAction
-              disabled={saveMutation.isPending}
+              disabled={!dialogCanSave}
               onClick={() => {
+                if (!dialogCanSave) return
                 setBindAllNodes(true)
                 setNodesDirty(true)
                 setConfirmAllNodesOpen(false)

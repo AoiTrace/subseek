@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS forward_rules (
     enabled               INTEGER NOT NULL DEFAULT 1,
     status_reason         TEXT NOT NULL DEFAULT '',
     remark                TEXT NOT NULL DEFAULT '',
+    revision              INTEGER NOT NULL DEFAULT 1,
     created_at            DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at            DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -77,6 +78,28 @@ CREATE INDEX IF NOT EXISTS idx_forward_rules_chain ON forward_rules(chain_id);
 CREATE INDEX IF NOT EXISTS idx_forward_rules_server ON forward_rules(server_id, enabled);
 CREATE INDEX IF NOT EXISTS idx_forward_rules_owner ON forward_rules(owner_username);
 CREATE INDEX IF NOT EXISTS idx_forward_rules_user_pkg ON forward_rules(user_package_id);
+
+CREATE TABLE IF NOT EXISTS forward_rule_revisions (
+    rule_id            TEXT NOT NULL,
+    revision           INTEGER NOT NULL,
+    owner_username     TEXT NOT NULL DEFAULT '',
+    user_package_id    INTEGER NOT NULL DEFAULT 0,
+    package_id         INTEGER NOT NULL DEFAULT 0,
+    chain_id           TEXT NOT NULL DEFAULT '',
+    hop_index          INTEGER NOT NULL DEFAULT 0,
+    server_id          INTEGER NOT NULL DEFAULT 0,
+    traffic_multiplier REAL NOT NULL DEFAULT 1.0,
+    bill_landing_nodes INTEGER NOT NULL DEFAULT 0,
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (rule_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_fwd_rule_rev_upkg ON forward_rule_revisions(user_package_id);
+
+CREATE TABLE IF NOT EXISTS dirty_forward_servers (
+    server_id  INTEGER PRIMARY KEY,
+    reason     TEXT NOT NULL DEFAULT '',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 
 CREATE TABLE IF NOT EXISTS forward_tunnels (
     id                 TEXT PRIMARY KEY,
@@ -146,7 +169,7 @@ var sqliteTimeParseLayouts = []string{
 	"2006-01-02",
 }
 
-// EnsureSchema idempotently initializes all forward orchestration SQLite tables and indexes.
+// EnsureSchema idempotently initializes all forward orchestration SQLite tables, columns, indexes, and revision backfills.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("%w: db is nil", ErrInvalidInput)
@@ -154,7 +177,106 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, forwardSchemaSQL); err != nil {
 		return fmt.Errorf("forward: ensure schema: %w", err)
 	}
+	if err := ensureForwardRulesRevisionColumn(ctx, db); err != nil {
+		return fmt.Errorf("forward: ensure revision column: %w", err)
+	}
+	if err := backfillRuleRevisions(ctx, db); err != nil {
+		return fmt.Errorf("forward: backfill rule revisions: %w", err)
+	}
 	return nil
+}
+
+func schemaTableExists(ctx context.Context, db *sql.DB, table string) bool {
+	var name string
+	err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
+	return err == nil && name != ""
+}
+
+func schemaTableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			break
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	return cols
+}
+
+func ensureForwardRulesRevisionColumn(ctx context.Context, db *sql.DB) error {
+	cols := schemaTableColumns(ctx, db, "forward_rules")
+	if cols["revision"] {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `ALTER TABLE forward_rules ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`)
+	return err
+}
+
+func backfillRuleRevisions(ctx context.Context, db *sql.DB) error {
+	hasUp := schemaTableExists(ctx, db, "user_packages")
+	hasPkg := schemaTableExists(ctx, db, "packages")
+	if hasUp && hasPkg {
+		pkgCols := schemaTableColumns(ctx, db, "packages")
+		multExpr := "1.0"
+		if pkgCols["forward_multiplier"] {
+			multExpr = "CASE WHEN COALESCE(p.forward_multiplier, 1.0) <= 0 THEN 1.0 WHEN p.forward_multiplier < 0.1 THEN 0.1 WHEN p.forward_multiplier > 100.0 THEN 100.0 ELSE p.forward_multiplier END"
+		}
+		billExpr := "0"
+		if pkgCols["bill_landing_nodes"] {
+			billExpr = "COALESCE(p.bill_landing_nodes, 0)"
+		}
+		query := `
+			INSERT OR IGNORE INTO forward_rule_revisions (
+				rule_id, revision, owner_username, user_package_id, package_id,
+				chain_id, hop_index, server_id, traffic_multiplier, bill_landing_nodes, created_at
+			)
+			SELECT
+				fr.id,
+				CASE WHEN fr.revision > 0 THEN fr.revision ELSE 1 END,
+				COALESCE(fr.owner_username, ''),
+				COALESCE(fr.user_package_id, 0),
+				COALESCE(up.package_id, 0),
+				COALESCE(fr.chain_id, ''),
+				COALESCE(fr.hop_index, 0),
+				COALESCE(fr.server_id, 0),
+				` + multExpr + `,
+				` + billExpr + `,
+				COALESCE(fr.created_at, CURRENT_TIMESTAMP)
+			FROM forward_rules fr
+			LEFT JOIN user_packages up ON up.id = fr.user_package_id
+			LEFT JOIN packages p ON p.id = up.package_id`
+		_, err := db.ExecContext(ctx, query)
+		return err
+	}
+	_, err := db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO forward_rule_revisions (
+			rule_id, revision, owner_username, user_package_id, package_id,
+			chain_id, hop_index, server_id, traffic_multiplier, bill_landing_nodes, created_at
+		)
+		SELECT
+			fr.id,
+			CASE WHEN fr.revision > 0 THEN fr.revision ELSE 1 END,
+			COALESCE(fr.owner_username, ''),
+			COALESCE(fr.user_package_id, 0),
+			0,
+			COALESCE(fr.chain_id, ''),
+			COALESCE(fr.hop_index, 0),
+			COALESCE(fr.server_id, 0),
+			1.0,
+			0,
+			COALESCE(fr.created_at, CURRENT_TIMESTAMP)
+		FROM forward_rules fr`)
+	return err
 }
 
 func formatSQLiteTime(t time.Time) string {

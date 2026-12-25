@@ -763,6 +763,7 @@ func (r *TrafficRepository) ListServers(ctx context.Context, filter ServerFilter
 
 // UpdateServer updates mutable server configuration fields without rotating the agent token hash.
 // If srv.HMACSecret is non-empty it is re-encrypted and updated; otherwise the existing encrypted secret is kept.
+// Role / xray_mode transitions settle or re-queue outbox and billing sync state in the same transaction.
 func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Server, error) {
 	if r == nil || r.db == nil {
 		return Server{}, errors.New("traffic repository not initialized")
@@ -780,13 +781,38 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 		groupID = *srv.GroupID
 	}
 
+	var (
+		q     DBTX = DBTXFromContext(ctx, r.db)
+		txCtx      = ctx
+		tx    *sql.Tx
+		ownTx bool
+	)
+	if TxFromContext(ctx) == nil {
+		tx, err = r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return Server{}, fmt.Errorf("begin update server tx: %w", err)
+		}
+		defer tx.Rollback()
+		q = tx
+		txCtx = WithTx(ctx, tx)
+		ownTx = true
+	}
+
+	var prevRole, prevXrayMode string
+	if err := q.QueryRowContext(txCtx, `SELECT role, xray_mode FROM servers WHERE id = ?`, srv.ID).Scan(&prevRole, &prevXrayMode); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Server{}, ErrServerNotFound
+		}
+		return Server{}, fmt.Errorf("read server before update: %w", err)
+	}
+
 	var res sql.Result
 	if srv.HMACSecret != "" {
 		hmacEnc, err := r.EncryptSecret(srv.HMACSecret)
 		if err != nil {
 			return Server{}, fmt.Errorf("encrypt server hmac secret: %w", err)
 		}
-		res, err = r.db.ExecContext(ctx, `
+		res, err = q.ExecContext(txCtx, `
 			UPDATE servers SET
 				name = ?, host = ?, agent_domain = ?, backup_master_urls = ?, group_id = ?,
 				role = ?, comm_mode = ?, xray_mode = ?, hmac_secret_enc = ?,
@@ -811,7 +837,7 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 			srv.TrafficCalibratedBytes, srv.ID,
 		)
 	} else {
-		res, err = r.db.ExecContext(ctx, `
+		res, err = q.ExecContext(txCtx, `
 			UPDATE servers SET
 				name = ?, host = ?, agent_domain = ?, backup_master_urls = ?, group_id = ?,
 				role = ?, comm_mode = ?, xray_mode = ?,
@@ -842,6 +868,17 @@ func (r *TrafficRepository) UpdateServer(ctx context.Context, srv Server) (Serve
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
 		return Server{}, ErrServerNotFound
+	}
+	wasCapable := ServerSupportsXray(prevRole, prevXrayMode)
+	nowCapable := ServerSupportsXray(srv.Role, srv.XrayMode)
+	reason := ServerXrayTransitionReason(srv.Role, srv.XrayMode, nowCapable)
+	if err := TransitionServerXrayStateTx(txCtx, q, srv.ID, false, wasCapable, nowCapable, reason); err != nil {
+		return Server{}, fmt.Errorf("transition server %d xray state: %w", srv.ID, err)
+	}
+	if ownTx {
+		if err := tx.Commit(); err != nil {
+			return Server{}, fmt.Errorf("commit update server tx: %w", err)
+		}
 	}
 	return r.GetServer(ctx, srv.ID)
 }
@@ -887,18 +924,352 @@ func (r *TrafficRepository) RotateServerToken(ctx context.Context, id int64, raw
 	return nil
 }
 
-// DeleteServer removes a server and cascades its inbounds.
+// ServerSupportsXray reports whether a server with the given role and xray_mode
+// runs Xray and should receive Xray inbound, credential, and rate-limit syncs.
+func ServerSupportsXray(role, xrayMode string) bool {
+	r := strings.TrimSpace(role)
+	m := strings.TrimSpace(xrayMode)
+	return r != ServerRoleMonitorOnly && r != ServerRoleLiteLanding && m != ServerXrayModeDisabled
+}
+
+func tableExistsTx(ctx context.Context, q DBTX, name string) (bool, error) {
+	var one int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1`, name).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return one == 1, nil
+}
+
+// ServerXrayTransitionReason returns the canonical audit reason for a server role / xray_mode change.
+func ServerXrayTransitionReason(role, xrayMode string, nowCapable bool) string {
+	if nowCapable {
+		return "server_xray_enabled"
+	}
+	if strings.TrimSpace(xrayMode) == ServerXrayModeDisabled {
+		return "server_xray_disabled"
+	}
+	return "server_role_" + strings.TrimSpace(role)
+}
+
+// TransitionServerXrayStateTx is the single canonical transactional handler for server delete,
+// demote (capable -> non-capable), and promote/re-enable (non-capable -> capable) state transitions.
+func TransitionServerXrayStateTx(ctx context.Context, q DBTX, serverID int64, deleted, wasCapable, nowCapable bool, reason string) error {
+	return transitionServerXrayStateTx(ctx, q, serverID, deleted, wasCapable, nowCapable, reason, true)
+}
+
+// CleanupServerSyncStateTx removes server outbox/snapshot rows (and optionally
+// settles billing revocation tasks, sync rows, and user_packages.credentials_synced)
+// for a deleted or non-Xray server inside the caller's transaction.
+func CleanupServerSyncStateTx(ctx context.Context, q DBTX, serverID int64, deleted bool, reason string, settleBilling bool) error {
+	return transitionServerXrayStateTx(ctx, q, serverID, deleted, true, false, reason, settleBilling)
+}
+
+func transitionServerXrayStateTx(ctx context.Context, q DBTX, serverID int64, deleted, wasCapable, nowCapable bool, reason string, settleBilling bool) error {
+	if q == nil || serverID <= 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	nowStr := formatSQLiteTime(now)
+	nowNano := now.UnixNano()
+	trimmedReason := strings.TrimSpace(reason)
+
+	// Promotion / Re-Enable (non-Xray -> Xray-capable): mark durable outbox dirty and queue pending upserts.
+	if !deleted && !wasCapable && nowCapable {
+		hasDirtySync, err := tableExistsTx(ctx, q, "dirty_sync_servers")
+		if err != nil {
+			return err
+		}
+		if hasDirtySync {
+			for _, kind := range []string{"xray_full", "ratelimit"} {
+				if _, err := q.ExecContext(ctx, `
+					INSERT INTO dirty_sync_servers (server_id, kind, reason, updated_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT(server_id, kind) DO UPDATE SET
+						reason = excluded.reason,
+						updated_at = CASE
+							WHEN excluded.updated_at > dirty_sync_servers.updated_at THEN excluded.updated_at
+							ELSE dirty_sync_servers.updated_at + 1
+						END`,
+					serverID, kind, trimmedReason, nowNano); err != nil {
+					return err
+				}
+			}
+		}
+		if !settleBilling {
+			return nil
+		}
+		hasUPs, err := tableExistsTx(ctx, q, "user_packages")
+		if err != nil {
+			return err
+		}
+		hasPkgs, err := tableExistsTx(ctx, q, "packages")
+		if err != nil {
+			return err
+		}
+		hasInb, err := tableExistsTx(ctx, q, "xray_inbounds")
+		if err != nil {
+			return err
+		}
+		hasSyncs, err := tableExistsTx(ctx, q, "user_package_server_syncs")
+		if err != nil {
+			return err
+		}
+		hasPNS, err := tableExistsTx(ctx, q, "package_node_settings")
+		if err != nil {
+			return err
+		}
+		if !hasUPs || !hasPkgs || !hasInb || !hasSyncs || !hasPNS {
+			return nil
+		}
+		hasSeq, err := tableExistsTx(ctx, q, "billing_sync_seq")
+		if err != nil {
+			return err
+		}
+		rows, err := q.QueryContext(ctx, `
+			SELECT DISTINCT up.id
+			FROM user_packages up
+			JOIN packages p ON p.id = up.package_id
+			JOIN xray_inbounds xi ON xi.server_id = ?
+			LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+			WHERE xi.enabled = 1
+			  AND p.enabled = 1
+			  AND up.status IN ('active', 'degraded')
+			  AND (up.expires_at IS NULL OR up.expires_at = '' OR up.expires_at > ?)
+			  AND (
+			      (CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END) = 0
+			      OR up.traffic_billed < (CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END)
+			  )
+			  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+			  AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY up.id ASC`, serverID, nowStr)
+		if err != nil {
+			return err
+		}
+		var upIDs []int64
+		for rows.Next() {
+			var upID int64
+			if serr := rows.Scan(&upID); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			if upID > 0 {
+				upIDs = append(upIDs, upID)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		for _, upID := range upIDs {
+			var createdSeq int64
+			if hasSeq {
+				if _, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO billing_sync_seq (id, seq) VALUES (1, 0)`); err != nil {
+					return err
+				}
+				if _, err := q.ExecContext(ctx, `UPDATE billing_sync_seq SET seq = seq + 1 WHERE id = 1`); err != nil {
+					return err
+				}
+				if err := q.QueryRowContext(ctx, `SELECT seq FROM billing_sync_seq WHERE id = 1`).Scan(&createdSeq); err != nil {
+					return err
+				}
+			}
+			if _, err := q.ExecContext(ctx, `
+				INSERT INTO user_package_server_syncs (
+					user_package_id, server_id, action, required_version, created_seq,
+					dispatched_op_id, dispatched_version, state, last_error, updated_at
+				) VALUES (?, ?, 'upsert', 0, ?, '', 0, 'pending', '', ?)
+				ON CONFLICT(user_package_id, server_id) DO UPDATE SET
+					action = 'upsert',
+					required_version = 0,
+					created_seq = excluded.created_seq,
+					dispatched_op_id = '',
+					dispatched_version = 0,
+					state = 'pending',
+					last_error = '',
+					updated_at = excluded.updated_at`,
+				upID, serverID, createdSeq, nowStr); err != nil {
+				return err
+			}
+			if _, err := q.ExecContext(ctx, `UPDATE user_packages SET credentials_synced = 0, updated_at = ? WHERE id = ?`, nowStr, upID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Only delete or demote (capable -> non-capable) performs terminal cleanup.
+	if !deleted && !(wasCapable && !nowCapable) {
+		return nil
+	}
+	if deleted {
+		for _, tbl := range []string{"xray_inbounds", "server_compiled_snapshots", "dirty_forward_servers", "dirty_sync_servers"} {
+			exists, err := tableExistsTx(ctx, q, tbl)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			if _, err := q.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE server_id = ?`, serverID); err != nil {
+				return err
+			}
+		}
+	} else {
+		hasDirtySync, err := tableExistsTx(ctx, q, "dirty_sync_servers")
+		if err != nil {
+			return err
+		}
+		if hasDirtySync {
+			if _, err := q.ExecContext(ctx, `DELETE FROM dirty_sync_servers WHERE server_id = ? AND kind IN ('xray_full', 'ratelimit')`, serverID); err != nil {
+				return err
+			}
+		}
+	}
+	if !settleBilling {
+		return nil
+	}
+	hasRev, err := tableExistsTx(ctx, q, "credential_revocation_tasks")
+	if err != nil {
+		return err
+	}
+	hasSyncs, err := tableExistsTx(ctx, q, "user_package_server_syncs")
+	if err != nil {
+		return err
+	}
+	if !hasRev && !hasSyncs {
+		return nil
+	}
+	affectedSet := make(map[int64]struct{})
+	collectUPIDs := func(query string, args ...any) error {
+		rows, qerr := q.QueryContext(ctx, query, args...)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var upID int64
+			if serr := rows.Scan(&upID); serr != nil {
+				return serr
+			}
+			if upID > 0 {
+				affectedSet[upID] = struct{}{}
+			}
+		}
+		return rows.Err()
+	}
+	if hasRev {
+		if err := collectUPIDs(`SELECT DISTINCT user_package_id FROM credential_revocation_tasks WHERE server_id = ? AND status IN ('pending', 'dispatched', 'failed')`, serverID); err != nil {
+			return err
+		}
+	}
+	if hasSyncs {
+		if err := collectUPIDs(`SELECT DISTINCT user_package_id FROM user_package_server_syncs WHERE server_id = ?`, serverID); err != nil {
+			return err
+		}
+	}
+	if hasRev {
+		if deleted {
+			if _, err := q.ExecContext(ctx, `DELETE FROM credential_revocation_tasks WHERE server_id = ?`, serverID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := q.ExecContext(ctx, `
+				UPDATE credential_revocation_tasks
+				SET status = 'superseded', last_error = ?, acked_at = ?, updated_at = ?
+				WHERE server_id = ? AND status IN ('pending', 'dispatched', 'failed')`,
+				trimmedReason, nowStr, nowStr, serverID); err != nil {
+				return err
+			}
+		}
+	}
+	if hasSyncs {
+		if _, err := q.ExecContext(ctx, `DELETE FROM user_package_server_syncs WHERE server_id = ?`, serverID); err != nil {
+			return err
+		}
+	}
+	if len(affectedSet) == 0 {
+		return nil
+	}
+	hasUPs, err := tableExistsTx(ctx, q, "user_packages")
+	if err != nil {
+		return err
+	}
+	if !hasUPs {
+		return nil
+	}
+	for upID := range affectedSet {
+		if hasSyncs {
+			var remaining int
+			if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_package_server_syncs WHERE user_package_id = ? AND state != 'applied'`, upID).Scan(&remaining); err != nil {
+				return err
+			}
+			if remaining > 0 {
+				continue
+			}
+		}
+		var status string
+		err := q.QueryRowContext(ctx, `SELECT status FROM user_packages WHERE id = ?`, upID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if hasRev && (status == "expired" || status == "exhausted" || status == "disabled") {
+			var pendingRevokes int
+			if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM credential_revocation_tasks WHERE user_package_id = ? AND status IN ('pending', 'dispatched', 'failed')`, upID).Scan(&pendingRevokes); err != nil {
+				return err
+			}
+			if pendingRevokes > 0 {
+				continue
+			}
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE user_packages SET credentials_synced = 1, updated_at = ? WHERE id = ? AND credentials_synced = 0`, nowStr, upID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteServer removes a server, cascades its inbounds, and settles its outbox and billing sync state.
 func (r *TrafficRepository) DeleteServer(ctx context.Context, id int64) error {
 	if r == nil || r.db == nil {
 		return errors.New("traffic repository not initialized")
 	}
-	res, err := r.db.ExecContext(ctx, `DELETE FROM servers WHERE id = ?`, id)
+	var (
+		q     DBTX = DBTXFromContext(ctx, r.db)
+		tx    *sql.Tx
+		ownTx bool
+		err   error
+	)
+	if TxFromContext(ctx) == nil {
+		tx, err = r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin delete server tx: %w", err)
+		}
+		defer tx.Rollback()
+		q = tx
+		ownTx = true
+	}
+	res, err := q.ExecContext(ctx, `DELETE FROM servers WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("delete server: %w", err)
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
 		return ErrServerNotFound
+	}
+	if err := TransitionServerXrayStateTx(ctx, q, id, true, true, false, "server_deleted"); err != nil {
+		return fmt.Errorf("cleanup server %d sync state: %w", id, err)
+	}
+	if ownTx {
+		return tx.Commit()
 	}
 	return nil
 }

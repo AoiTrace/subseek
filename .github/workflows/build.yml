@@ -43,6 +43,11 @@ jobs:
           cd frontend
           npm ci
 
+      - name: Run frontend unit tests
+        run: |
+          cd frontend
+          npm test
+
       - name: Build frontend (needed for go:embed)
         run: |
           cd frontend
@@ -199,6 +204,10 @@ jobs:
           path: release
           merge-multiple: true
 
+      - name: Copy license notices
+        run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md release/
+
       - name: Add executable permissions
         run: |
           chmod +x release/subseek-linux-amd64 release/subseek-linux-arm64 release/subseek-darwin-amd64 release/subseek-darwin-arm64
@@ -206,7 +215,7 @@ jobs:
       - name: Create checksums
         run: |
           cd release
-          sha256sum subseek-* > checksums.txt
+          sha256sum subseek-* LICENSE THIRD_PARTY_NOTICES.md > checksums.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -222,6 +231,8 @@ jobs:
             release/subseek-darwin-amd64
             release/subseek-darwin-arm64
             release/subseek-windows-amd64.exe
+            release/LICENSE
+            release/THIRD_PARTY_NOTICES.md
             release/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

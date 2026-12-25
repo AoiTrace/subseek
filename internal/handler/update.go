@@ -19,10 +19,9 @@ import (
 	"github.com/AoiTrace/subseek/internal/version"
 )
 
-const (
-	githubRepo   = "AoiTrace/subseek"
-	githubAPIURL = "https://api.github.com/repos/%s/releases/latest"
-)
+const githubRepo = "AoiTrace/subseek"
+
+var githubAPIURL = "https://api.github.com/repos/%s/releases/latest"
 
 // UpdateInfo contains version update information
 type UpdateInfo struct {
@@ -633,6 +632,7 @@ func writeUpdateError(w http.ResponseWriter, status int, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error": err.Error(),
+		"error":           err.Error(),
+		"current_version": version.Version,
 	})
 }

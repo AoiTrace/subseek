@@ -149,6 +149,7 @@ type UserPackage struct {
 	CycleResetAt      *time.Time `json:"cycle_reset_at,omitempty"`
 	DegradedToID      *int64     `json:"degraded_to_id,omitempty"`
 	CredentialsSynced bool       `json:"credentials_synced"`
+	AuthGeneration    int64      `json:"auth_generation,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
@@ -251,26 +252,45 @@ const (
 	RevocationDispatched = "dispatched"
 	RevocationApplied    = "applied"
 	RevocationFailed     = "failed"
+	RevocationSuperseded = "superseded"
 )
+
+// LifecycleTxEvent describes a committed-within-transaction user_package lifecycle change.
+type LifecycleTxEvent struct {
+	Event         string // "deleted" | "status_changed" | "degraded" | "renewed" | "reset"
+	UserPackage   UserPackage
+	PrevPackageID int64
+	PrevStatus    string
+	NewStatus     string
+	Now           time.Time
+}
+
+// LifecycleTxHook executes atomically inside the enclosing SQLite write transaction before commit.
+// Callers may register post-commit side effects using storage.OnTxCommit(txCtx, fn).
+type LifecycleTxHook func(txCtx context.Context, ev LifecycleTxEvent) error
 
 // CredentialRevocationTask persists a durable revocation tombstone independent of user_packages
 // cascade deletion so offline servers always revoke downgraded/deleted credentials on reconnect.
 type CredentialRevocationTask struct {
-	ID              int64      `json:"id"`
-	UserPackageID   int64      `json:"user_package_id"`
-	Username        string     `json:"username"`
-	ServerID        int64      `json:"server_id"`
-	InboundID       int64      `json:"inbound_id"`
-	InboundTag      string     `json:"inbound_tag"`
-	Protocol        string     `json:"protocol"`
-	CredentialEmail string     `json:"credential_email"`
-	RequiredVersion int64      `json:"required_version"`
-	Status          string     `json:"status"`
-	RetryCount      int        `json:"retry_count"`
-	LastError       string     `json:"last_error"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	AckedAt         *time.Time `json:"acked_at,omitempty"`
+	ID                int64      `json:"id"`
+	UserPackageID     int64      `json:"user_package_id"`
+	Username          string     `json:"username"`
+	ServerID          int64      `json:"server_id"`
+	InboundID         int64      `json:"inbound_id"`
+	InboundTag        string     `json:"inbound_tag"`
+	Protocol          string     `json:"protocol"`
+	CredentialEmail   string     `json:"credential_email"`
+	AuthGeneration    int64      `json:"auth_generation,omitempty"`
+	RequiredVersion   int64      `json:"required_version"`
+	CreatedSeq        int64      `json:"created_seq"`
+	DispatchedOpID    string     `json:"dispatched_op_id,omitempty"`
+	DispatchedVersion int64      `json:"dispatched_version,omitempty"`
+	Status            string     `json:"status"`
+	RetryCount        int        `json:"retry_count"`
+	LastError         string     `json:"last_error"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	AckedAt           *time.Time `json:"acked_at,omitempty"`
 }
 
 // ActiveInboundCredential is the canonical authorization record for an enabled inbound.
@@ -286,21 +306,28 @@ type ActiveInboundCredential struct {
 
 // SyncServerOutcome reports per-server credential sync delivery/ACK state.
 type SyncServerOutcome struct {
-	Version int64
-	Applied bool
-	Queued  bool
-	Err     error
+	Version     int64
+	OpID        string
+	ConfigHash  string
+	IsFullSync  bool
+	SnapshotSeq int64
+	Applied     bool
+	Queued      bool
+	Err         error
 }
 
 // UserPackageServerSync maps to user_package_server_syncs.
 type UserPackageServerSync struct {
-	UserPackageID   int64
-	ServerID        int64
-	Action          string // upsert | remove
-	RequiredVersion int64
-	State           string // pending | dispatched | applied | failed
-	LastError       string
-	UpdatedAt       time.Time
+	UserPackageID     int64
+	ServerID          int64
+	Action            string // upsert | remove
+	RequiredVersion   int64
+	CreatedSeq        int64
+	DispatchedOpID    string
+	DispatchedVersion int64
+	State             string // pending | dispatched | applied | failed
+	LastError         string
+	UpdatedAt         time.Time
 }
 
 // PkgInboundKey identifies a (package_id, inbound_tag) lookup pair on a server.

@@ -17,9 +17,29 @@ import (
 const statsReportRetentionSec = 30 * 24 * 3600
 
 var (
-	ErrServerNotFound      = errors.New("server not found")
-	ErrServerGroupNotFound = errors.New("server group not found")
+	ErrServerNotFound          = errors.New("server not found")
+	ErrServerGroupNotFound     = errors.New("server group not found")
+	ErrServerGroupNameConflict = errors.New("server group name already exists")
 )
+
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint failed: unique")
+}
+
+func normalizeReportedXrayMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case XrayEmbedded:
+		return XrayEmbedded
+	case XrayExternal:
+		return XrayExternal
+	default:
+		return ""
+	}
+}
 
 // ServerStore is the consumer storage interface decoupled from internal/storage.
 type ServerStore interface {
@@ -36,7 +56,8 @@ type ServerStore interface {
 	DeleteServer(ctx context.Context, id int64) error
 	RotateServerCredentials(ctx context.Context, id int64, tokenHash, tokenPrefix, hmacSecretEnc string) error
 	UpdateServerStatus(ctx context.Context, id int64, status string, lastSeen time.Time) error
-	UpdateServerHeartbeat(ctx context.Context, id int64, status, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error
+	TouchServerPresence(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode string, lastSeen time.Time) error
+	UpdateServerHeartbeat(ctx context.Context, id int64, status, agentVersion, xrayVersion, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error
 	UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode, capsJSON string, configVersion int64, lastSeen time.Time) error
 	AddServerTraffic(ctx context.Context, id int64, upDelta, downDelta int64) error
 	IncrementConfigVersion(ctx context.Context, id int64) (int64, error)
@@ -60,7 +81,7 @@ type StatsTxRunner interface {
 	RunInStatsTx(ctx context.Context, serverID int64, reportID string, nowUnix int64, fn func(txCtx context.Context) error) (alreadyProcessed bool, err error)
 }
 
-// EnsureSchema idempotently adds servers.last_config_hash and creates processed_stats_reports.
+// EnsureSchema idempotently adds servers.last_config_hash and creates processed_stats_reports & dirty_sync_servers.
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return errors.New("agenthub: db is nil")
@@ -75,8 +96,23 @@ func ensureSchemaDBTX(ctx context.Context, q storage.DBTX) error {
 			report_id    TEXT NOT NULL,
 			processed_at INTEGER NOT NULL,
 			PRIMARY KEY (server_id, report_id)
+		);
+		CREATE TABLE IF NOT EXISTS dirty_sync_servers (
+			server_id  INTEGER NOT NULL,
+			kind       TEXT NOT NULL,
+			reason     TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (server_id, kind)
+		);
+		CREATE TABLE IF NOT EXISTS server_compiled_snapshots (
+			server_id    INTEGER NOT NULL,
+			version      INTEGER NOT NULL,
+			config_hash  TEXT NOT NULL,
+			snapshot_seq INTEGER NOT NULL DEFAULT 0,
+			created_at   INTEGER NOT NULL,
+			PRIMARY KEY (server_id, version)
 		)`); err != nil {
-		return fmt.Errorf("agenthub: create processed_stats_reports: %w", err)
+		return fmt.Errorf("agenthub: create sync/dedup tables: %w", err)
 	}
 	rows, err := q.QueryContext(ctx, `PRAGMA table_info(servers)`)
 	if err != nil {
@@ -136,7 +172,10 @@ func (s *SQLServerStore) ensureSchema(ctx context.Context) error {
 	if s.schemaOK {
 		return nil
 	}
-	if err := ensureSchemaDBTX(ctx, storage.DBTXFromContext(ctx, s.db)); err != nil {
+	if storage.TxFromContext(ctx) != nil {
+		return ensureSchemaDBTX(ctx, storage.DBTXFromContext(ctx, s.db))
+	}
+	if err := ensureSchemaDBTX(ctx, s.db); err != nil {
 		return err
 	}
 	s.schemaOK = true
@@ -161,7 +200,7 @@ const serverSelectCols = `id, name, host, agent_domain, backup_master_urls, grou
 	created_at, updated_at`
 
 func (s *SQLServerStore) ListServerGroups(ctx context.Context) ([]ServerGroupRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, description, sort_order, created_at, updated_at FROM server_groups ORDER BY sort_order ASC, id ASC`)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `SELECT id, name, description, sort_order, created_at, updated_at FROM server_groups ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -179,11 +218,14 @@ func (s *SQLServerStore) ListServerGroups(ctx context.Context) ([]ServerGroupRec
 
 func (s *SQLServerStore) CreateServerGroup(ctx context.Context, g *ServerGroupRecord) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx,
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`INSERT INTO server_groups (name, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
 		g.Name, g.Description, g.SortOrder, now, now,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrServerGroupNameConflict, g.Name)
+		}
 		return err
 	}
 	id, err := res.LastInsertId()
@@ -198,11 +240,14 @@ func (s *SQLServerStore) CreateServerGroup(ctx context.Context, g *ServerGroupRe
 
 func (s *SQLServerStore) UpdateServerGroup(ctx context.Context, g *ServerGroupRecord) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx,
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE server_groups SET name = ?, description = ?, sort_order = ?, updated_at = ? WHERE id = ?`,
 		g.Name, g.Description, g.SortOrder, now, g.ID,
 	)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", ErrServerGroupNameConflict, g.Name)
+		}
 		return err
 	}
 	n, _ := res.RowsAffected()
@@ -214,7 +259,7 @@ func (s *SQLServerStore) UpdateServerGroup(ctx context.Context, g *ServerGroupRe
 }
 
 func (s *SQLServerStore) DeleteServerGroup(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM server_groups WHERE id = ?`, id)
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `DELETE FROM server_groups WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -409,7 +454,7 @@ func (s *SQLServerStore) CreateServer(ctx context.Context, rec *ServerRecord) er
 	if rec.GroupID != nil {
 		groupID = sql.NullInt64{Int64: *rec.GroupID, Valid: true}
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO servers (
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `INSERT INTO servers (
 		name, host, agent_domain, backup_master_urls, group_id, role, comm_mode, xray_mode,
 		token_hash, token_prefix, hmac_secret_enc, status, agent_version, xray_version, region,
 		traffic_source, traffic_unit, traffic_direction, traffic_limit_bytes, traffic_used_up, traffic_used_down,
@@ -450,7 +495,30 @@ func (s *SQLServerStore) UpdateServer(ctx context.Context, rec *ServerRecord) er
 	if rec.GroupID != nil {
 		groupID = sql.NullInt64{Int64: *rec.GroupID, Valid: true}
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE servers SET
+	var (
+		q     storage.DBTX = storage.DBTXFromContext(ctx, s.db)
+		txCtx              = ctx
+		tx    *sql.Tx
+		ownTx bool
+	)
+	if storage.TxFromContext(ctx) == nil {
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		q = tx
+		txCtx = storage.WithTx(ctx, tx)
+		ownTx = true
+	}
+	var prevRole, prevXrayMode string
+	if err := q.QueryRowContext(txCtx, `SELECT role, xray_mode FROM servers WHERE id = ?`, rec.ID).Scan(&prevRole, &prevXrayMode); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrServerNotFound
+		}
+		return err
+	}
+	res, err := q.ExecContext(txCtx, `UPDATE servers SET
 		name = ?, host = ?, agent_domain = ?, backup_master_urls = ?, group_id = ?, role = ?, comm_mode = ?, xray_mode = ?,
 		region = ?, traffic_source = ?, traffic_unit = ?, traffic_direction = ?, traffic_limit_bytes = ?,
 		reset_cycle = ?, reset_day = ?, sort_order = ?, remark = ?,
@@ -472,12 +540,43 @@ func (s *SQLServerStore) UpdateServer(ctx context.Context, rec *ServerRecord) er
 	if n == 0 {
 		return ErrServerNotFound
 	}
+	wasCapable := storage.ServerSupportsXray(prevRole, prevXrayMode)
+	nowCapable := storage.ServerSupportsXray(rec.Role, rec.XrayMode)
+	reason := storage.ServerXrayTransitionReason(rec.Role, rec.XrayMode, nowCapable)
+	if err := storage.TransitionServerXrayStateTx(txCtx, q, rec.ID, false, wasCapable, nowCapable, reason); err != nil {
+		return err
+	}
+	if ownTx {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	rec.UpdatedAt = now
 	return nil
 }
 
 func (s *SQLServerStore) DeleteServer(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM servers WHERE id = ?`, id)
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
+	var (
+		q     storage.DBTX = storage.DBTXFromContext(ctx, s.db)
+		txCtx              = ctx
+		tx    *sql.Tx
+		ownTx bool
+		err   error
+	)
+	if storage.TxFromContext(ctx) == nil {
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		q = tx
+		txCtx = storage.WithTx(ctx, tx)
+		ownTx = true
+	}
+	res, err := q.ExecContext(txCtx, `DELETE FROM servers WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -485,11 +584,17 @@ func (s *SQLServerStore) DeleteServer(ctx context.Context, id int64) error {
 	if n == 0 {
 		return ErrServerNotFound
 	}
+	if err := storage.TransitionServerXrayStateTx(txCtx, q, id, true, true, false, "server_deleted"); err != nil {
+		return err
+	}
+	if ownTx {
+		return tx.Commit()
+	}
 	return nil
 }
 
 func (s *SQLServerStore) RotateServerCredentials(ctx context.Context, id int64, tokenHash, tokenPrefix, hmacSecretEnc string) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE servers SET token_hash = ?, token_prefix = ?, hmac_secret_enc = ?, updated_at = ? WHERE id = ?`,
 		tokenHash, tokenPrefix, hmacSecretEnc, time.Now().UTC(), id,
 	)
@@ -504,34 +609,81 @@ func (s *SQLServerStore) RotateServerCredentials(ctx context.Context, id int64, 
 }
 
 func (s *SQLServerStore) UpdateServerStatus(ctx context.Context, id int64, status string, lastSeen time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE servers SET status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
 		status, lastSeen.UTC(), time.Now().UTC(), id,
 	)
 	return err
 }
 
-func (s *SQLServerStore) UpdateServerHeartbeat(ctx context.Context, id int64, status, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error {
+func (s *SQLServerStore) TouchServerPresence(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode string, lastSeen time.Time) error {
 	now := time.Now().UTC()
-	if xrayMode != "" {
-		_, err := s.db.ExecContext(ctx,
-			`UPDATE servers SET status = ?, xray_mode = ?, metrics_json = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
-			status, xrayMode, metricsJSON, lastSeen.UTC(), now, id,
-		)
-		return err
-	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET status = ?, metrics_json = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
-		status, metricsJSON, lastSeen.UTC(), now, id,
+	agentVersion = strings.TrimSpace(agentVersion)
+	xrayVersion = strings.TrimSpace(xrayVersion)
+	xrayMode = normalizeReportedXrayMode(xrayMode)
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
+		`UPDATE servers SET
+			status = ?,
+			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
+			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
+			last_seen_at = ?,
+			updated_at = ?
+		WHERE id = ?`,
+		StatusOnline,
+		agentVersion, agentVersion,
+		xrayVersion, xrayVersion,
+		xrayMode, xrayMode,
+		lastSeen.UTC(), now, id,
+	)
+	return err
+}
+
+func (s *SQLServerStore) UpdateServerHeartbeat(ctx context.Context, id int64, status, agentVersion, xrayVersion, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error {
+	now := time.Now().UTC()
+	agentVersion = strings.TrimSpace(agentVersion)
+	xrayVersion = strings.TrimSpace(xrayVersion)
+	xrayMode = normalizeReportedXrayMode(xrayMode)
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
+		`UPDATE servers SET
+			status = ?,
+			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
+			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
+			metrics_json = ?,
+			last_seen_at = ?,
+			updated_at = ?
+		WHERE id = ?`,
+		status,
+		agentVersion, agentVersion,
+		xrayVersion, xrayVersion,
+		xrayMode, xrayMode,
+		metricsJSON, lastSeen.UTC(), now, id,
 	)
 	_ = configVersion
 	return err
 }
 
 func (s *SQLServerStore) UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode, capsJSON string, configVersion int64, lastSeen time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET status = ?, agent_version = ?, xray_version = ?, xray_mode = ?, capabilities_json = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
-		StatusOnline, agentVersion, xrayVersion, xrayMode, capsJSON, lastSeen.UTC(), time.Now().UTC(), id,
+	now := time.Now().UTC()
+	agentVersion = strings.TrimSpace(agentVersion)
+	xrayVersion = strings.TrimSpace(xrayVersion)
+	xrayMode = normalizeReportedXrayMode(xrayMode)
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
+		`UPDATE servers SET
+			status = ?,
+			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
+			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
+			capabilities_json = ?,
+			last_seen_at = ?,
+			updated_at = ?
+		WHERE id = ?`,
+		StatusOnline,
+		agentVersion, agentVersion,
+		xrayVersion, xrayVersion,
+		xrayMode, xrayMode,
+		capsJSON, lastSeen.UTC(), now, id,
 	)
 	_ = configVersion
 	return err
@@ -592,10 +744,22 @@ func (s *SQLServerStore) IncrementConfigVersion(ctx context.Context, id int64) (
 // If configHash matches servers.last_config_hash and config_version > 0, it returns (current, false, nil).
 // Otherwise it atomically increments config_version and persists last_config_hash.
 func (s *SQLServerStore) EnsureFullConfigVersion(ctx context.Context, serverID int64, configHash string) (int64, bool, error) {
+	return s.EnsureFullConfigVersionWithSnapshot(ctx, serverID, configHash, 0)
+}
+
+const maxCompiledSnapshotsPerServer = 64
+
+// EnsureFullConfigVersionWithSnapshot atomically maintains servers.config_version / last_config_hash
+// and persists (server_id, version, config_hash, snapshot_seq) into server_compiled_snapshots so
+// Pull/HTTP/WS full config ACKs survive master restarts. When configHash matches last_config_hash,
+// it refreshes snapshot_seq = MAX(snapshot_seq, ?) without bumping config_version.
+func (s *SQLServerStore) EnsureFullConfigVersionWithSnapshot(ctx context.Context, serverID int64, configHash string, snapshotSeq int64) (int64, bool, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return 0, false, err
 	}
 	hash := strings.TrimSpace(configHash)
+	now := time.Now().UTC()
+	nowNano := now.UnixNano()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
@@ -612,21 +776,67 @@ func (s *SQLServerStore) EnsureFullConfigVersion(ctx context.Context, serverID i
 		}
 		return 0, false, err
 	}
+	changed := true
+	targetVer := ver + 1
 	if hash != "" && hash == lastHash && ver > 0 {
-		if err := tx.Commit(); err != nil {
+		changed = false
+		targetVer = ver
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE servers SET config_version = ?, last_config_hash = ?, updated_at = ? WHERE id = ?`,
+			targetVer, hash, now, serverID); err != nil {
 			return 0, false, err
 		}
-		return ver, false, nil
 	}
-	next := ver + 1
-	if _, err := tx.ExecContext(ctx, `UPDATE servers SET config_version = ?, last_config_hash = ?, updated_at = ? WHERE id = ?`,
-		next, hash, time.Now().UTC(), serverID); err != nil {
-		return 0, false, err
+	if hash != "" && targetVer > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO server_compiled_snapshots (server_id, version, config_hash, snapshot_seq, created_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(server_id, version) DO UPDATE SET
+				config_hash = excluded.config_hash,
+				snapshot_seq = CASE
+					WHEN excluded.snapshot_seq > server_compiled_snapshots.snapshot_seq THEN excluded.snapshot_seq
+					ELSE server_compiled_snapshots.snapshot_seq
+				END,
+				created_at = excluded.created_at`,
+			serverID, targetVer, hash, snapshotSeq, nowNano); err != nil {
+			return 0, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM server_compiled_snapshots
+			WHERE server_id = ? AND version NOT IN (
+				SELECT version FROM server_compiled_snapshots
+				WHERE server_id = ?
+				ORDER BY version DESC
+				LIMIT ?
+			)`, serverID, serverID, maxCompiledSnapshotsPerServer); err != nil {
+			return 0, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
-	return next, true, nil
+	return targetVer, changed, nil
+}
+
+// LookupCompiledSnapshot reads persisted compiled full config metadata for (serverID, version).
+func (s *SQLServerStore) LookupCompiledSnapshot(ctx context.Context, serverID, version int64) (configHash string, snapshotSeq int64, found bool, err error) {
+	if serverID <= 0 || version <= 0 {
+		return "", 0, false, nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return "", 0, false, err
+	}
+	err = storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `
+		SELECT config_hash, snapshot_seq
+		FROM server_compiled_snapshots
+		WHERE server_id = ? AND version = ?`, serverID, version).Scan(&configHash, &snapshotSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return strings.TrimSpace(configHash), snapshotSeq, true, nil
 }
 
 // NextDeltaConfigVersion atomically allocates the next delta revision in the same persistent
@@ -744,16 +954,99 @@ func (s *SQLServerStore) ClaimStatsReport(ctx context.Context, serverID int64, r
 	return !newlyClaimed, nil
 }
 
+// DirtySyncServer represents a row in the durable dirty_sync_servers outbox table.
+type DirtySyncServer struct {
+	ServerID  int64  `json:"server_id"`
+	Kind      string `json:"kind"`
+	Reason    string `json:"reason"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// MarkServerDirty records or bumps a durable dirty marker for (serverID, kind),
+// reusing any ambient SQLite transaction stored in ctx.
+func (s *SQLServerStore) MarkServerDirty(ctx context.Context, serverID int64, kind, reason string) error {
+	trimmedKind := strings.TrimSpace(kind)
+	if serverID <= 0 || trimmedKind == "" {
+		return nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
+	nowNano := time.Now().UTC().UnixNano()
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
+		INSERT INTO dirty_sync_servers (server_id, kind, reason, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(server_id, kind) DO UPDATE SET
+			reason = excluded.reason,
+			updated_at = CASE
+				WHEN excluded.updated_at > dirty_sync_servers.updated_at THEN excluded.updated_at
+				ELSE dirty_sync_servers.updated_at + 1
+			END`,
+		serverID, trimmedKind, strings.TrimSpace(reason), nowNano)
+	return err
+}
+
+// ListDirtyServers returns all pending dirty server outbox entries for kind (or all kinds if empty).
+func (s *SQLServerStore) ListDirtyServers(ctx context.Context, kind string) ([]DirtySyncServer, error) {
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	trimmedKind := strings.TrimSpace(kind)
+	query := `SELECT server_id, kind, reason, updated_at FROM dirty_sync_servers`
+	args := make([]any, 0, 1)
+	if trimmedKind != "" {
+		query += ` WHERE kind = ?`
+		args = append(args, trimmedKind)
+	}
+	query += ` ORDER BY updated_at ASC, server_id ASC`
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]DirtySyncServer, 0)
+	for rows.Next() {
+		var d DirtySyncServer
+		if err := rows.Scan(&d.ServerID, &d.Kind, &d.Reason, &d.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ClearServerDirty removes a dirty outbox row only if its updated_at has not advanced past maxUpdatedAt.
+func (s *SQLServerStore) ClearServerDirty(ctx context.Context, serverID int64, kind string, maxUpdatedAt int64) error {
+	trimmedKind := strings.TrimSpace(kind)
+	if serverID <= 0 || trimmedKind == "" || maxUpdatedAt <= 0 {
+		return nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return err
+	}
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
+		DELETE FROM dirty_sync_servers
+		WHERE server_id = ? AND kind = ? AND updated_at <= ?`,
+		serverID, trimmedKind, maxUpdatedAt)
+	return err
+}
+
 // RunInStatsTx serializes stats ingestion for this SQLite store, begins a write transaction
 // with BEGIN IMMEDIATE semantics (write statement first via ClaimStatsReportTx or lock update),
 // executes fn(txCtx) with the shared *sql.Tx and post-commit hook collector attached,
-// rolls back atomically on any error, and runs post-commit hooks strictly after tx.Commit().
+// rolls back atomically on any error, releases statsMu immediately after tx.Commit(),
+// and runs post-commit hooks strictly outside statsMu.
 func (s *SQLServerStore) RunInStatsTx(ctx context.Context, serverID int64, reportID string, nowUnix int64, fn func(txCtx context.Context) error) (bool, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return false, err
 	}
 	s.statsMu.Lock()
-	defer s.statsMu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.statsMu.Unlock()
+		}
+	}()
 
 	runCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -817,6 +1110,9 @@ func (s *SQLServerStore) RunInStatsTx(ctx context.Context, serverID int64, repor
 		return false, cerr
 	}
 	committed = true
+	// R3-02: Release statsMu immediately after commit so post-commit hooks never hold statsMu.
+	locked = false
+	s.statsMu.Unlock()
 	hooks.Run()
 	return false, nil
 }

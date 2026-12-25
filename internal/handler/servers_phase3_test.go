@@ -318,6 +318,24 @@ func TestPhase3BidirectionalNodesSyncUserExitsAndURIs(t *testing.T) {
 	}
 	nodeID := listOut.Nodes[0].ID
 
+	// Before binding package 1 to the inbound, R-11 requires /api/admin/nodes/uris to return empty.
+	unauthURIResp := doServerJSONReq(mux, "GET", fmt.Sprintf("/api/admin/nodes/uris?username=alice&server_id=%d&inbound_id=%d", srvID, inbID), adminTok, nil)
+	if unauthURIResp.Code != http.StatusOK {
+		t.Fatalf("list unbound uris failed: %d %s", unauthURIResp.Code, unauthURIResp.Body.String())
+	}
+	var unauthURIOut struct {
+		Items []nodesync.UserInboundURIItem `json:"items"`
+	}
+	_ = json.Unmarshal(unauthURIResp.Body.Bytes(), &unauthURIOut)
+	if len(unauthURIOut.Items) != 0 {
+		t.Fatalf("expected 0 URIs before binding package_node_settings (R-11), got %+v", unauthURIOut.Items)
+	}
+
+	// Bind alice's package 1 to the created inbound so URI matrix and routed exit resolve an authorized parent inbound and real credential.
+	if _, err := repo.DB().Exec(`INSERT INTO package_node_settings (package_id, inbound_id, enabled) VALUES (1, ?, 1)`, inbID); err != nil {
+		t.Fatalf("bind package_node_settings: %v", err)
+	}
+
 	// GET /api/admin/nodes/uris returns per-user credential URI rewritten by EntryResolver.
 	uriResp := doServerJSONReq(mux, "GET", fmt.Sprintf("/api/admin/nodes/uris?username=alice&server_id=%d&inbound_id=%d", srvID, inbID), adminTok, nil)
 	if uriResp.Code != http.StatusOK {
@@ -329,11 +347,6 @@ func TestPhase3BidirectionalNodesSyncUserExitsAndURIs(t *testing.T) {
 	_ = json.Unmarshal(uriResp.Body.Bytes(), &uriOut)
 	if len(uriOut.Items) != 1 || !uriOut.Items[0].EntryRewritten || !strings.Contains(uriOut.Items[0].URI, "cccccccc-cccc-4ccc-8ccc-cccccccccccc@relay.example.com:10443") {
 		t.Fatalf("unexpected URI matrix output: %+v", uriOut.Items)
-	}
-
-	// Bind alice's package 1 to the created inbound so routed exit resolves an authorized parent inbound and real credential.
-	if _, err := repo.DB().Exec(`INSERT INTO package_node_settings (package_id, inbound_id, enabled) VALUES (1, ?, 1)`, inbID); err != nil {
-		t.Fatalf("bind package_node_settings: %v", err)
 	}
 
 	// Non-silent routed exit creates virtual node in /api/admin/nodes and fires onConfigChanged.

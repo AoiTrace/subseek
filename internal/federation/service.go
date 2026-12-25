@@ -70,7 +70,7 @@ func (s *Service) StartSyncIfNeeded(parent context.Context) error {
 		return nil
 	}
 	var count int
-	if err := s.db.QueryRowContext(parent, `SELECT COUNT(1) FROM federation_peers WHERE sync_enabled = 1`).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(context.WithoutCancel(parent), `SELECT COUNT(1) FROM federation_peers WHERE sync_enabled = 1`).Scan(&count); err != nil {
 		return err
 	}
 	if count == 0 {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/AoiTrace/subseek/internal/agenthub"
 	"github.com/AoiTrace/subseek/internal/auth"
 	"github.com/AoiTrace/subseek/internal/billing"
+	"github.com/AoiTrace/subseek/internal/forward"
 	"github.com/AoiTrace/subseek/internal/handler"
 	"github.com/AoiTrace/subseek/internal/ledger"
 	"github.com/AoiTrace/subseek/internal/logger"
@@ -47,8 +49,304 @@ type SubseekRuntime struct {
 	Compiler      *XrayConfigCompiler
 	Phase2        *Phase2Runtime
 
-	pkgHook *delegatingRateLimitHook
-	cancel  context.CancelFunc
+	pkgHook           *delegatingRateLimitHook
+	forwardSvc        atomic.Pointer[forward.Service]
+	outboxWake        chan int64
+	revokeReplayMu    sync.Mutex
+	revokeReplayRun   map[int64]bool
+	spawnMu           sync.Mutex
+	stopping          bool
+	wg                sync.WaitGroup
+	cancel            context.CancelFunc
+}
+
+func (rt *SubseekRuntime) trySpawn(fn func()) bool {
+	if rt == nil || fn == nil {
+		return false
+	}
+	rt.spawnMu.Lock()
+	if rt.stopping {
+		rt.spawnMu.Unlock()
+		return false
+	}
+	rt.wg.Add(1)
+	rt.spawnMu.Unlock()
+	go func() {
+		defer rt.wg.Done()
+		fn()
+	}()
+	return true
+}
+
+func serverSupportsXrayAndRateLimit(srv *agenthub.ServerRecord) bool {
+	return srv != nil && storage.ServerSupportsXray(srv.Role, srv.XrayMode)
+}
+
+func isTerminalDispatchErr(err error) bool {
+	return errors.Is(err, agenthub.ErrRoleForbidden) || errors.Is(err, agenthub.ErrServerNotFound)
+}
+
+// NotifyServerConfigChanged synchronizes full Xray config and pushes the latest rate-limit
+// snapshot for serverID, persisting durable outbox dirty markers on failure.
+func (rt *SubseekRuntime) NotifyServerConfigChanged(ctx context.Context, serverID int64) {
+	if rt == nil || serverID <= 0 {
+		return
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if rt.ServerStore != nil {
+		srv, err := rt.ServerStore.GetServerByID(baseCtx, serverID)
+		if errors.Is(err, agenthub.ErrServerNotFound) {
+			return
+		}
+		if err == nil && !serverSupportsXrayAndRateLimit(srv) {
+			return
+		}
+	}
+	needFlush := false
+	if rt.Compiler != nil {
+		if _, _, err := rt.Compiler.SyncServerFullConfigConfirmed(baseCtx, serverID); err != nil {
+			if !isTerminalDispatchErr(err) {
+				if !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
+					logger.Warn("Subseek 配置变更同步 Xray 配置失败", "server_id", serverID, "error", err)
+				}
+				if rt.ServerStore != nil {
+					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "xray_full", err.Error())
+				}
+				if !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
+					needFlush = true
+				}
+			}
+		}
+	}
+	if rt.Hub != nil && rt.RateLimitSvc != nil {
+		rlBefore := time.Now().UTC().UnixNano()
+		rlSnap, err := buildRateLimitSnapshotForServer(baseCtx, rt.RateLimitSvc, serverID)
+		if err != nil {
+			if !isTerminalDispatchErr(err) {
+				logger.Warn("Subseek 配置变更构建限速快照失败", "server_id", serverID, "error", err)
+				if rt.ServerStore != nil {
+					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", err.Error())
+				}
+				needFlush = true
+			}
+		} else if _, deliveredLive, err := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); err != nil {
+			if !isTerminalDispatchErr(err) {
+				logger.Warn("Subseek 配置变更推送限速快照失败", "server_id", serverID, "error", err)
+				if rt.ServerStore != nil {
+					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", err.Error())
+				}
+				needFlush = true
+			}
+		} else if !deliveredLive {
+			if rt.ServerStore != nil {
+				_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", "queued_offline")
+			}
+		} else if rt.ServerStore != nil {
+			_ = rt.ServerStore.ClearServerDirty(baseCtx, serverID, "ratelimit", rlBefore)
+		}
+	}
+	if needFlush {
+		rt.triggerOutboxFlush(serverID)
+	}
+}
+
+func (rt *SubseekRuntime) bootstrapAgentSession(ctx context.Context, serverID int64) {
+	if rt == nil || serverID <= 0 || ctx.Err() != nil {
+		return
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	var srv *agenthub.ServerRecord
+	if rt.ServerStore != nil {
+		var err error
+		srv, err = rt.ServerStore.GetServerByID(baseCtx, serverID)
+		if err != nil {
+			return
+		}
+	}
+	if serverSupportsXrayAndRateLimit(srv) {
+		var hasDirtyFull, hasDirtyRL bool
+		if rt.ServerStore != nil {
+			if dirty, derr := rt.ServerStore.ListDirtyServers(baseCtx, ""); derr == nil {
+				for _, d := range dirty {
+					if d.ServerID != serverID {
+						continue
+					}
+					if d.Kind == "xray_full" {
+						hasDirtyFull = true
+					} else if d.Kind == "ratelimit" {
+						hasDirtyRL = true
+					}
+				}
+			}
+		}
+		inboundCount := 0
+		if rt.InboundStore != nil {
+			if inbs, ierr := rt.InboundStore.ListInbounds(baseCtx, serverID); ierr == nil {
+				inboundCount = len(inbs)
+			}
+		}
+		hasXrayState := (srv != nil && srv.ConfigVersion > 0) || inboundCount > 0 || hasDirtyFull
+		if hasXrayState && rt.Compiler != nil {
+			if _, _, err := rt.Compiler.SyncServerFullConfigConfirmed(baseCtx, serverID); err != nil && !isTerminalDispatchErr(err) && !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
+				logger.Warn("Subseek Agent 重连引导同步 Xray 全量配置失败", "server_id", serverID, "error", err)
+			}
+		}
+		if rt.Hub != nil && rt.RateLimitSvc != nil {
+			rlBefore := time.Now().UTC().UnixNano()
+			if rlSnap, err := buildRateLimitSnapshotForServer(baseCtx, rt.RateLimitSvc, serverID); err == nil && (hasXrayState || hasDirtyRL || len(rlSnap.Users) > 0) {
+				if _, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); (perr != nil && !isTerminalDispatchErr(perr)) || (perr == nil && !deliveredLive) {
+					if rt.ServerStore != nil {
+						reason := "queued_offline"
+						if perr != nil {
+							reason = perr.Error()
+						}
+						_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", reason)
+					}
+				} else if perr == nil && deliveredLive && rt.ServerStore != nil {
+					_ = rt.ServerStore.ClearServerDirty(baseCtx, serverID, "ratelimit", rlBefore)
+				}
+			}
+		}
+	}
+	if fwd := rt.forwardSvc.Load(); fwd != nil && srv != nil && agenthub.CheckRolePermission(srv.Role, agenthub.MsgForwardSync, "") == nil {
+		if err := fwd.BootstrapServerSession(baseCtx, serverID); err != nil && !isTerminalDispatchErr(err) {
+			logger.Warn("Subseek Agent 重连引导同步转发规则失败", "server_id", serverID, "error", err)
+		}
+	}
+	rt.flushOutbox(baseCtx, serverID)
+}
+
+func (rt *SubseekRuntime) setForwardService(svc *forward.Service) {
+	if rt == nil {
+		return
+	}
+	rt.forwardSvc.Store(svc)
+}
+
+func (rt *SubseekRuntime) triggerOutboxFlush(serverID int64) {
+	if rt == nil || rt.outboxWake == nil {
+		return
+	}
+	select {
+	case rt.outboxWake <- serverID:
+	default:
+	}
+}
+
+func (rt *SubseekRuntime) tryAcquireRevokeReplay(serverID int64) bool {
+	rt.revokeReplayMu.Lock()
+	defer rt.revokeReplayMu.Unlock()
+	if rt.revokeReplayRun == nil {
+		rt.revokeReplayRun = make(map[int64]bool)
+	}
+	if rt.revokeReplayRun[serverID] {
+		return false
+	}
+	rt.revokeReplayRun[serverID] = true
+	return true
+}
+
+func (rt *SubseekRuntime) releaseRevokeReplay(serverID int64) {
+	rt.revokeReplayMu.Lock()
+	delete(rt.revokeReplayRun, serverID)
+	rt.revokeReplayMu.Unlock()
+}
+
+func (rt *SubseekRuntime) flushOutbox(ctx context.Context, serverID int64) {
+	if rt == nil || ctx.Err() != nil {
+		return
+	}
+	if fwd := rt.forwardSvc.Load(); fwd != nil {
+		if err := fwd.FlushDirtyServers(ctx); err != nil {
+			logger.Warn("Subseek 补偿冲刷脏转发服务器失败", "error", err)
+		}
+	}
+	if rt.ServerStore != nil && rt.Compiler != nil {
+		if dirtyFull, err := rt.ServerStore.ListDirtyServers(ctx, "xray_full"); err != nil {
+			logger.Warn("Subseek 读取脏 Xray 全量配置服务器列表失败", "error", err)
+		} else {
+			for _, d := range dirtyFull {
+				if ctx.Err() != nil {
+					return
+				}
+				if serverID > 0 && d.ServerID != serverID {
+					continue
+				}
+				if _, _, serr := rt.Compiler.SyncServerFullConfigConfirmed(ctx, d.ServerID); serr != nil {
+					if isTerminalDispatchErr(serr) {
+						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "xray_full", d.UpdatedAt); cerr != nil {
+							logger.Warn("Subseek 清理终态脏 Xray 全量配置标记失败", "server_id", d.ServerID, "error", cerr)
+						}
+						continue
+					}
+					if !errors.Is(serr, agenthub.ErrSyncQueuedOffline) {
+						logger.Warn("Subseek 补偿同步 Xray 全量配置失败", "server_id", d.ServerID, "error", serr)
+					}
+					continue
+				}
+				if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "xray_full", d.UpdatedAt); cerr != nil {
+					logger.Warn("Subseek 清理脏 Xray 全量配置标记失败", "server_id", d.ServerID, "error", cerr)
+				}
+			}
+		}
+	}
+	if rt.ServerStore != nil && rt.Hub != nil && rt.RateLimitSvc != nil {
+		if dirtyRL, err := rt.ServerStore.ListDirtyServers(ctx, "ratelimit"); err != nil {
+			logger.Warn("Subseek 读取脏限速服务器列表失败", "error", err)
+		} else {
+			for _, d := range dirtyRL {
+				if ctx.Err() != nil {
+					return
+				}
+				if serverID > 0 && d.ServerID != serverID {
+					continue
+				}
+				if srv, gerr := rt.ServerStore.GetServerByID(ctx, d.ServerID); errors.Is(gerr, agenthub.ErrServerNotFound) || (gerr == nil && !serverSupportsXrayAndRateLimit(srv)) {
+					if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
+						logger.Warn("Subseek 清理无效脏限速标记失败", "server_id", d.ServerID, "error", cerr)
+					}
+					continue
+				}
+				snap, serr := buildRateLimitSnapshotForServer(ctx, rt.RateLimitSvc, d.ServerID)
+				if serr != nil {
+					if isTerminalDispatchErr(serr) {
+						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
+							logger.Warn("Subseek 清理终态脏限速标记失败", "server_id", d.ServerID, "error", cerr)
+						}
+						continue
+					}
+					logger.Warn("Subseek 构建补偿限速快照失败", "server_id", d.ServerID, "error", serr)
+					continue
+				}
+				_, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(ctx, d.ServerID, *snap)
+				if perr != nil {
+					if isTerminalDispatchErr(perr) {
+						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
+							logger.Warn("Subseek 清理终态脏限速标记失败", "server_id", d.ServerID, "error", cerr)
+						}
+						continue
+					}
+					logger.Warn("Subseek 补偿推送限速快照失败", "server_id", d.ServerID, "error", perr)
+					continue
+				}
+				if !deliveredLive {
+					continue
+				}
+				if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
+					logger.Warn("Subseek 清理脏限速标记失败", "server_id", d.ServerID, "error", cerr)
+				}
+			}
+		}
+	}
+	if rt.BillingSvc != nil && rt.tryAcquireRevokeReplay(serverID) {
+		defer rt.releaseRevokeReplay(serverID)
+		if rerr := rt.BillingSvc.ReplayPendingRevocations(ctx, serverID); rerr != nil && !errors.Is(rerr, agenthub.ErrSyncQueuedOffline) {
+			logger.Warn("Subseek 离线撤销墓碑重放失败", "server_id", serverID, "error", rerr)
+		}
+	}
 }
 
 func composeXrayEmail(inboundTag, credentialEmail string) string {
@@ -137,27 +435,33 @@ func makeNodesyncProxyBridge(inboundStore *xraywizard.SQLInboundStore) handler.P
 			SettingsJSON: info.SettingsJSON,
 			StreamJSON:   info.StreamJSON,
 			Credential: nodesync.UserCredential{
-				Email:    credEmail,
-				UUID:     credUUID,
-				Password: credSecret,
-				PSK:      credSecret,
-				Username: credEmail,
-				Flow:     flow,
+				Email:                credEmail,
+				UUID:                 credUUID,
+				Password:             credSecret,
+				PSK:                  credSecret,
+				Username:             credEmail,
+				Flow:                 flow,
+				RequireAllocatedPeer: up.ID > 0 || credEmail != "",
 			},
 		}
 		if inboundStore != nil && strings.EqualFold(spec.Protocol, "wireguard") && node.InboundID > 0 && credEmail != "" {
-			if alloc, err := inboundStore.AllocateOrGetWireGuardPeer(
+			alloc, err := inboundStore.AllocateOrGetWireGuardPeer(
 				context.Background(),
 				node.InboundID,
 				serverAddrsFromSettings(info.SettingsJSON),
 				credEmail,
 				up.ID,
 				credSecret,
-			); err == nil && alloc != nil {
-				spec.Credential.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
-				spec.Credential.AllocatedIP = nonEmptyStr(alloc.AllocatedIPv4, alloc.AllocatedIPv6)
-				spec.Credential.ClientPrivateKey = alloc.ClientPrivateKey
+			)
+			if err != nil || alloc == nil {
+				if err == nil {
+					err = errors.New("empty wireguard peer allocation")
+				}
+				return nil, fmt.Errorf("%w: %v", nodesync.ErrWireGuardAllocationFailed, err)
 			}
+			spec.Credential.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
+			spec.Credential.AllocatedIP = nonEmptyStr(alloc.AllocatedIPv4, alloc.AllocatedIPv6)
+			spec.Credential.ClientPrivateKey = alloc.ClientPrivateKey
 		}
 		return nodesync.BuildClashProxy(spec)
 	}
@@ -168,38 +472,28 @@ func buildNodesyncProxyBridge(node billing.SubscriptionNode, info billing.Inboun
 }
 
 type delegatingRateLimitHook struct {
-	mu       sync.RWMutex
-	base     billing.RateLimitHook
-	onChange func(ctx context.Context, userPackageID int64)
-	onRemove func(ctx context.Context, credentialEmail string, serverIDs []int64)
+	mu   sync.RWMutex
+	base billing.RateLimitHook
 }
 
 func (d *delegatingRateLimitHook) OnUserPackageChanged(ctx context.Context, userPackageID int64) error {
-	var err error
 	d.mu.RLock()
-	base, fn := d.base, d.onChange
+	base := d.base
 	d.mu.RUnlock()
 	if base != nil {
-		err = base.OnUserPackageChanged(ctx, userPackageID)
+		return base.OnUserPackageChanged(ctx, userPackageID)
 	}
-	if fn != nil {
-		fn(ctx, userPackageID)
-	}
-	return err
+	return nil
 }
 
 func (d *delegatingRateLimitHook) OnUserPackageRemoved(ctx context.Context, credentialEmail string, serverIDs []int64) error {
-	var err error
 	d.mu.RLock()
-	base, fn := d.base, d.onRemove
+	base := d.base
 	d.mu.RUnlock()
 	if base != nil {
-		err = base.OnUserPackageRemoved(ctx, credentialEmail, serverIDs)
+		return base.OnUserPackageRemoved(ctx, credentialEmail, serverIDs)
 	}
-	if fn != nil {
-		fn(ctx, credentialEmail, serverIDs)
-	}
-	return err
+	return nil
 }
 
 func (d *delegatingRateLimitHook) OnPackageLimitsOrNodesChanged(ctx context.Context, packageID int64, affectedServerIDs []int64, userPackageEmails []string) error {
@@ -217,15 +511,25 @@ func (rt *SubseekRuntime) Stop() {
 	if rt == nil {
 		return
 	}
+	rt.spawnMu.Lock()
+	if rt.stopping {
+		rt.spawnMu.Unlock()
+		rt.wg.Wait()
+		return
+	}
+	rt.stopping = true
+	cancel := rt.cancel
+	rt.spawnMu.Unlock()
 	if rt.Phase2 != nil {
 		rt.Phase2.Stop()
-	}
-	if rt.cancel != nil {
-		rt.cancel()
 	}
 	if rt.Hub != nil {
 		rt.Hub.Close()
 	}
+	if cancel != nil {
+		cancel()
+	}
+	rt.wg.Wait()
 }
 
 // repoEncryptorAdapter adapts *storage.TrafficRepository AES-256-GCM encryption
@@ -268,10 +572,20 @@ func subseekMasterURL() string {
 
 // hubRateLimitPusher bridges ratelimit.AgentPusher onto agenthub.Hub.
 type hubRateLimitPusher struct {
-	hub *agenthub.Hub
+	hub         *agenthub.Hub
+	serverStore *agenthub.SQLServerStore
 }
 
 func (p *hubRateLimitPusher) PushRateLimits(ctx context.Context, serverID int64, payload ratelimit.PushPayload) error {
+	if p.serverStore != nil && serverID > 0 {
+		srv, gerr := p.serverStore.GetServerByID(ctx, serverID)
+		if errors.Is(gerr, agenthub.ErrServerNotFound) {
+			return nil
+		}
+		if gerr == nil && !serverSupportsXrayAndRateLimit(srv) {
+			return nil
+		}
+	}
 	users := make([]agenthub.UserRateLimit, 0, len(payload.Users))
 	for _, u := range payload.Users {
 		users = append(users, agenthub.UserRateLimit{
@@ -284,22 +598,31 @@ func (p *hubRateLimitPusher) PushRateLimits(ctx context.Context, serverID int64,
 			TempUntilUnix:     u.TempUntilUnix,
 		})
 	}
-	_, err := p.hub.PushRateLimits(ctx, serverID, agenthub.RateLimitPushPayload{
+	rlBefore := time.Now().UTC().UnixNano()
+	_, deliveredLive, err := p.hub.PushRateLimitsConfirmedDelivery(ctx, serverID, agenthub.RateLimitPushPayload{
 		Version:      payload.Version,
 		ReplaceAll:   payload.ReplaceAll,
 		Users:        users,
 		RemoveEmails: append([]string(nil), payload.RemoveEmails...),
 	})
+	if err != nil && !isTerminalDispatchErr(err) && p.serverStore != nil && serverID > 0 {
+		_ = p.serverStore.MarkServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", err.Error())
+	} else if err == nil && !deliveredLive && p.serverStore != nil && serverID > 0 {
+		_ = p.serverStore.MarkServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", "queued_offline")
+	} else if err == nil && deliveredLive && payload.ReplaceAll && p.serverStore != nil && serverID > 0 {
+		_ = p.serverStore.ClearServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", rlBefore)
+	}
 	return err
 }
 
 // hubBillingPusher bridges billing.ConfirmedAgentPusher onto agenthub.Hub using delta syncs.
 type hubBillingPusher struct {
-	db          *sql.DB
-	hub         *agenthub.Hub
-	serverStore agenthub.ServerStore
-	version     atomic.Int64
-	compiler    *XrayConfigCompiler
+	db           *sql.DB
+	hub          *agenthub.Hub
+	serverStore  agenthub.ServerStore
+	billingStore *billing.SQLStore
+	version      atomic.Int64
+	compiler     *XrayConfigCompiler
 }
 
 func newHubBillingPusher(db *sql.DB, hub *agenthub.Hub, compiler *XrayConfigCompiler) *hubBillingPusher {
@@ -311,6 +634,58 @@ func newHubBillingPusher(db *sql.DB, hub *agenthub.Hub, compiler *XrayConfigComp
 func (p *hubBillingPusher) withServerStore(store agenthub.ServerStore) *hubBillingPusher {
 	p.serverStore = store
 	return p
+}
+
+func (p *hubBillingPusher) withBillingStore(store *billing.SQLStore) *hubBillingPusher {
+	p.billingStore = store
+	return p
+}
+
+func (p *hubBillingPusher) settleIfTerminalServer(ctx context.Context, srvID int64, dispatchErr error) bool {
+	if srvID <= 0 {
+		return true
+	}
+	var (
+		deleted bool
+		reason  string
+		settle  bool
+	)
+	if errors.Is(dispatchErr, agenthub.ErrServerNotFound) {
+		deleted = true
+		reason = "server_deleted"
+		settle = true
+	} else if errors.Is(dispatchErr, agenthub.ErrRoleForbidden) {
+		reason = "server_role_forbidden"
+		settle = true
+	}
+	if !settle && p.serverStore != nil {
+		srv, err := p.serverStore.GetServerByID(ctx, srvID)
+		if errors.Is(err, agenthub.ErrServerNotFound) {
+			deleted = true
+			reason = "server_deleted"
+			settle = true
+		} else if err == nil && !serverSupportsXrayAndRateLimit(srv) {
+			if srv.XrayMode == agenthub.XrayDisabled {
+				reason = "server_xray_disabled"
+			} else {
+				reason = "server_role_" + srv.Role
+			}
+			settle = true
+		}
+	}
+	if !settle {
+		return false
+	}
+	if p.billingStore != nil {
+		baseCtx := storage.WithoutTx(ctx)
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if err := p.billingStore.PurgeServerSyncState(baseCtx, srvID, deleted, reason, time.Now().UTC()); err != nil {
+			logger.Warn("Subseek 终态服务器计费状态清理失败", "server_id", srvID, "deleted", deleted, "error", err)
+		}
+	}
+	return true
 }
 
 func (p *hubBillingPusher) nextVersion() int64 {
@@ -330,17 +705,47 @@ func (p *hubBillingPusher) allocDeltaVersion(ctx context.Context, srvID int64) (
 }
 
 func (p *hubBillingPusher) syncFullConfirmed(ctx context.Context, srvID int64) billing.SyncServerOutcome {
+	if p.settleIfTerminalServer(ctx, srvID, nil) {
+		return billing.SyncServerOutcome{Applied: true}
+	}
 	if p.compiler == nil {
 		return billing.SyncServerOutcome{Err: errors.New("xray config compiler unavailable for full sync")}
 	}
-	fullVer, fullRes, fullErr := p.compiler.SyncServerFullConfigConfirmed(ctx, srvID)
+	opID, fullVer, configHash, snapshotSeq, fullRes, fullErr := p.compiler.SyncServerFullConfigConfirmedWithSnapshot(ctx, srvID)
 	if fullErr == nil && fullRes != nil && fullRes.OK {
-		return billing.SyncServerOutcome{Version: fullVer, Applied: true}
+		return billing.SyncServerOutcome{
+			Version:     fullVer,
+			OpID:        opID,
+			ConfigHash:  configHash,
+			IsFullSync:  true,
+			SnapshotSeq: snapshotSeq,
+			Applied:     true,
+		}
+	}
+	if fullErr == nil && fullRes == nil && p.settleIfTerminalServer(ctx, srvID, nil) {
+		return billing.SyncServerOutcome{Applied: true}
+	}
+	if fullErr != nil && p.settleIfTerminalServer(ctx, srvID, fullErr) {
+		return billing.SyncServerOutcome{Applied: true}
 	}
 	if errors.Is(fullErr, agenthub.ErrSyncQueuedOffline) {
-		return billing.SyncServerOutcome{Version: fullVer, Queued: true}
+		return billing.SyncServerOutcome{
+			Version:     fullVer,
+			OpID:        opID,
+			ConfigHash:  configHash,
+			IsFullSync:  true,
+			SnapshotSeq: snapshotSeq,
+			Queued:      true,
+		}
 	}
-	return billing.SyncServerOutcome{Version: fullVer, Err: fullErr}
+	return billing.SyncServerOutcome{
+		Version:     fullVer,
+		OpID:        opID,
+		ConfigHash:  configHash,
+		IsFullSync:  true,
+		SnapshotSeq: snapshotSeq,
+		Err:         fullErr,
+	}
 }
 
 func (p *hubBillingPusher) lookupInboundMeta(ctx context.Context, inboundID int64) (settingsJSON, transport, security string) {
@@ -375,30 +780,49 @@ func resolveVLESSFlow(protocol, settingsJSON, transport, security string) string
 }
 
 func (p *hubBillingPusher) syncDeltaConfirmed(ctx context.Context, srvID int64, delta *agenthub.ConfigDelta) billing.SyncServerOutcome {
+	if p.settleIfTerminalServer(ctx, srvID, nil) {
+		return billing.SyncServerOutcome{Applied: true}
+	}
 	baseVer, nextVer, err := p.allocDeltaVersion(ctx, srvID)
 	if err != nil {
+		if p.settleIfTerminalServer(ctx, srvID, err) {
+			return billing.SyncServerOutcome{Applied: true}
+		}
 		return billing.SyncServerOutcome{Err: err}
 	}
-	res, err := p.hub.SyncXrayConfigConfirmed(ctx, srvID, agenthub.ConfigSyncPayload{
+	opID, sentVer, res, err := p.hub.SyncXrayConfigConfirmedWithMeta(ctx, srvID, agenthub.ConfigSyncPayload{
 		Mode:        "delta",
 		BaseVersion: baseVer,
 		Version:     nextVer,
 		Delta:       delta,
 	}, 5*time.Second)
+	if sentVer <= 0 {
+		sentVer = nextVer
+	}
+	if err != nil && p.settleIfTerminalServer(ctx, srvID, err) {
+		return billing.SyncServerOutcome{Applied: true}
+	}
 	if res != nil && res.NeedFullSync && p.compiler != nil {
 		return p.syncFullConfirmed(ctx, srvID)
 	}
 	if errors.Is(err, agenthub.ErrSyncQueuedOffline) {
-		return billing.SyncServerOutcome{Version: nextVer, Queued: true}
+		return billing.SyncServerOutcome{Version: sentVer, OpID: opID, Queued: true}
 	}
 	if err == nil && res != nil && res.OK {
-		appliedVer := res.Version
-		if appliedVer <= 0 {
-			appliedVer = nextVer
+		if res.Version != sentVer {
+			return billing.SyncServerOutcome{
+				Version: sentVer,
+				OpID:    opID,
+				Err:     fmt.Errorf("%w: version mismatch (got %d want %d)", agenthub.ErrAgentSyncRejected, res.Version, sentVer),
+			}
 		}
-		return billing.SyncServerOutcome{Version: appliedVer, Applied: true}
+		return billing.SyncServerOutcome{
+			Version: res.Version,
+			OpID:    nonEmptyStr(opID, nonEmptyStr(res.OpID, res.ReplyTo)),
+			Applied: true,
+		}
 	}
-	return billing.SyncServerOutcome{Version: nextVer, Err: err}
+	return billing.SyncServerOutcome{Version: sentVer, OpID: opID, Err: err}
 }
 
 func sortedServerIDsFromMap[V any](m map[int64]V) []int64 {
@@ -471,6 +895,10 @@ func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cre
 	outcomes := make(map[int64]billing.SyncServerOutcome, len(allServers))
 	var firstErr error
 	for _, srvID := range sortedServerIDsFromMap(allServers) {
+		if p.settleIfTerminalServer(ctx, srvID, nil) {
+			outcomes[srvID] = billing.SyncServerOutcome{Applied: true}
+			continue
+		}
 		var oc billing.SyncServerOutcome
 		if fullSyncServers[srvID] {
 			oc = p.syncFullConfirmed(ctx, srvID)
@@ -478,6 +906,9 @@ func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cre
 			oc = p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
 				UpsertUsers: byServer[srvID],
 			})
+		}
+		if oc.Err != nil && p.settleIfTerminalServer(ctx, srvID, oc.Err) {
+			oc = billing.SyncServerOutcome{Applied: true}
 		}
 		outcomes[srvID] = oc
 		if oc.Err != nil && firstErr == nil {
@@ -490,6 +921,48 @@ func (p *hubBillingPusher) UpsertUserOnServersConfirmed(ctx context.Context, cre
 func (p *hubBillingPusher) UpsertUserOnServers(ctx context.Context, cred billing.UserCredential, targets []billing.InboundTarget) error {
 	_, err := p.UpsertUserOnServersConfirmed(ctx, cred, targets)
 	return err
+}
+
+func (p *hubBillingPusher) removeDeltaWithFallback(ctx context.Context, srvID int64, removes []agenthub.RemoveUserDelta) billing.SyncServerOutcome {
+	oc := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
+		RemoveUsers: removes,
+	})
+	// Retry each composite entry individually only when the agent explicitly rejected
+	// a multi-inbound batch (e.g. one missing inbound/user cannot block others).
+	if !oc.Applied && !oc.Queued && errors.Is(oc.Err, agenthub.ErrAgentSyncRejected) && len(removes) > 1 {
+		var (
+			srvErr    error
+			lastVer   = oc.Version
+			allOK     = true
+			anyQueued bool
+		)
+		for _, single := range removes {
+			singleOC := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
+				RemoveUsers: []agenthub.RemoveUserDelta{single},
+			})
+			if singleOC.Version > lastVer {
+				lastVer = singleOC.Version
+			}
+			if singleOC.Queued {
+				anyQueued = true
+				allOK = false
+				continue
+			}
+			if !singleOC.Applied {
+				allOK = false
+				if singleOC.Err != nil && srvErr == nil {
+					srvErr = singleOC.Err
+				}
+			}
+		}
+		oc = billing.SyncServerOutcome{
+			Version: lastVer,
+			Applied: allOK,
+			Queued:  anyQueued && srvErr == nil,
+			Err:     srvErr,
+		}
+	}
+	return oc
 }
 
 func (p *hubBillingPusher) RemoveUserFromServersConfirmed(ctx context.Context, credentialEmail string, targets []billing.InboundTarget) (map[int64]billing.SyncServerOutcome, error) {
@@ -530,19 +1003,14 @@ func (p *hubBillingPusher) RemoveUserFromServersConfirmed(ctx context.Context, c
 				}
 			}
 		}
-		if fullSyncServers[t.ServerID] {
-			continue
-		}
 		if !xraywizard.SupportsDynamicAccountDelta(t.Protocol, settingsJSON) {
 			fullSyncServers[t.ServerID] = true
-			delete(compositeByServer, t.ServerID)
 			continue
 		}
 		if xraywizard.ShouldOmitDormantInbound(t.Protocol, settingsJSON, 0) && p.compiler != nil {
 			creds, cerr := loadActive()
 			if cerr != nil || len(creds) == 0 {
 				fullSyncServers[t.ServerID] = true
-				delete(compositeByServer, t.ServerID)
 				continue
 			}
 		}
@@ -561,49 +1029,32 @@ func (p *hubBillingPusher) RemoveUserFromServersConfirmed(ctx context.Context, c
 	outcomes := make(map[int64]billing.SyncServerOutcome, len(allServers))
 	var firstErr error
 	for _, srvID := range sortedServerIDsFromMap(allServers) {
+		if p.settleIfTerminalServer(ctx, srvID, nil) {
+			outcomes[srvID] = billing.SyncServerOutcome{Applied: true}
+			continue
+		}
 		var oc billing.SyncServerOutcome
 		if fullSyncServers[srvID] {
 			oc = p.syncFullConfirmed(ctx, srvID)
-		} else {
-			removes := compositeByServer[srvID]
-			oc = p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
-				RemoveUsers: removes,
-			})
-			// Retry each composite entry individually only when the agent explicitly rejected
-			// a multi-inbound batch (e.g. one missing inbound/user cannot block others).
-			if !oc.Applied && !oc.Queued && errors.Is(oc.Err, agenthub.ErrAgentSyncRejected) && len(removes) > 1 {
-				var (
-					srvErr    error
-					lastVer   = oc.Version
-					allOK     = true
-					anyQueued bool
-				)
-				for _, single := range removes {
-					singleOC := p.syncDeltaConfirmed(ctx, srvID, &agenthub.ConfigDelta{
-						RemoveUsers: []agenthub.RemoveUserDelta{single},
-					})
-					if singleOC.Version > lastVer {
-						lastVer = singleOC.Version
-					}
-					if singleOC.Queued {
-						anyQueued = true
-						allOK = false
-						continue
-					}
-					if !singleOC.Applied {
-						allOK = false
-						if singleOC.Err != nil && srvErr == nil {
-							srvErr = singleOC.Err
-						}
-					}
+			// CRIT-01 defense in depth: if full sync failed locally before dispatching or queueing
+			// (e.g., compile failure on a static inbound), still revoke dynamic-delta inbounds on this server.
+			if !oc.Applied && !oc.Queued && oc.OpID == "" && oc.Err != nil && len(compositeByServer[srvID]) > 0 {
+				deltaOC := p.removeDeltaWithFallback(ctx, srvID, compositeByServer[srvID])
+				if deltaOC.Version > oc.Version {
+					oc.Version = deltaOC.Version
 				}
-				oc = billing.SyncServerOutcome{
-					Version: lastVer,
-					Applied: allOK,
-					Queued:  anyQueued && srvErr == nil,
-					Err:     srvErr,
+				if deltaOC.OpID != "" {
+					oc.OpID = deltaOC.OpID
+				}
+				if deltaOC.Err != nil {
+					oc.Err = errors.Join(oc.Err, deltaOC.Err)
 				}
 			}
+		} else {
+			oc = p.removeDeltaWithFallback(ctx, srvID, compositeByServer[srvID])
+		}
+		if oc.Err != nil && p.settleIfTerminalServer(ctx, srvID, oc.Err) {
+			oc = billing.SyncServerOutcome{Applied: true}
 		}
 		outcomes[srvID] = oc
 		if oc.Err != nil && firstErr == nil {
@@ -680,7 +1131,7 @@ type XrayConfigCompiler struct {
 	lastSync          map[int64]time.Time
 	snapshotLocks     map[int64]*sync.Mutex
 	extraCreds        func(ctx context.Context, serverID int64, inboundTag string) ([]activeCredRow, error)
-	onFullSyncApplied func(ctx context.Context, serverID int64, version int64)
+	onFullSyncApplied func(ctx context.Context, serverID int64, appliedVer, expectedVer int64, gotHash, wantHash string, snapshotSeq int64)
 }
 
 func NewXrayConfigCompiler(
@@ -706,6 +1157,26 @@ func NewXrayConfigCompiler(
 	}
 }
 
+type compiledSnapshotStore interface {
+	EnsureFullConfigVersionWithSnapshot(ctx context.Context, serverID int64, configHash string, snapshotSeq int64) (version int64, changed bool, err error)
+	LookupCompiledSnapshot(ctx context.Context, serverID, version int64) (configHash string, snapshotSeq int64, found bool, err error)
+}
+
+func (c *XrayConfigCompiler) lookupCompiledFullSnapshot(ctx context.Context, serverID, ver int64) (configHash string, snapshotSeq int64, found bool) {
+	if c == nil || c.serverStore == nil || serverID <= 0 || ver <= 0 {
+		return "", 0, false
+	}
+	cs, ok := c.serverStore.(compiledSnapshotStore)
+	if !ok {
+		return "", 0, false
+	}
+	hash, seq, ok, err := cs.LookupCompiledSnapshot(ctx, serverID, ver)
+	if err != nil || !ok {
+		return "", 0, false
+	}
+	return hash, seq, true
+}
+
 // getSnapshotVersionLock returns the per-server mutex serializing DB snapshot reads +
 // EnsureFullConfigVersion against concurrent NextDeltaConfigVersion allocations so no
 // delta allocated after snapshot capture can ever receive required_version <= compiledVersion.
@@ -729,19 +1200,19 @@ func (c *XrayConfigCompiler) WithBillingStore(store *billing.SQLStore) *XrayConf
 	return c
 }
 
-// SetOnFullSyncApplied registers a callback invoked once a full config version is confirmed on a server.
-func (c *XrayConfigCompiler) SetOnFullSyncApplied(fn func(ctx context.Context, serverID int64, version int64)) {
+// SetOnFullSyncApplied registers a callback invoked once a full config snapshot is strictly verified on a server.
+func (c *XrayConfigCompiler) SetOnFullSyncApplied(fn func(ctx context.Context, serverID int64, appliedVer, expectedVer int64, gotHash, wantHash string, snapshotSeq int64)) {
 	c.mu.Lock()
 	c.onFullSyncApplied = fn
 	c.mu.Unlock()
 }
 
-func (c *XrayConfigCompiler) fireFullSyncApplied(ctx context.Context, serverID int64, version int64) {
+func (c *XrayConfigCompiler) fireFullSyncApplied(ctx context.Context, serverID int64, appliedVer, expectedVer int64, gotHash, wantHash string, snapshotSeq int64) {
 	c.mu.Lock()
 	fn := c.onFullSyncApplied
 	c.mu.Unlock()
 	if fn != nil {
-		fn(ctx, serverID, version)
+		fn(ctx, serverID, appliedVer, expectedVer, gotHash, wantHash, snapshotSeq)
 	}
 }
 
@@ -824,21 +1295,38 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfig(ctx context.Context, serv
 // BuildFullServerXrayConfigWithHash compiles the full runnable Xray JSON config for a server
 // and returns its persistent monotonic config version alongside its SHA-256 hex digest.
 func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Context, serverID int64) (json.RawMessage, int64, string, error) {
+	raw, ver, configHash, _, err := c.BuildFullServerXrayConfigWithSnapshot(ctx, serverID)
+	return raw, ver, configHash, err
+}
+
+// BuildFullServerXrayConfigWithSnapshot captures billing sync snapshot_seq BEFORE reading
+// any inbound/credential state, compiles the full Xray config, records snapshot metadata
+// keyed by (serverID, ver), and returns (raw, ver, configHash, snapshotSeq, err).
+func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithSnapshot(ctx context.Context, serverID int64) (json.RawMessage, int64, string, int64, error) {
 	svMu := c.getSnapshotVersionLock(serverID)
 	svMu.Lock()
 	defer svMu.Unlock()
 
+	var snapshotSeq int64
+	if c.billingStore != nil {
+		var serr error
+		snapshotSeq, serr = c.billingStore.CurrentSyncSeq(ctx)
+		if serr != nil {
+			return nil, 0, "", 0, serr
+		}
+	}
+
 	allInbounds, err := c.inboundStore.ListInbounds(ctx, serverID)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 	lbs, err := c.inboundStore.ListLoadBalancers(ctx)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 	allExits, err := c.userExitStore.ListUserExits(ctx, "")
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 	exits := make([]xraywizard.UserExitRecord, 0, len(allExits))
 	for _, ex := range allExits {
@@ -860,7 +1348,7 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 
 		creds, cerr := c.listActiveCredsForInbound(ctx, inb.ID)
 		if cerr != nil {
-			return nil, 0, "", cerr
+			return nil, 0, "", 0, cerr
 		}
 		c.mu.Lock()
 		extraCreds := c.extraCreds
@@ -868,7 +1356,7 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 		if extraCreds != nil {
 			fedCreds, ferr := extraCreds(ctx, serverID, inb.Tag)
 			if ferr != nil {
-				return nil, 0, "", fmt.Errorf("load federated inbound creds: %w", ferr)
+				return nil, 0, "", 0, fmt.Errorf("load federated inbound creds: %w", ferr)
 			}
 			if len(fedCreds) > 0 {
 				creds = append(creds, fedCreds...)
@@ -914,7 +1402,7 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 			settings, serr = xraywizard.CompileInboundSettings(inb.Tag, inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, protoCreds)
 		}
 		if serr != nil {
-			return nil, 0, "", fmt.Errorf("compile inbound %s (%s) settings: %w", inb.Tag, inb.Protocol, serr)
+			return nil, 0, "", 0, fmt.Errorf("compile inbound %s (%s) settings: %w", inb.Tag, inb.Protocol, serr)
 		}
 
 		inbObj := map[string]any{
@@ -950,7 +1438,7 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 		DecryptFunc:          c.enc.Decrypt,
 	})
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 
 	outbounds := compiled.Outbounds
@@ -999,59 +1487,114 @@ func (c *XrayConfigCompiler) BuildFullServerXrayConfigWithHash(ctx context.Conte
 
 	raw, err := json.Marshal(doc)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 	sum := sha256.Sum256(raw)
 	configHash := hex.EncodeToString(sum[:])
 
 	var ver int64
 	if c.serverStore != nil {
-		v, _, verr := c.serverStore.EnsureFullConfigVersion(ctx, serverID, configHash)
-		if verr != nil && !errors.Is(verr, agenthub.ErrServerNotFound) {
-			return nil, 0, "", verr
+		var verr error
+		if cs, ok := c.serverStore.(compiledSnapshotStore); ok {
+			ver, _, verr = cs.EnsureFullConfigVersionWithSnapshot(ctx, serverID, configHash, snapshotSeq)
+		} else {
+			ver, _, verr = c.serverStore.EnsureFullConfigVersion(ctx, serverID, configHash)
 		}
-		ver = v
+		if verr != nil && !errors.Is(verr, agenthub.ErrServerNotFound) {
+			return nil, 0, "", 0, verr
+		}
 	}
 	if ver <= 0 {
 		ver = c.buildServerVersionFallback(serverID, configHash)
 	}
-	return raw, ver, configHash, nil
+	return raw, ver, configHash, snapshotSeq, nil
 }
 
-// SyncServerFullConfigConfirmed compiles and pushes the latest full Xray config, waiting for ACK on WS agents.
-func (c *XrayConfigCompiler) SyncServerFullConfigConfirmed(ctx context.Context, serverID int64) (int64, *agenthub.ConfigSyncResultPayload, error) {
+type dirtyServerMarker interface {
+	MarkServerDirty(ctx context.Context, serverID int64, kind, reason string) error
+}
+
+func (c *XrayConfigCompiler) markFullSyncDirty(ctx context.Context, serverID int64, reason string) {
+	if c == nil || c.serverStore == nil || serverID <= 0 {
+		return
+	}
+	if dm, ok := c.serverStore.(dirtyServerMarker); ok {
+		baseCtx := storage.WithoutTx(ctx)
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		_ = dm.MarkServerDirty(baseCtx, serverID, "xray_full", reason)
+	}
+}
+
+// SyncServerFullConfigConfirmedWithSnapshot compiles and pushes the latest full Xray config,
+// strictly requiring matching Version and non-empty ConfigHash before confirming the snapshot.
+func (c *XrayConfigCompiler) SyncServerFullConfigConfirmedWithSnapshot(ctx context.Context, serverID int64) (string, int64, string, int64, *agenthub.ConfigSyncResultPayload, error) {
 	if c == nil || c.hub == nil || serverID <= 0 {
-		return 0, nil, nil
+		return "", 0, "", 0, nil, nil
 	}
 	srv, err := c.serverStore.GetServerByID(ctx, serverID)
 	if err != nil {
-		return 0, nil, err
+		return "", 0, "", 0, nil, err
 	}
-	if srv.Role == agenthub.RoleMonitorOnly || srv.XrayMode == agenthub.XrayDisabled {
-		return 0, nil, nil
+	if !serverSupportsXrayAndRateLimit(srv) {
+		return "", 0, "", 0, nil, nil
 	}
-	raw, ver, configHash, err := c.BuildFullServerXrayConfigWithHash(ctx, serverID)
+	raw, ver, configHash, snapshotSeq, err := c.BuildFullServerXrayConfigWithSnapshot(ctx, serverID)
 	if err != nil {
-		return 0, nil, err
+		if !isTerminalDispatchErr(err) {
+			c.markFullSyncDirty(ctx, serverID, err.Error())
+		}
+		return "", 0, "", 0, nil, err
 	}
-	c.mu.Lock()
-	c.lastSync[serverID] = time.Now()
-	c.mu.Unlock()
-	res, err := c.hub.SyncXrayConfigConfirmed(ctx, serverID, agenthub.ConfigSyncPayload{
+	opID, _, res, err := c.hub.SyncXrayConfigConfirmedWithMeta(ctx, serverID, agenthub.ConfigSyncPayload{
 		Mode:       "full",
 		Version:    ver,
 		ConfigHash: configHash,
 		FullConfig: raw,
 	}, 8*time.Second)
-	if err == nil && res != nil && res.OK {
-		if res.Version > 0 && res.Version != ver {
-			return ver, res, fmt.Errorf("%w: version mismatch (got %d want %d)", agenthub.ErrAgentSyncRejected, res.Version, ver)
-		}
-		if res.ConfigHash != "" && res.ConfigHash != configHash {
-			return ver, res, fmt.Errorf("%w: config_hash mismatch (got %s want %s)", agenthub.ErrAgentSyncRejected, res.ConfigHash, configHash)
-		}
-		c.fireFullSyncApplied(ctx, serverID, ver)
+	if errors.Is(err, agenthub.ErrSyncQueuedOffline) {
+		c.markFullSyncDirty(ctx, serverID, "queued_offline")
+		c.mu.Lock()
+		c.lastSync[serverID] = time.Now()
+		c.mu.Unlock()
+		return opID, ver, configHash, snapshotSeq, res, err
 	}
+	if err != nil {
+		if !isTerminalDispatchErr(err) {
+			c.markFullSyncDirty(ctx, serverID, err.Error())
+		}
+		return opID, ver, configHash, snapshotSeq, res, err
+	}
+	if res == nil || !res.OK {
+		reason := "full xray config sync rejected"
+		if res != nil && strings.TrimSpace(res.Error) != "" {
+			reason = strings.TrimSpace(res.Error)
+		}
+		c.markFullSyncDirty(ctx, serverID, reason)
+		return opID, ver, configHash, snapshotSeq, res, fmt.Errorf("%w: %s", agenthub.ErrAgentSyncRejected, reason)
+	}
+	gotHash := strings.TrimSpace(res.ConfigHash)
+	if res.Version != ver {
+		verErr := fmt.Errorf("%w: version mismatch (got %d want %d)", agenthub.ErrAgentSyncRejected, res.Version, ver)
+		c.markFullSyncDirty(ctx, serverID, verErr.Error())
+		return opID, ver, configHash, snapshotSeq, res, verErr
+	}
+	if gotHash == "" || gotHash != configHash {
+		hashErr := fmt.Errorf("%w: config_hash mismatch (got %q want %q)", agenthub.ErrAgentSyncRejected, gotHash, configHash)
+		c.markFullSyncDirty(ctx, serverID, hashErr.Error())
+		return opID, ver, configHash, snapshotSeq, res, hashErr
+	}
+	c.mu.Lock()
+	c.lastSync[serverID] = time.Now()
+	c.mu.Unlock()
+	c.fireFullSyncApplied(ctx, serverID, res.Version, ver, gotHash, configHash, snapshotSeq)
+	return opID, ver, configHash, snapshotSeq, res, nil
+}
+
+// SyncServerFullConfigConfirmed compiles and pushes the latest full Xray config, waiting for ACK on WS agents.
+func (c *XrayConfigCompiler) SyncServerFullConfigConfirmed(ctx context.Context, serverID int64) (int64, *agenthub.ConfigSyncResultPayload, error) {
+	_, ver, _, _, res, err := c.SyncServerFullConfigConfirmedWithSnapshot(ctx, serverID)
 	return ver, res, err
 }
 
@@ -1071,6 +1614,12 @@ func (c *XrayConfigCompiler) maybeAutoSyncOnHeartbeat(parentCtx context.Context,
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
+	if c.serverStore != nil {
+		srv, serr := c.serverStore.GetServerByID(ctx, serverID)
+		if serr != nil || !serverSupportsXrayAndRateLimit(srv) {
+			return
+		}
+	}
 	inbounds, err := c.inboundStore.ListInbounds(ctx, serverID)
 	if err != nil {
 		return
@@ -1082,15 +1631,16 @@ func (c *XrayConfigCompiler) maybeAutoSyncOnHeartbeat(parentCtx context.Context,
 			break
 		}
 	}
-	if !hasEnabled {
+	if !hasEnabled && len(inbounds) == 0 && hb.ConfigVersion == 0 && !hb.XrayRunning {
 		return
 	}
-	raw, ver, configHash, err := c.BuildFullServerXrayConfigWithHash(ctx, serverID)
+	raw, ver, configHash, snapshotSeq, err := c.BuildFullServerXrayConfigWithSnapshot(ctx, serverID)
 	if err != nil {
 		return
 	}
-	if hb.XrayRunning && hb.ConfigVersion == ver && (hb.ConfigHash == "" || hb.ConfigHash == configHash) {
-		c.fireFullSyncApplied(ctx, serverID, hb.ConfigVersion)
+	hbHash := strings.TrimSpace(hb.ConfigHash)
+	if hb.XrayRunning && hb.ConfigVersion == ver && hbHash != "" && hbHash == configHash {
+		c.fireFullSyncApplied(ctx, serverID, hb.ConfigVersion, ver, hbHash, configHash, snapshotSeq)
 		return
 	}
 	c.mu.Lock()
@@ -1108,10 +1658,11 @@ func (c *XrayConfigCompiler) maybeAutoSyncOnHeartbeat(parentCtx context.Context,
 		FullConfig: raw,
 	}, 8*time.Second)
 	if err == nil && res != nil && res.OK {
-		if (res.Version == 0 || res.Version == ver) && (res.ConfigHash == "" || res.ConfigHash == configHash) {
-			c.fireFullSyncApplied(ctx, serverID, ver)
+		gotHash := strings.TrimSpace(res.ConfigHash)
+		if res.Version == ver && gotHash != "" && gotHash == configHash {
+			c.fireFullSyncApplied(ctx, serverID, res.Version, ver, gotHash, configHash, snapshotSeq)
 		} else {
-			logger.Warn("Subseek 自动下发 Xray 全量配置确认版本/哈希不匹配", "server_id", serverID, "want_ver", ver, "got_ver", res.Version, "want_hash", configHash, "got_hash", res.ConfigHash)
+			logger.Warn("Subseek 自动下发 Xray 全量配置确认版本/哈希不匹配", "server_id", serverID, "want_ver", ver, "got_ver", res.Version, "want_hash", configHash, "got_hash", gotHash)
 		}
 		return
 	}
@@ -1277,28 +1828,177 @@ func wireSubseekServices(
 		WithBillingStore(billingStore)
 
 	// 4. RateLimit service (SpeedMonitor + dynamic ratelimit.push bridge).
-	rlSvc := ratelimit.NewService(rlStore, &hubRateLimitPusher{hub: hub})
+	rlSvc := ratelimit.NewService(rlStore, &hubRateLimitPusher{hub: hub, serverStore: serverStore})
 
 	// 5. Billing service (multi-package carpooling + confirmed delta upsert/remove + RateLimitHook).
 	pkgHook := &delegatingRateLimitHook{base: rlSvc}
 	billingSvc := billing.NewService(
 		billingStore,
-		newHubBillingPusher(db, hub, compiler).withServerStore(serverStore),
+		newHubBillingPusher(db, hub, compiler).withServerStore(serverStore).withBillingStore(billingStore),
 		billing.WithRateLimitHook(pkgHook),
 	)
-	compiler.SetOnFullSyncApplied(func(ctx context.Context, serverID int64, version int64) {
-		if err := billingSvc.AcknowledgeServerConfigVersion(ctx, serverID, version, true); err != nil {
-			logger.Warn("Subseek 全量同步确认回写计费状态失败", "server_id", serverID, "version", version, "error", err)
+	rt := &SubseekRuntime{
+		Hub:           hub,
+		ServerStore:   serverStore,
+		InboundStore:  inboundStore,
+		UserExitStore: userExitStore,
+		NodeSyncer:    nodeSyncer,
+		BillingSvc:    billingSvc,
+		RateLimitSvc:  rlSvc,
+		BillingStore:  billingStore,
+		Compiler:      compiler,
+		pkgHook:       pkgHook,
+		outboxWake:    make(chan int64, 64),
+		cancel:        bgCancel,
+	}
+	clearXrayFullDirtyIfCurrent := func(ctx context.Context, serverID, appliedVer int64, gotHash string) {
+		srv, err := serverStore.GetServerByID(ctx, serverID)
+		if err != nil {
+			return
+		}
+		if srv.ConfigVersion <= appliedVer && strings.TrimSpace(srv.LastConfigHash) == strings.TrimSpace(gotHash) {
+			_ = serverStore.ClearServerDirty(ctx, serverID, "xray_full", math.MaxInt64)
+		}
+	}
+	compiler.SetOnFullSyncApplied(func(ctx context.Context, serverID int64, appliedVer, expectedVer int64, gotHash, wantHash string, snapshotSeq int64) {
+		if err := billingSvc.AcknowledgeFullConfigSnapshot(ctx, serverID, appliedVer, expectedVer, gotHash, wantHash, snapshotSeq); err != nil {
+			logger.Warn("Subseek 全量同步确认回写计费状态失败", "server_id", serverID, "version", appliedVer, "error", err)
+		}
+		if gotHash != "" && gotHash == wantHash && appliedVer == expectedVer {
+			clearXrayFullDirtyIfCurrent(ctx, serverID, appliedVer, gotHash)
 		}
 	})
 	hub.OnConfigSyncResult(func(serverID int64, res agenthub.ConfigSyncResultPayload) {
-		if bgCtx.Err() != nil || !res.OK || res.Version <= 0 {
+		if bgCtx.Err() != nil {
+			return
+		}
+		if res.NeedFullSync {
+			rt.trySpawn(func() {
+				if bgCtx.Err() != nil {
+					return
+				}
+				fsCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+				defer cancel()
+				if ferr := compiler.SyncServerFullConfig(fsCtx, serverID); ferr != nil {
+					logger.Warn("Subseek NeedFullSync 升级全量同步失败", "server_id", serverID, "error", ferr)
+				}
+			})
+		}
+		if !res.OK || res.Version <= 0 {
 			return
 		}
 		cbCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
 		defer cancel()
-		if err := billingSvc.AcknowledgeServerConfigVersion(cbCtx, serverID, res.Version, false); err != nil {
-			logger.Warn("Subseek 配置确认回写计费状态失败", "server_id", serverID, "version", res.Version, "error", err)
+		if opID := nonEmptyStr(res.OpID, res.ReplyTo); opID != "" {
+			if err := billingSvc.AcknowledgeDeltaConfigOp(cbCtx, serverID, opID, res.Version); err != nil {
+				logger.Warn("Subseek 增量配置确认回写计费状态失败", "server_id", serverID, "op_id", opID, "version", res.Version, "error", err)
+			}
+		}
+		if wantHash, snapshotSeq, ok := compiler.lookupCompiledFullSnapshot(cbCtx, serverID, res.Version); ok {
+			gotHash := strings.TrimSpace(res.ConfigHash)
+			if gotHash != "" && gotHash == wantHash {
+				if err := billingSvc.AcknowledgeFullConfigSnapshot(cbCtx, serverID, res.Version, res.Version, gotHash, wantHash, snapshotSeq); err != nil {
+					logger.Warn("Subseek 全量配置确认回写计费状态失败", "server_id", serverID, "version", res.Version, "error", err)
+				}
+				clearXrayFullDirtyIfCurrent(cbCtx, serverID, res.Version, gotHash)
+			}
+		}
+	})
+	hub.OnAgentRegister(func(serverID int64, _ agenthub.RegisterPayload) {
+		if bgCtx.Err() != nil || !hub.HasActiveWSSession(serverID) {
+			return
+		}
+		rt.trySpawn(func() {
+			if bgCtx.Err() != nil {
+				return
+			}
+			bCtx, cancel := context.WithTimeout(bgCtx, 20*time.Second)
+			defer cancel()
+			rt.bootstrapAgentSession(bCtx, serverID)
+		})
+	})
+	hasEnabledInbounds := func(ctx context.Context, sid int64) bool {
+		inbs, ierr := inboundStore.ListInbounds(ctx, sid)
+		if ierr != nil {
+			return false
+		}
+		for _, inb := range inbs {
+			if inb.Enabled {
+				return true
+			}
+		}
+		return false
+	}
+	hub.SetBeforeQueueDrain(func(ctx context.Context, srv *agenthub.ServerRecord, coldBoot bool, isPull bool) {
+		if srv == nil || hub.HasActiveWSSession(srv.ID) {
+			return
+		}
+		baseCtx := storage.WithoutTx(ctx)
+		var hasDirtyFull, hasDirtyRL bool
+		if dirty, err := serverStore.ListDirtyServers(baseCtx, ""); err == nil {
+			for _, d := range dirty {
+				if d.ServerID != srv.ID {
+					continue
+				}
+				switch d.Kind {
+				case "xray_full":
+					hasDirtyFull = true
+				case "ratelimit":
+					hasDirtyRL = true
+				}
+			}
+		}
+		if serverSupportsXrayAndRateLimit(srv) && !isPull {
+			needXrayFull := hasDirtyFull
+			hasXrayState := false
+			if coldBoot {
+				inboundCount := 0
+				if inbs, ierr := inboundStore.ListInbounds(baseCtx, srv.ID); ierr == nil {
+					inboundCount = len(inbs)
+				}
+				hasXrayState = srv.ConfigVersion > 0 || inboundCount > 0 || hasDirtyFull
+				if hasXrayState {
+					needXrayFull = true
+				}
+			}
+			if !needXrayFull {
+				if snap, ok := hub.GetLiveSnapshot(srv.ID); ok && snap.HasHeartbeat {
+					hbHash := strings.TrimSpace(snap.Metrics.ConfigHash)
+					if (!snap.Metrics.XrayRunning && (srv.ConfigVersion > 0 || hasEnabledInbounds(baseCtx, srv.ID))) ||
+						(srv.ConfigVersion > 0 && snap.Metrics.ConfigVersion < srv.ConfigVersion) ||
+						(srv.LastConfigHash != "" && hbHash != "" && hbHash != srv.LastConfigHash) {
+						needXrayFull = true
+					}
+				}
+			}
+			if needXrayFull {
+				_, _, _ = compiler.SyncServerFullConfigConfirmed(baseCtx, srv.ID)
+			}
+			if hasDirtyRL || coldBoot {
+				if rlSnap, serr := buildRateLimitSnapshotForServer(baseCtx, rlSvc, srv.ID); serr == nil && (hasDirtyRL || hasXrayState || len(rlSnap.Users) > 0) {
+					_, _, _ = hub.PushRateLimitsConfirmedDelivery(baseCtx, srv.ID, *rlSnap)
+				}
+			}
+			if coldBoot && !needXrayFull && billingSvc != nil {
+				_ = billingSvc.ReplayPendingRevocations(baseCtx, srv.ID)
+			}
+		}
+		if fwd := rt.forwardSvc.Load(); fwd != nil && agenthub.CheckRolePermission(srv.Role, agenthub.MsgForwardSync, "") == nil {
+			_ = fwd.HydrateServerOutbox(baseCtx, srv.ID, coldBoot)
+		}
+	})
+	hub.OnQueueDrained(func(ctx context.Context, srv *agenthub.ServerRecord, cmds []agenthub.Envelope) {
+		if srv == nil || len(cmds) == 0 {
+			return
+		}
+		nowNano := time.Now().UTC().UnixNano()
+		for _, env := range cmds {
+			if env.Type == agenthub.MsgRateLimitPush && len(env.Payload) > 0 {
+				var p agenthub.RateLimitPushPayload
+				if json.Unmarshal(env.Payload, &p) == nil && p.ReplaceAll {
+					_ = serverStore.ClearServerDirty(storage.WithoutTx(ctx), srv.ID, "ratelimit", nowNano)
+				}
+			}
 		}
 	})
 
@@ -1335,12 +2035,33 @@ func wireSubseekServices(
 		if serr != nil {
 			return nil, serr
 		}
-		raw, ver, _, cerr := compiler.BuildFullServerXrayConfigWithHash(ctx, serverID)
+		if !serverSupportsXrayAndRateLimit(srv) {
+			return &agenthub.PullConfigResponse{
+				UpToDate:             true,
+				Version:              0,
+				Role:                 srv.Role,
+				XrayMode:             srv.XrayMode,
+				AgentDomain:          srv.AgentDomain,
+				BackupMasterURLs:     srv.BackupMasterURLs,
+				HeartbeatIntervalSec: 15,
+				StatsIntervalSec:     10,
+				PullIntervalSec:      30,
+			}, nil
+		}
+		raw, ver, _, _, cerr := compiler.BuildFullServerXrayConfigWithSnapshot(ctx, serverID)
 		if cerr != nil {
 			return nil, cerr
 		}
-		rlSnap, _ := buildRateLimitSnapshotForServer(ctx, rlSvc, serverID)
-		if clientVersion >= ver {
+		rlBefore := time.Now().UTC().UnixNano()
+		rlSnap, rlErr := buildRateLimitSnapshotForServer(ctx, rlSvc, serverID)
+		if rlErr == nil && rlSnap != nil && rlSnap.ReplaceAll {
+			_ = serverStore.ClearServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", rlBefore)
+		}
+		xrayStopped := false
+		if snap, ok := hub.GetLiveSnapshot(serverID); ok && (snap.HasHeartbeat || snap.HasPullXrayStatus) && !snap.Metrics.XrayRunning && (srv.ConfigVersion > 0 || hasEnabledInbounds(ctx, serverID)) {
+			xrayStopped = true
+		}
+		if clientVersion >= ver && !xrayStopped {
 			return &agenthub.PullConfigResponse{
 				UpToDate:             true,
 				Version:              ver,
@@ -1369,42 +2090,24 @@ func wireSubseekServices(
 		}, nil
 	})
 
-	// 9. Auto-sync compiled full config and replay durable revocation tombstones when an online agent heartbeats.
-	var revokeReplayMu sync.Mutex
-	revokeReplayInFlight := make(map[int64]bool)
-	tryAcquireRevokeReplay := func(serverID int64) bool {
-		revokeReplayMu.Lock()
-		defer revokeReplayMu.Unlock()
-		if revokeReplayInFlight[serverID] {
-			return false
-		}
-		revokeReplayInFlight[serverID] = true
-		return true
-	}
-	releaseRevokeReplay := func(serverID int64) {
-		revokeReplayMu.Lock()
-		delete(revokeReplayInFlight, serverID)
-		revokeReplayMu.Unlock()
-	}
+	// 9. Auto-sync compiled full config and replay durable outbox entries when a WS-connected agent heartbeats.
+	//    HTTP and Pull modes hydrate synchronously via SetBeforeQueueDrain / SetPullConfigProvider to avoid async queue races.
 	hub.OnHeartbeat(func(serverID int64, hb agenthub.HeartbeatPayload) {
-		if bgCtx.Err() != nil {
+		if bgCtx.Err() != nil || !hub.HasActiveWSSession(serverID) {
 			return
 		}
-		go func() {
+		rt.trySpawn(func() {
 			if bgCtx.Err() != nil {
 				return
 			}
 			compiler.maybeAutoSyncOnHeartbeat(bgCtx, serverID, hb)
-			if bgCtx.Err() != nil || !tryAcquireRevokeReplay(serverID) {
+			if bgCtx.Err() != nil {
 				return
 			}
-			defer releaseRevokeReplay(serverID)
 			rctx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 			defer cancel()
-			if rerr := billingSvc.ReplayPendingRevocations(rctx, serverID); rerr != nil && !errors.Is(rerr, agenthub.ErrSyncQueuedOffline) {
-				logger.Warn("Subseek 离线撤销墓碑重放失败", "server_id", serverID, "error", rerr)
-			}
-		}()
+			rt.flushOutbox(rctx, serverID)
+		})
 	})
 
 	// 10. Three-way stats.report ingestion loop:
@@ -1565,6 +2268,10 @@ func wireSubseekServices(
 			logger.Warn("Subseek 8维流量账本摄入失败", "server_id", serverID, "error", lerr)
 			return lerr
 		}
+		// R3-02: Schedule durable outbox compensation after tx commit releases statsMu.
+		storage.OnTxCommit(cbCtx, func() {
+			rt.triggerOutboxFlush(serverID)
+		})
 		return nil
 	})
 
@@ -1594,11 +2301,7 @@ func wireSubseekServices(
 	})
 
 	// 13. Mount all Subseek HTTP / WebSocket / SSE route groups.
-	onConfigChanged := func(ctx context.Context, serverID int64) {
-		if err := compiler.SyncServerFullConfig(ctx, serverID); err != nil {
-			logger.Warn("Subseek 入站变更同步 Xray 配置失败", "server_id", serverID, "error", err)
-		}
-	}
+	onConfigChanged := rt.NotifyServerConfigChanged
 	srvHandler := handler.NewServerHandler(hub, serverStore, enc, masterURL, ssrfOpts).
 		WithNodeSyncer(nodeSyncer).
 		WithInboundStore(inboundStore).
@@ -1626,27 +2329,34 @@ func wireSubseekServices(
 	handler.RegisterPhase3SettingsRoutes(mux, tokenStore, userRepo, repo, filepath.Join("data", "traffic.db"))
 	handler.RegisterMigrateMMWRoutes(mux, tokenStore, userRepo, migrator, hub, inboundStore, uploadDir)
 
-	// 14. Start background schedulers.
-	rlSvc.StartScheduler(bgCtx)
-	billingSvc.StartScheduler(bgCtx)
-	acmeSvc.StartAutoRenewer(bgCtx, 6*time.Hour)
+	// 14. Start background schedulers and durable outbox compensation worker.
+	rt.RealityPool = realityPool
+	rt.ACMESvc = acmeSvc
+	rt.LedgerSvc = ledgerSvc
+	rt.trySpawn(func() { rlSvc.RunScheduler(bgCtx) })
+	rt.trySpawn(func() { billingSvc.RunScheduler(bgCtx) })
+	rt.trySpawn(func() { acmeSvc.RunAutoRenewer(bgCtx, 6*time.Hour) })
+	rt.flushOutbox(context.Background(), 0)
+	rt.trySpawn(func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case sid := <-rt.outboxWake:
+				fCtx, fCancel := context.WithTimeout(bgCtx, 15*time.Second)
+				rt.flushOutbox(fCtx, sid)
+				fCancel()
+			case <-ticker.C:
+				fCtx, fCancel := context.WithTimeout(bgCtx, 15*time.Second)
+				rt.flushOutbox(fCtx, 0)
+				fCancel()
+			}
+		}
+	})
 
 	logger.Info("Subseek 总装服务已就绪", "allow_loopback_agent", ssrfOpts.AllowLoopback)
 
-	return &SubseekRuntime{
-		Hub:           hub,
-		ServerStore:   serverStore,
-		InboundStore:  inboundStore,
-		UserExitStore: userExitStore,
-		NodeSyncer:    nodeSyncer,
-		RealityPool:   realityPool,
-		ACMESvc:       acmeSvc,
-		BillingSvc:    billingSvc,
-		RateLimitSvc:  rlSvc,
-		LedgerSvc:     ledgerSvc,
-		BillingStore:  billingStore,
-		Compiler:      compiler,
-		pkgHook:       pkgHook,
-		cancel:        bgCancel,
-	}, nil
+	return rt, nil
 }

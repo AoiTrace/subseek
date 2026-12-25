@@ -15,13 +15,15 @@ headers {
 }
 
 tests {
-  test("P1-10: server reports version 0.1.0 when update check succeeds", function() {
+  test("P1-10: server unconditionally reports version 0.1.0", function() {
+    expect(res.body).to.be.an("object");
+    expect(res.body.current_version).to.equal("0.1.0");
     if (res.status === 200) {
-      expect(res.body.current_version).to.equal("0.1.0");
+      expect(res.body.has_update).to.be.a("boolean");
     } else {
       // /api/admin/update/check depends on external GitHub API; allow offline failure cleanly.
       expect(res.status).to.equal(500);
-      expect(String((res.body && res.body.error) || "")).to.include("检查更新失败");
+      expect(String(res.body.error || "")).to.include("检查更新失败");
     }
   });
 }

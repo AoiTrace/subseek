@@ -154,7 +154,7 @@ func (s *Service) Stop() {
 func (s *Service) ReconfigureLoops(ctx context.Context) error {
 	s.Stop()
 
-	cfg, token, err := s.loadConfigWithToken(ctx)
+	cfg, token, err := s.loadConfigWithToken(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}

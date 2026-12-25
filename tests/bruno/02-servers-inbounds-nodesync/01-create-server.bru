@@ -31,6 +31,10 @@ tests {
     expect([200, 201]).to.include(res.status);
     expect(res.body.server).to.be.an("object");
     expect(res.body.server.id).to.be.greaterThan(0);
+    expect(res.body.agent_token).to.be.a("string").and.not.empty;
+    expect(res.body.hmac_secret).to.be.a("string").and.not.empty;
     bru.setVar("serverId", res.body.server.id);
+    bru.setVar("serverAgentToken", res.body.agent_token);
+    bru.setVar("serverHmacSecret", res.body.hmac_secret);
   });
 }

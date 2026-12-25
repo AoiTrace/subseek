@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,11 +39,20 @@ import (
 
 func findSubseekAgentRepo(t *testing.T) string {
 	t.Helper()
-	candidates := []string{
-		"/mnt/e/miaomiaow/subseek-agent",
-		filepath.Join("..", "..", "..", "..", "subseek-agent"),
-		filepath.Join("..", "..", "..", "subseek-agent"),
+	var candidates []string
+	if envDir := strings.TrimSpace(os.Getenv("SUBSEEK_AGENT_DIR")); envDir != "" {
+		candidates = append(candidates, envDir)
 	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(wd, "..", "..", "..", "subseek-agent"),
+			filepath.Join(wd, "..", "subseek-agent"),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join("..", "..", "..", "subseek-agent"),
+		filepath.Join("..", "subseek-agent"),
+	)
 	for _, c := range candidates {
 		if info, err := os.Stat(filepath.Join(c, "cmd", "subseek-agent", "main.go")); err == nil && !info.IsDir() {
 			abs, _ := filepath.Abs(c)
@@ -69,7 +79,24 @@ func buildRealAgentBinary(t *testing.T) string {
 	return binPath
 }
 
-func startRealAgent(t *testing.T, ctx context.Context, binPath, masterURL, role, token, secret string, serverID int64) (*exec.Cmd, *bytes.Buffer) {
+type syncedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func startRealAgent(t *testing.T, ctx context.Context, binPath, masterURL, role, token, secret string, serverID int64) (*exec.Cmd, *syncedBuffer) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	cfg := map[string]any{
@@ -96,7 +123,7 @@ func startRealAgent(t *testing.T, ctx context.Context, binPath, masterURL, role,
 		t.Fatalf("write agent config: %v", err)
 	}
 	cmd := exec.CommandContext(ctx, binPath, "-config", cfgPath)
-	var logs bytes.Buffer
+	var logs syncedBuffer
 	cmd.Stdout = &logs
 	cmd.Stderr = &logs
 	if err := cmd.Start(); err != nil {
@@ -373,7 +400,7 @@ func TestPhase2_DualProcessEndToEnd(t *testing.T) {
 	_, entryLogs := startRealAgent(t, ctx, agentBin, ownerTS.URL, agenthub.RoleFull, entryTok, entrySec, entrySrv.ID)
 	_, landLogs := startRealAgent(t, ctx, agentBin, ownerTS.URL, agenthub.RoleLiteLanding, landTok, landSec, landSrv.ID)
 
-	waitOnline := func(srvID int64, logs *bytes.Buffer) agenthub.ServerRecord {
+	waitOnline := func(srvID int64, logs *syncedBuffer) agenthub.ServerRecord {
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
@@ -976,10 +1003,10 @@ func TestPhase2_ZeroIdleOverhead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wireSubseekServices: %v", err)
 	}
+	defer rt.Stop()
 	before := runtime.NumGoroutine()
 	p2, err := wirePhase2Services(ctx, mux, repo, tokenStore, userRepo, rt, nil, []string{"*"})
 	if err != nil {
-		rt.Stop()
 		t.Fatalf("wirePhase2Services: %v", err)
 	}
 	rt.Phase2 = p2
@@ -990,5 +1017,4 @@ func TestPhase2_ZeroIdleOverhead(t *testing.T) {
 	if after > before {
 		t.Fatalf("expected 0 background goroutines spawned by disabled Phase 2 modules (before=%d after=%d)", before, after)
 	}
-	rt.Stop()
 }

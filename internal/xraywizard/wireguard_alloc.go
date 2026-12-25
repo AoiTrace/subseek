@@ -12,7 +12,12 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/AoiTrace/subseek/internal/logger"
 )
+
+// ErrWireGuardSubnetExhausted is returned when a WireGuard subnet has no free peer IP slots.
+var ErrWireGuardSubnetExhausted = errors.New("wireguard subnet exhausted")
 
 // WireGuardPeerAllocation holds the persisted tunnel IP(s) and Curve25519 keypair for one (inbound, credential_email).
 type WireGuardPeerAllocation struct {
@@ -152,7 +157,7 @@ func validAllocatedIPv6(raw string, prefix netip.Prefix, serverAddr netip.Addr) 
 func nextFreeIPv4(prefix netip.Prefix, serverAddr netip.Addr, used map[string]bool) (string, error) {
 	numAddrs := uint64(1) << (32 - prefix.Bits())
 	if numAddrs <= 2 {
-		return "", fmt.Errorf("%w: wireguard subnet %s has no assignable peer addresses", ErrValidationFailed, prefix.String())
+		return "", fmt.Errorf("%w: %w: wireguard subnet %s has no assignable peer addresses", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 	}
 	baseBytes := prefix.Addr().As4()
 	base := binary.BigEndian.Uint32(baseBytes[:])
@@ -168,7 +173,7 @@ func nextFreeIPv4(prefix netip.Prefix, serverAddr netip.Addr, used map[string]bo
 			return s, nil
 		}
 	}
-	return "", fmt.Errorf("%w: wireguard subnet %s exhausted", ErrValidationFailed, prefix.String())
+	return "", fmt.Errorf("%w: %w: wireguard subnet %s exhausted", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 }
 
 func addUint64ToIPv6(base netip.Addr, delta uint64) (netip.Addr, bool) {
@@ -191,7 +196,7 @@ func nextFreeIPv6(prefix netip.Prefix, serverAddr netip.Addr, used map[string]bo
 	for off := uint64(1); off <= maxChecks; off++ {
 		cand, ok := addUint64ToIPv6(base, off)
 		if !ok || !prefix.Contains(cand) {
-			return "", fmt.Errorf("%w: wireguard ipv6 subnet %s exhausted", ErrValidationFailed, prefix.String())
+			return "", fmt.Errorf("%w: %w: wireguard ipv6 subnet %s exhausted", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 		}
 		if serverAddr.Is6() && cand == serverAddr {
 			continue
@@ -201,7 +206,7 @@ func nextFreeIPv6(prefix netip.Prefix, serverAddr netip.Addr, used map[string]bo
 			return s, nil
 		}
 	}
-	return "", fmt.Errorf("%w: wireguard ipv6 subnet %s exhausted", ErrValidationFailed, prefix.String())
+	return "", fmt.Errorf("%w: %w: wireguard ipv6 subnet %s exhausted", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 }
 
 func scanWGAlloc(row interface{ Scan(...any) error }) (*WireGuardPeerAllocation, error) {
@@ -542,16 +547,23 @@ func CompileInboundSettingsForInbound(ctx context.Context, store *SQLInboundStor
 		if err := store.PruneWireGuardPeersExcept(ctx, inb.ID, activeEmails); err != nil {
 			return nil, fmt.Errorf("prune wireguard peers for inbound %d: %w", inb.ID, err)
 		}
+		kept := make([]ProtocolCredInput, 0, len(enriched))
 		for i := range enriched {
 			baseEmail := resolveBaseEmail(enriched[i])
 			alloc, err := store.AllocateOrGetWireGuardPeer(ctx, inb.ID, addrs, baseEmail, enriched[i].UserPackageID, enriched[i].CredentialSecret)
 			if err != nil {
+				if errors.Is(err, ErrWireGuardSubnetExhausted) {
+					logger.Warn("WireGuard 子网地址池耗尽，跳过溢出 peer", "inbound_id", inb.ID, "tag", inb.Tag, "email", baseEmail, "error", err)
+					continue
+				}
 				return nil, fmt.Errorf("allocate wireguard peer %q for inbound %d: %w", baseEmail, inb.ID, err)
 			}
 			enriched[i].AllocatedAllowedIPs = alloc.AllowedIPs
 			enriched[i].WireGuardPublicKey = alloc.ClientPublicKey
 			enriched[i].WireGuardPrivateKey = alloc.ClientPrivateKey
+			kept = append(kept, enriched[i])
 		}
+		enriched = kept
 	}
 
 	return CompileInboundSettings(inb.Tag, inb.Protocol, inb.SettingsJSON, inb.Transport, inb.Security, enriched)

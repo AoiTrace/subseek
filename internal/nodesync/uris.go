@@ -37,68 +37,24 @@ type UserInboundURIItem struct {
 	URI             string `json:"uri"`
 }
 
-func hasColumn(ctx context.Context, db *sql.DB, table, col string) bool {
-	if table != "packages" {
-		return false
-	}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(packages)`)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid, notNull, pk int
-		var name, ctype string
-		var def sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &def, &pk); err == nil {
-			if strings.EqualFold(name, col) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ListUserInboundURIs computes per-user share URIs across active user_packages x enabled xray_inbounds x servers.
+// ListUserInboundURIs computes per-user share URIs across authorized active/degraded user_packages x enabled xray_inbounds x servers
+// using the same authorization predicate as Syncer.lookupCredentialForInbound (R-11), and skips WireGuard
+// peers whose allocation fails rather than falling back to index-0 colliding addresses (R3-04).
 func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, resolver EntryResolver) ([]UserInboundURIItem, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database handle is nil")
 	}
 
-	bindAllExpr := "0"
-	if hasColumn(ctx, db, "packages", "bind_all_nodes") {
-		bindAllExpr = "COALESCE(p.bind_all_nodes, 0)"
+	joinSQL, whereSQL, args, ok := buildInboundAuthSQL(ctx, db, inboundAuthQueryFilter{
+		Username:          filter.Username,
+		ServerID:          filter.ServerID,
+		InboundID:         filter.InboundID,
+		PackageID:         filter.PackageID,
+		InboundAlreadySet: true,
+	})
+	if !ok {
+		return []UserInboundURIItem{}, nil
 	}
-
-	var clauses []string
-	var args []any
-	clauses = append(clauses, "up.status = 'active'", "i.enabled = 1")
-	if u := strings.TrimSpace(filter.Username); u != "" {
-		clauses = append(clauses, "up.username = ?")
-		args = append(args, u)
-	}
-	if filter.ServerID > 0 {
-		clauses = append(clauses, "i.server_id = ?")
-		args = append(args, filter.ServerID)
-	}
-	if filter.InboundID > 0 {
-		clauses = append(clauses, "i.id = ?")
-		args = append(args, filter.InboundID)
-	}
-	if filter.PackageID > 0 {
-		clauses = append(clauses, "up.package_id = ?")
-		args = append(args, filter.PackageID)
-	}
-
-	// Include inbound if:
-	// - bind_all_nodes = 1 (and not explicitly disabled in package_node_settings), OR
-	// - package has explicit package_node_settings row with enabled = 1, OR
-	// - package has no package_node_settings rows at all (default = all enabled inbounds).
-	clauses = append(clauses, fmt.Sprintf(`(
-		(%s = 1 AND COALESCE(pns.enabled, 1) = 1)
-		OR (pns.id IS NOT NULL AND pns.enabled = 1)
-		OR NOT EXISTS (SELECT 1 FROM package_node_settings x WHERE x.package_id = up.package_id)
-	)`, bindAllExpr))
 
 	query := `
 		SELECT up.id, up.username, up.package_id, COALESCE(p.name, ''), COALESCE(up.label, ''),
@@ -111,8 +67,8 @@ func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, reso
 		JOIN packages p ON p.id = up.package_id
 		JOIN xray_inbounds i ON 1 = 1
 		JOIN servers s ON s.id = i.server_id
-		LEFT JOIN package_node_settings pns ON pns.package_id = up.package_id AND pns.inbound_id = i.id
-		WHERE ` + strings.Join(clauses, " AND ") + `
+		` + joinSQL + `
+		WHERE ` + whereSQL + `
 		ORDER BY up.username ASC, up.id ASC, COALESCE(pns.sort_order, 0) ASC, i.server_id ASC, i.port ASC, i.id ASC`
 
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -185,13 +141,16 @@ func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, reso
 		}
 
 		cred := UserCredential{
-			Email:    item.CredentialEmail,
-			UUID:     p.credUUID,
-			Password: p.credSecret,
-			PSK:      p.credSecret,
-			Username: item.CredentialEmail,
+			Email:                item.CredentialEmail,
+			UUID:                 p.credUUID,
+			Password:             p.credSecret,
+			PSK:                  p.credSecret,
+			Username:             item.CredentialEmail,
+			RequireAllocatedPeer: true,
 		}
-		hydrateWireGuardCredential(ctx, db, item.InboundID, item.Protocol, p.settingsJSON, &cred, item.UserPackageID)
+		if err := hydrateWireGuardCredential(ctx, db, item.InboundID, item.Protocol, p.settingsJSON, &cred, item.UserPackageID); err != nil {
+			continue
+		}
 		spec := InboundProxySpec{
 			InboundID:       item.InboundID,
 			ServerID:        item.ServerID,
@@ -209,7 +168,11 @@ func ListUserInboundURIs(ctx context.Context, db *sql.DB, filter URIFilter, reso
 			SelfStealDomain: p.selfStealDomain,
 			Credential:      cred,
 		}
-		item.URI = BuildShareURI(spec)
+		uri, err := BuildShareURIWithError(spec)
+		if err != nil || uri == "" {
+			continue
+		}
+		item.URI = uri
 		items = append(items, item)
 	}
 	return items, nil

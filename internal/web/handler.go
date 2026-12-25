@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"embed"
+	"errors"
 	"io/fs"
 	"net/http"
 	"path"
@@ -12,8 +13,32 @@ import (
 	"time"
 )
 
-//go:embed dist/*
+//go:embed all:dist
 var embeddedFiles embed.FS
+
+const fallbackIndexHTML = `<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Subseek</title>
+    <meta name="subseek-pwa" content="__SUBSEEK_PWA_ENABLED__" />
+    <style id="subseek-panel-wallpaper">__SUBSEEK_PANEL_WALLPAPER__</style>
+  </head>
+  <body>
+    <script>
+      ;(function () {
+        var tone = '__SUBSEEK_GLASS_TONE__'
+        if (tone && tone.indexOf('__SUBSEEK_') !== 0)
+          document.documentElement.setAttribute('data-glass-tone', tone)
+        var rt = '__SUBSEEK_REDUCE_TRANSPARENCY__'
+        if (rt === 'true')
+          document.documentElement.setAttribute('data-glass-reduce', 'true')
+      })()
+    </script>
+    <div id="root">Frontend assets are not built yet. Run <code>cd frontend &amp;&amp; npm run build</code>.</div>
+  </body>
+</html>`
 
 // 首屏注入占位符。液态玻璃主题的背景是视觉主体,让前端起来后再拉接口的话每次刷新都会先渲染
 // 一帧默认极光再跳变;所以壁纸/色调/降透明度在服务端就替换进 index.html。
@@ -68,6 +93,17 @@ func rebuildServedIndexLocked() {
 	indexMod = time.Now()
 }
 
+func loadEmbeddedIndex(sub fs.FS) []byte {
+	data, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []byte(fallbackIndexHTML)
+		}
+		panic(err)
+	}
+	return data
+}
+
 func initialize() {
 	sub, err := fs.Sub(embeddedFiles, "dist")
 	if err != nil {
@@ -77,10 +113,7 @@ func initialize() {
 	staticFS = sub
 	staticFiles = http.FileServer(http.FS(sub))
 
-	indexBytes, err = fs.ReadFile(sub, "index.html")
-	if err != nil {
-		panic(err)
-	}
+	indexBytes = loadEmbeddedIndex(sub)
 
 	apprMu.Lock()
 	rebuildServedIndexLocked()

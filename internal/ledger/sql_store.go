@@ -515,8 +515,13 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 
 	case DimIP:
 		where, wArgs := buildIPWhere(f, "h")
+		if where == "" {
+			where = " WHERE h.client_ip != ''"
+		} else {
+			where += " AND h.client_ip != ''"
+		}
 		args = wArgs
-		countSQL = `SELECT COUNT(*) FROM (SELECT h.client_ip, h.username FROM traffic_ledger_ip_hops h` + where + ` GROUP BY h.client_ip, h.username)`
+		countSQL = `SELECT COUNT(*) FROM (SELECT h.client_ip, h.username, h.user_package_id FROM traffic_ledger_ip_hops h` + where + ` GROUP BY h.client_ip, h.username, h.user_package_id)`
 		order := pickOrderBy(f.SortBy, f.SortDir, map[string]string{
 			"ip":        "h.client_ip",
 			"conn":      "max_conns",
@@ -657,7 +662,7 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 		}
 		where, wArgs := buildIPWhere(f, "h")
 		args = wArgs
-		countSQL = `SELECT COUNT(*) FROM (SELECT h.server_id, h.hop_index, h.hop_server_id, h.username FROM traffic_ledger_ip_hops h` + where + ` GROUP BY h.server_id, h.hop_index, h.hop_server_id, h.username)`
+		countSQL = `SELECT COUNT(*) FROM (SELECT h.server_id, h.hop_index, h.hop_server_id, h.username, h.user_package_id FROM traffic_ledger_ip_hops h` + where + ` GROUP BY h.server_id, h.hop_index, h.hop_server_id, h.username, h.user_package_id)`
 		order := pickOrderBy(f.SortBy, f.SortDir, map[string]string{
 			"hop_index":     "h.hop_index",
 			"hop_server_id": "h.hop_server_id",
@@ -665,16 +670,16 @@ func (s *SQLStore) QueryLedger(ctx context.Context, f Filter) (*LedgerPage, erro
 			"uplink":        "up_bytes",
 			"billed":        "billed_bytes",
 		}, "h.server_id ASC, h.hop_index ASC, down_bytes DESC")
-		dataSQL = `SELECT h.server_id, COALESCE(srv.name, ''), h.hop_index, h.hop_server_id, h.username,
+		dataSQL = `SELECT h.server_id, COALESCE(srv.name, ''), h.hop_index, h.hop_server_id, h.username, h.user_package_id,
 			SUM(h.uplink_bytes) AS up_bytes, SUM(h.downlink_bytes) AS down_bytes,
 			SUM(h.billed_bytes) AS billed_bytes,
 			MAX(h.conn_count), MAX(h.peak_bps)
 			FROM traffic_ledger_ip_hops h
 			LEFT JOIN servers srv ON srv.id = h.server_id` + where + `
-			GROUP BY h.server_id, srv.name, h.hop_index, h.hop_server_id, h.username ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+			GROUP BY h.server_id, srv.name, h.hop_index, h.hop_server_id, h.username, h.user_package_id ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		scanFn = func(rows *sql.Rows) (LedgerRow, error) {
 			var r LedgerRow
-			err := rows.Scan(&r.ServerID, &r.ServerName, &r.HopIndex, &r.HopServerID, &r.Username,
+			err := rows.Scan(&r.ServerID, &r.ServerName, &r.HopIndex, &r.HopServerID, &r.Username, &r.UserPackageID,
 				&r.UplinkBytes, &r.DownlinkBytes, &r.BilledBytes, &r.ConnCount, &r.PeakBPS)
 			return r, err
 		}
@@ -778,6 +783,11 @@ func (s *SQLStore) GetOverviewTotals(ctx context.Context, f Filter) (OverviewVie
 	}
 
 	ipWhere, ipArgs := buildIPWhere(f, "")
+	if ipWhere == "" {
+		ipWhere = " WHERE client_ip != ''"
+	} else {
+		ipWhere += " AND client_ip != ''"
+	}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT client_ip) FROM traffic_ledger_ip_hops`+ipWhere, ipArgs...).Scan(&view.OnlineIPs)
 	return view, nil
 }

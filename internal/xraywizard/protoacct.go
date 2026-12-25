@@ -175,7 +175,7 @@ func selectWireGuardIPv4Subnet(serverAddresses []string) (netip.Prefix, netip.Ad
 func deriveWireGuardPeerIPv4(prefix netip.Prefix, serverAddr netip.Addr, secret string, peerOrdinal int) (netip.Addr, error) {
 	ones := prefix.Bits()
 	if ones > 30 {
-		return netip.Addr{}, fmt.Errorf("%w: wireguard subnet %s has no assignable peer addresses", ErrValidationFailed, prefix.String())
+		return netip.Addr{}, fmt.Errorf("%w: %w: wireguard subnet %s has no assignable peer addresses", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 	}
 	numAddrs := uint64(1) << (32 - ones)
 	baseBytes := prefix.Masked().Addr().As4()
@@ -191,7 +191,7 @@ func deriveWireGuardPeerIPv4(prefix netip.Prefix, serverAddr netip.Addr, secret 
 		usableCount--
 	}
 	if usableCount == 0 {
-		return netip.Addr{}, fmt.Errorf("%w: wireguard subnet %s exhausted", ErrValidationFailed, prefix.String())
+		return netip.Addr{}, fmt.Errorf("%w: %w: wireguard subnet %s exhausted", ErrValidationFailed, ErrWireGuardSubnetExhausted, prefix.String())
 	}
 
 	if peerOrdinal < 0 {
@@ -706,7 +706,7 @@ func CompileInboundSettings(inboundTag, protocol, settingsJSON, transport, secur
 						break
 					}
 					if offset > 65536 {
-						return nil, fmt.Errorf("%w: wireguard subnet exhausted", ErrValidationFailed)
+						return nil, fmt.Errorf("%w: %w: wireguard subnet exhausted", ErrValidationFailed, ErrWireGuardSubnetExhausted)
 					}
 				}
 			}

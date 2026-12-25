@@ -149,6 +149,12 @@ type ForwardBillingService interface {
 	DeductForwardUsage(ctx context.Context, userPackageID, upBytes, downBytes, billedBytes int64) (exhausted bool, expired bool, degraded bool, reason string, err error)
 }
 
+// PackageCASForwardBillingService is optionally implemented by ForwardBillingService to skip
+// stale tail deltas belonging to a previous package template after downgrade/migration.
+type PackageCASForwardBillingService interface {
+	DeductForwardUsageForPackage(ctx context.Context, userPackageID, expectedPackageID, upBytes, downBytes, billedBytes int64) (exhausted bool, expired bool, degraded bool, reason string, err error)
+}
+
 // DNSResolver resolves hostnames to IP strings.
 type DNSResolver interface {
 	LookupHost(ctx context.Context, host string) ([]string, error)
@@ -172,10 +178,11 @@ type ForwardLedgerEntry struct {
 
 // ForwardBillingDeduction requests multiplier-adjusted deduction on a user package.
 type ForwardBillingDeduction struct {
-	UserPackageID int64
-	UpBytes       int64
-	DownBytes     int64
-	BilledBytes   int64
+	UserPackageID     int64
+	ExpectedPackageID int64
+	UpBytes           int64
+	DownBytes         int64
+	BilledBytes       int64
 }
 
 // ForwardBillingResult reports whether the package hit exhaustion or expiration after deduction.
@@ -378,8 +385,24 @@ type RuleRecord struct {
 	Enabled             bool      `json:"enabled"`
 	StatusReason        string    `json:"status_reason,omitempty"`
 	Remark              string    `json:"remark"`
+	Revision            int64     `json:"revision,omitempty"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// RuleRevisionRecord maps to the immutable forward_rule_revisions table.
+type RuleRevisionRecord struct {
+	RuleID            string    `json:"rule_id"`
+	Revision          int64     `json:"revision"`
+	OwnerUsername     string    `json:"owner_username"`
+	UserPackageID     int64     `json:"user_package_id"`
+	PackageID         int64     `json:"package_id"`
+	ChainID           string    `json:"chain_id"`
+	HopIndex          int       `json:"hop_index"`
+	ServerID          int64     `json:"server_id"`
+	TrafficMultiplier float64   `json:"traffic_multiplier"`
+	BillLandingNodes  bool      `json:"bill_landing_nodes"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // TunnelRecord maps to the forward_tunnels table.
@@ -461,6 +484,7 @@ type AgentForwardRule struct {
 	StickyTTLSec        int      `json:"sticky_ttl_sec,omitempty"`
 	TunnelID            string   `json:"tunnel_id,omitempty"`
 	Enabled             bool     `json:"enabled"`
+	Revision            int64    `json:"revision,omitempty"`
 }
 
 // AgentForwardSyncPayload is dispatched on type "forward.sync".
@@ -496,6 +520,7 @@ type AgentForwardStatusPayload struct {
 // ForwardDelta matches stats.report forward_deltas item schema in section 3.1.
 type ForwardDelta struct {
 	RuleID        string   `json:"rule_id"`
+	Revision      int64    `json:"revision,omitempty"`
 	ChainID       string   `json:"chain_id"`
 	HopIndex      int      `json:"hop_index"`
 	UserPackageID int64    `json:"user_package_id"`

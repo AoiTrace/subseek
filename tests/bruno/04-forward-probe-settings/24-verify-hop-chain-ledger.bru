@@ -1,7 +1,7 @@
 meta {
   name: 24 Verify Hop Chain Ledger Billed Zero
   type: http
-  seq: 24
+  seq: 25
 }
 
 get {
@@ -19,16 +19,26 @@ headers {
 }
 
 tests {
-  test("P1-04: hop_chain ledger returns valid schema with billed_bytes==0 on unbilled landing hops", function() {
+  test("P1-04: hop_chain ledger has non-zero traffic landing hops with billed_bytes==0", function() {
     expect(res.status).to.equal(200);
     expect(res.body.dimension).to.equal("hop_chain");
     const rows = res.body.rows;
     expect(Array.isArray(rows)).to.equal(true);
     const alicePkgId = Number(bru.getVar("aliceUserPkgId"));
+    const entryRows = rows.filter(r =>
+      Number(r.user_package_id) === alicePkgId && Number(r.hop_index || 0) === 0
+    );
     const landingRows = rows.filter(r =>
       Number(r.user_package_id) === alicePkgId && Number(r.hop_index) > 0
     );
+    expect(entryRows.length).to.be.greaterThan(0);
+    entryRows.forEach(r => {
+      expect(Number(r.uplink_bytes || 0) + Number(r.downlink_bytes || 0)).to.be.greaterThan(0);
+      expect(Number(r.billed_bytes)).to.be.greaterThan(0);
+    });
+    expect(landingRows.length).to.be.greaterThan(0);
     landingRows.forEach(r => {
+      expect(Number(r.uplink_bytes || 0) + Number(r.downlink_bytes || 0)).to.be.greaterThan(0);
       expect(Number(r.billed_bytes)).to.equal(0);
     });
   });

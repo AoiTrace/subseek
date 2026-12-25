@@ -59,13 +59,19 @@ func (s *Syncer) resolveAdminUsername(ctx context.Context) string {
 	return "admin"
 }
 
-func (s *Syncer) hasTable(ctx context.Context, table string) bool {
+func dbHasTable(ctx context.Context, db *sql.DB, table string) bool {
+	if db == nil {
+		return false
+	}
 	var name string
-	err := s.repo.DB().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
+	err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
 	return err == nil && name != ""
 }
 
-func (s *Syncer) hasTableColumn(ctx context.Context, table, col string) bool {
+func dbHasTableColumn(ctx context.Context, db *sql.DB, table, col string) bool {
+	if db == nil {
+		return false
+	}
 	var query string
 	switch table {
 	case "packages":
@@ -74,10 +80,14 @@ func (s *Syncer) hasTableColumn(ctx context.Context, table, col string) bool {
 		query = `PRAGMA table_info(user_packages)`
 	case "package_node_settings":
 		query = `PRAGMA table_info(package_node_settings)`
+	case "xray_inbounds":
+		query = `PRAGMA table_info(xray_inbounds)`
+	case "servers":
+		query = `PRAGMA table_info(servers)`
 	default:
 		return false
 	}
-	rows, err := s.repo.DB().QueryContext(ctx, query)
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return false
 	}
@@ -95,61 +105,53 @@ func (s *Syncer) hasTableColumn(ctx context.Context, table, col string) bool {
 	return false
 }
 
-func (s *Syncer) hasAnyUserPackages(ctx context.Context, username string) bool {
-	if !s.hasTable(ctx, "user_packages") {
-		return false
-	}
-	var count int
-	err := s.repo.DB().QueryRowContext(ctx, `SELECT COUNT(1) FROM user_packages WHERE username = ?`, username).Scan(&count)
-	return err == nil && count > 0
+type inboundAuthQueryFilter struct {
+	Username          string
+	UserPackageID     int64
+	ServerID          int64
+	InboundID         int64
+	PackageID         int64
+	InboundAlreadySet bool // true when caller already joins xray_inbounds i
 }
 
-func hydrateWireGuardCredential(ctx context.Context, db *sql.DB, inboundID int64, protocol, settingsJSON string, cred *UserCredential, userPkgID int64) {
-	if normalizeProtocol(protocol) != "wireguard" || db == nil || inboundID <= 0 || cred == nil {
-		return
+// buildInboundAuthSQL constructs the single authoritative SQL JOIN + WHERE predicate shared by
+// Syncer.lookupCredentialForInbound and ListUserInboundURIs (R-11).
+func buildInboundAuthSQL(ctx context.Context, db *sql.DB, f inboundAuthQueryFilter) (joinSQL string, whereSQL string, args []any, ok bool) {
+	if !dbHasTable(ctx, db, "user_packages") || !dbHasTable(ctx, db, "packages") {
+		return "", "", nil, false
 	}
-	email := strings.TrimSpace(cred.Email)
-	if email == "" {
-		return
-	}
-	alloc, err := xraywizard.GetWireGuardPeerAllocationDB(ctx, db, inboundID, email)
-	if errors.Is(err, sql.ErrNoRows) && cred.Password != "" {
-		settings := parseJSONObject(settingsJSON)
-		addrs := getStringSlice(settings, "address")
-		if len(addrs) == 0 {
-			addrs = []string{"10.0.0.1/24"}
-		}
-		alloc, err = xraywizard.AllocateOrGetWireGuardPeerDB(ctx, db, inboundID, addrs, email, userPkgID, cred.Password)
-	}
-	if err != nil || alloc == nil {
-		return
-	}
-	if alloc.AllocatedIPv4 != "" {
-		cred.AllocatedIP = alloc.AllocatedIPv4
-	} else {
-		cred.AllocatedIP = alloc.AllocatedIPv6
-	}
-	cred.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
-	cred.ClientPrivateKey = alloc.ClientPrivateKey
-}
+	hasPNS := dbHasTable(ctx, db, "package_node_settings")
+	hasInb := dbHasTable(ctx, db, "xray_inbounds")
+	hasBindAll := dbHasTableColumn(ctx, db, "packages", "bind_all_nodes")
+	hasPkgEnabled := dbHasTableColumn(ctx, db, "packages", "enabled")
+	hasPkgLimit := dbHasTableColumn(ctx, db, "packages", "traffic_limit_bytes")
+	hasExpires := dbHasTableColumn(ctx, db, "user_packages", "expires_at")
+	hasUpLimit := dbHasTableColumn(ctx, db, "user_packages", "traffic_limit_bytes")
+	hasUpBilled := dbHasTableColumn(ctx, db, "user_packages", "traffic_billed")
+	hasInbEnabled := hasInb && dbHasTableColumn(ctx, db, "xray_inbounds", "enabled")
+	hasServers := dbHasTable(ctx, db, "servers")
+	hasSrvRole := hasServers && dbHasTableColumn(ctx, db, "servers", "role")
+	hasSrvXrayMode := hasServers && dbHasTableColumn(ctx, db, "servers", "xray_mode")
 
-func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string, inboundID int64, userPkgID *int64) (UserCredential, int64, bool) {
-	if !s.hasTable(ctx, "user_packages") || !s.hasTable(ctx, "packages") {
-		return UserCredential{}, 0, false
+	var joins []string
+	var joinArgs []any
+	checkInbound := f.InboundAlreadySet || (hasInb && f.InboundID > 0)
+	if !f.InboundAlreadySet && hasInb && f.InboundID > 0 {
+		joins = append(joins, `JOIN xray_inbounds i ON i.id = ?`)
+		joinArgs = append(joinArgs, f.InboundID)
 	}
-	hasPNS := s.hasTable(ctx, "package_node_settings")
-	hasBindAll := s.hasTableColumn(ctx, "packages", "bind_all_nodes")
-	hasPkgEnabled := s.hasTableColumn(ctx, "packages", "enabled")
-	hasExpires := s.hasTableColumn(ctx, "user_packages", "expires_at")
+	if !f.InboundAlreadySet && checkInbound && hasServers && (hasSrvRole || hasSrvXrayMode) {
+		joins = append(joins, `LEFT JOIN servers s ON s.id = i.server_id`)
+	}
 
-	var conditions []string
-	var args []any
-
-	joinPNS := ""
 	authClause := "0 = 1"
 	if hasPNS {
-		joinPNS = `LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = ?`
-		args = append(args, inboundID)
+		if f.InboundAlreadySet {
+			joins = append(joins, `LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = i.id`)
+		} else if f.InboundID > 0 {
+			joins = append(joins, `LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = ?`)
+			joinArgs = append(joinArgs, f.InboundID)
+		}
 		if hasBindAll {
 			authClause = `(COALESCE(p.bind_all_nodes, 0) = 1 OR pns.id IS NOT NULL) AND (pns.id IS NULL OR pns.enabled = 1)`
 		} else {
@@ -159,29 +161,135 @@ func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string
 		authClause = `COALESCE(p.bind_all_nodes, 0) = 1`
 	}
 
-	conditions = append(conditions, `up.username = ?`)
-	args = append(args, username)
-	if userPkgID != nil && *userPkgID > 0 {
-		conditions = append(conditions, `up.id = ?`)
-		args = append(args, *userPkgID)
-	}
+	var conditions []string
+	var whereArgs []any
 	conditions = append(conditions, `up.status IN ('active', 'degraded')`)
 	if hasPkgEnabled {
 		conditions = append(conditions, `p.enabled = 1`)
 	}
+	if checkInbound && hasInbEnabled {
+		conditions = append(conditions, `i.enabled = 1`)
+	}
+	if checkInbound && hasServers && (hasSrvRole || hasSrvXrayMode) {
+		if !f.InboundAlreadySet {
+			conditions = append(conditions, `(s.id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM servers LIMIT 1))`)
+		}
+		if hasSrvRole {
+			conditions = append(conditions, `COALESCE(s.role, 'full') NOT IN ('monitor_only', 'lite_landing')`)
+		}
+		if hasSrvXrayMode {
+			conditions = append(conditions, `COALESCE(s.xray_mode, 'embedded') != 'disabled'`)
+		}
+	}
 	if hasExpires {
 		nowUTC := time.Now().UTC().Format("2006-01-02 15:04:05")
 		conditions = append(conditions, `(up.expires_at IS NULL OR up.expires_at = '' OR datetime(up.expires_at) > datetime(?))`)
-		args = append(args, nowUTC)
+		whereArgs = append(whereArgs, nowUTC)
+	}
+	if hasUpBilled && hasUpLimit {
+		if hasPkgLimit {
+			conditions = append(conditions, `(CASE WHEN COALESCE(up.traffic_limit_bytes, 0) > 0 THEN up.traffic_limit_bytes ELSE COALESCE(p.traffic_limit_bytes, 0) END = 0 OR COALESCE(up.traffic_billed, 0) < CASE WHEN COALESCE(up.traffic_limit_bytes, 0) > 0 THEN up.traffic_limit_bytes ELSE COALESCE(p.traffic_limit_bytes, 0) END)`)
+		} else {
+			conditions = append(conditions, `(COALESCE(up.traffic_limit_bytes, 0) = 0 OR COALESCE(up.traffic_billed, 0) < up.traffic_limit_bytes)`)
+		}
+	}
+	if u := strings.TrimSpace(f.Username); u != "" {
+		conditions = append(conditions, `up.username = ?`)
+		whereArgs = append(whereArgs, u)
+	}
+	if f.UserPackageID > 0 {
+		conditions = append(conditions, `up.id = ?`)
+		whereArgs = append(whereArgs, f.UserPackageID)
+	}
+	if f.ServerID > 0 && (f.InboundAlreadySet || (hasInb && f.InboundID > 0)) {
+		conditions = append(conditions, `i.server_id = ?`)
+		whereArgs = append(whereArgs, f.ServerID)
+	}
+	if f.InboundAlreadySet && f.InboundID > 0 {
+		conditions = append(conditions, `i.id = ?`)
+		whereArgs = append(whereArgs, f.InboundID)
+	}
+	if f.PackageID > 0 {
+		conditions = append(conditions, `up.package_id = ?`)
+		whereArgs = append(whereArgs, f.PackageID)
 	}
 	conditions = append(conditions, authClause)
+
+	args = append(joinArgs, whereArgs...)
+	return strings.Join(joins, "\n\t\t"), strings.Join(conditions, " AND "), args, true
+}
+
+func (s *Syncer) hasAnyUserPackages(ctx context.Context, username string) bool {
+	if !dbHasTable(ctx, s.repo.DB(), "user_packages") {
+		return false
+	}
+	var count int
+	err := s.repo.DB().QueryRowContext(ctx, `SELECT COUNT(1) FROM user_packages WHERE username = ?`, username).Scan(&count)
+	return err == nil && count > 0
+}
+
+func hydrateWireGuardCredential(ctx context.Context, db *sql.DB, inboundID int64, protocol, settingsJSON string, cred *UserCredential, userPkgID int64) error {
+	if normalizeProtocol(protocol) != "wireguard" || db == nil || inboundID <= 0 || cred == nil {
+		return nil
+	}
+	email := strings.TrimSpace(cred.Email)
+	if email == "" {
+		if cred.RequireAllocatedPeer {
+			return fmt.Errorf("%w: missing credential email for managed wireguard inbound %d", ErrWireGuardAllocationFailed, inboundID)
+		}
+		return nil
+	}
+	alloc, err := xraywizard.GetWireGuardPeerAllocationDB(ctx, db, inboundID, email)
+	if errors.Is(err, sql.ErrNoRows) {
+		if cred.Password != "" {
+			settings := parseJSONObject(settingsJSON)
+			addrs := getStringSlice(settings, "address")
+			if len(addrs) == 0 {
+				addrs = []string{"10.0.0.1/24"}
+			}
+			alloc, err = xraywizard.AllocateOrGetWireGuardPeerDB(ctx, db, inboundID, addrs, email, userPkgID, cred.Password)
+		} else if cred.RequireAllocatedPeer {
+			return fmt.Errorf("%w: no persisted peer and empty secret for inbound %d email %s", ErrWireGuardAllocationFailed, inboundID, email)
+		}
+	}
+	if err != nil || alloc == nil {
+		if cred.RequireAllocatedPeer {
+			if err != nil {
+				return fmt.Errorf("%w: inbound %d email %s: %w", ErrWireGuardAllocationFailed, inboundID, email, err)
+			}
+			return fmt.Errorf("%w: empty allocation for inbound %d email %s", ErrWireGuardAllocationFailed, inboundID, email)
+		}
+		return nil
+	}
+	if alloc.AllocatedIPv4 != "" {
+		cred.AllocatedIP = alloc.AllocatedIPv4
+	} else {
+		cred.AllocatedIP = alloc.AllocatedIPv6
+	}
+	cred.AllocatedAllowedIPs = append([]string(nil), alloc.AllowedIPs...)
+	cred.ClientPrivateKey = alloc.ClientPrivateKey
+	return nil
+}
+
+func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string, inboundID int64, userPkgID *int64) (UserCredential, int64, bool) {
+	f := inboundAuthQueryFilter{
+		Username:  username,
+		InboundID: inboundID,
+	}
+	if userPkgID != nil && *userPkgID > 0 {
+		f.UserPackageID = *userPkgID
+	}
+	joinSQL, whereSQL, args, ok := buildInboundAuthSQL(ctx, s.repo.DB(), f)
+	if !ok {
+		return UserCredential{}, 0, false
+	}
 
 	query := `
 		SELECT up.id, up.credential_email, up.credential_uuid, up.credential_secret
 		FROM user_packages up
 		JOIN packages p ON p.id = up.package_id
-		` + joinPNS + `
-		WHERE ` + strings.Join(conditions, " AND ") + `
+		` + joinSQL + `
+		WHERE ` + whereSQL + `
 		ORDER BY CASE WHEN up.status = 'active' THEN 0 ELSE 1 END, up.id ASC
 		LIMIT 1`
 
@@ -191,11 +299,12 @@ func (s *Syncer) lookupCredentialForInbound(ctx context.Context, username string
 		return UserCredential{}, 0, false
 	}
 	return UserCredential{
-		Email:    emailVal,
-		UUID:     uuidVal,
-		Password: secretVal,
-		PSK:      secretVal,
-		Username: emailVal,
+		Email:                emailVal,
+		UUID:                 uuidVal,
+		Password:             secretVal,
+		PSK:                  secretVal,
+		Username:             emailVal,
+		RequireAllocatedPeer: true,
 	}, pkgID, true
 }
 
@@ -307,7 +416,13 @@ func (s *Syncer) SyncInbound(ctx context.Context, inboundID int64) error {
 	}
 	srv, err := s.servers.GetServerByID(ctx, inb.ServerID)
 	if err != nil {
+		if errors.Is(err, agenthub.ErrServerNotFound) {
+			return s.RemoveInboundNodes(ctx, inboundID)
+		}
 		return fmt.Errorf("load server %d: %w", inb.ServerID, err)
+	}
+	if !storage.ServerSupportsXray(srv.Role, srv.XrayMode) {
+		return s.RemoveInboundNodes(ctx, inboundID)
 	}
 
 	adminUser := s.resolveAdminUsername(ctx)
@@ -351,7 +466,15 @@ func (s *Syncer) SyncInbound(ctx context.Context, inboundID int64) error {
 	}
 
 	cred, credPkgID, _ := s.lookupCredentialForInbound(ctx, adminUser, inb.ID, nil)
-	hydrateWireGuardCredential(ctx, s.repo.DB(), inb.ID, inb.Protocol, inb.SettingsJSON, &cred, credPkgID)
+	if credPkgID > 0 {
+		cred.RequireAllocatedPeer = true
+	}
+	if err := hydrateWireGuardCredential(ctx, s.repo.DB(), inb.ID, inb.Protocol, inb.SettingsJSON, &cred, credPkgID); err != nil {
+		if existing != nil && errors.Is(err, ErrWireGuardAllocationFailed) {
+			_ = s.repo.DeleteNodeForSync(ctx, existing.ID, existing.Username)
+		}
+		return fmt.Errorf("hydrate wireguard credential for inbound %d: %w", inb.ID, err)
+	}
 	spec := InboundProxySpec{
 		InboundID:       inb.ID,
 		ServerID:        inb.ServerID,
@@ -512,7 +635,7 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 		}
 	}
 	if parentInb != nil && s.servers != nil {
-		if srv, serr := s.servers.GetServerByID(ctx, parentInb.ServerID); serr == nil {
+		if srv, serr := s.servers.GetServerByID(ctx, parentInb.ServerID); serr == nil && storage.ServerSupportsXray(srv.Role, srv.XrayMode) {
 			parentSrv = srv
 		}
 	}
@@ -549,7 +672,13 @@ func (s *Syncer) SyncRoutedExitNode(ctx context.Context, exitID int64) error {
 			}
 		}
 	}
-	hydrateWireGuardCredential(ctx, s.repo.DB(), parentInb.ID, parentInb.Protocol, parentInb.SettingsJSON, &selectedCred, selectedPkgID)
+	if selectedPkgID > 0 || exit.UserPackageID != nil {
+		selectedCred.RequireAllocatedPeer = true
+	}
+	if err := hydrateWireGuardCredential(ctx, s.repo.DB(), parentInb.ID, parentInb.Protocol, parentInb.SettingsJSON, &selectedCred, selectedPkgID); err != nil {
+		_ = s.RemoveRoutedExitNode(ctx, exit.ID)
+		return fmt.Errorf("hydrate wireguard credential for exit %d: %w", exit.ID, err)
+	}
 	spec := InboundProxySpec{
 		InboundID:       parentInb.ID,
 		ServerID:        parentInb.ServerID,
@@ -682,10 +811,11 @@ func (s *Syncer) ReconcileAll(ctx context.Context) error {
 		return fmt.Errorf("list inbounds for reconcile: %w", err)
 	}
 	validInbounds := make(map[int64]bool, len(inbs))
+	var reconcileErrs []error
 	for _, inb := range inbs {
 		validInbounds[inb.ID] = true
 		if err := s.SyncInbound(ctx, inb.ID); err != nil {
-			return fmt.Errorf("reconcile inbound %d: %w", inb.ID, err)
+			reconcileErrs = append(reconcileErrs, fmt.Errorf("reconcile inbound %d: %w", inb.ID, err))
 		}
 	}
 
@@ -759,7 +889,7 @@ func (s *Syncer) ReconcileAll(ctx context.Context) error {
 		}
 	}
 
-	return errors.Join(exitErrs...)
+	return errors.Join(append(reconcileErrs, exitErrs...)...)
 }
 
 // AddFlagsToAll detects and idempotently prepends country flag emojis to servers and managed/admin nodes.

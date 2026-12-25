@@ -14,6 +14,7 @@ import (
 	"github.com/AoiTrace/subseek/internal/agenthub"
 	"github.com/AoiTrace/subseek/internal/auth"
 	"github.com/AoiTrace/subseek/internal/nodesync"
+	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/AoiTrace/subseek/internal/xraywizard"
 )
 
@@ -164,6 +165,10 @@ func (h *ServerHandler) createGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.CreateServerGroup(r.Context(), &req); err != nil {
+		if errors.Is(err, agenthub.ErrServerGroupNameConflict) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -190,6 +195,10 @@ func (h *ServerHandler) updateGroup(w http.ResponseWriter, r *http.Request) {
 	if err := h.store.UpdateServerGroup(r.Context(), &req); err != nil {
 		if errors.Is(err, agenthub.ErrServerGroupNotFound) {
 			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, agenthub.ErrServerGroupNameConflict) {
+			writeError(w, http.StatusConflict, err)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err)
@@ -458,6 +467,7 @@ func (h *ServerHandler) updateServer(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, err.Error())
 		return
 	}
+	wasXrayCapable := storage.ServerSupportsXray(existing.Role, existing.XrayMode)
 	existing.Name = req.Name
 	existing.Host = req.Host
 	existing.AgentDomain = req.AgentDomain
@@ -508,6 +518,26 @@ func (h *ServerHandler) updateServer(w http.ResponseWriter, r *http.Request) {
 	if err := h.store.UpdateServer(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	if h.hub != nil {
+		_ = h.hub.SyncServerSessionPolicy(r.Context(), existing.ID)
+	}
+	nowXrayCapable := storage.ServerSupportsXray(existing.Role, existing.XrayMode)
+	if wasXrayCapable && !nowXrayCapable {
+		if h.nodeSyncer != nil {
+			if syncErr := h.nodeSyncer.RemoveServerNodes(r.Context(), existing.ID); syncErr != nil {
+				log.Printf("WARN: nodesync failed removing nodes for demoted server %d: %v", existing.ID, syncErr)
+			}
+		}
+	} else if !wasXrayCapable && nowXrayCapable {
+		if h.nodeSyncer != nil {
+			if syncErr := h.nodeSyncer.ReconcileAll(r.Context()); syncErr != nil {
+				log.Printf("WARN: nodesync failed reconciling nodes for promoted server %d: %v", existing.ID, syncErr)
+			}
+		}
+		if h.onConfigChanged != nil {
+			h.onConfigChanged(r.Context(), existing.ID)
+		}
 	}
 	respondJSON(w, http.StatusOK, existing)
 }

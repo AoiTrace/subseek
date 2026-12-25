@@ -213,35 +213,74 @@ func (s *Service) IngestStatsReport(ctx context.Context, report StatsReport) err
 		hourBilled += billed
 
 		peakBPS := maxInt64(maxInt64(0, d.PeakUpBPS), maxInt64(0, d.PeakDownBPS))
-		hops := d.Hops
-		if len(hops) == 0 {
-			hops = []HopEntry{{HopIndex: 0, HopServerID: report.ServerID}}
-		}
-		for _, ip := range d.OnlineIPs {
-			ip = strings.TrimSpace(ip)
+		uniqueIPs := make([]string, 0, len(d.OnlineIPs))
+		seenIP := make(map[string]struct{}, len(d.OnlineIPs))
+		for _, rawIP := range d.OnlineIPs {
+			ip := strings.TrimSpace(rawIP)
 			if ip == "" {
 				continue
 			}
-			region := s.resolver.Resolve(ip)
-			for _, hop := range hops {
-				if err := s.store.UpsertIPHop(ctx, IPHopUpsert{
-					LedgerDate:    ledgerDate,
-					ServerID:      report.ServerID,
-					Username:      username,
-					UserPackageID: upID,
-					InboundID:     inboundID,
-					ClientIP:      ip,
-					IPRegion:      region,
-					HopIndex:      hop.HopIndex,
-					HopServerID:   hop.HopServerID,
-					UplinkBytes:   up,
-					DownlinkBytes: down,
-					BilledBytes:   billed,
-					ConnCount:     d.ActiveConns,
-					PeakBPS:       peakBPS,
-					SeenAt:        ts,
-				}); err != nil {
-					return err
+			if _, dup := seenIP[ip]; dup {
+				continue
+			}
+			seenIP[ip] = struct{}{}
+			uniqueIPs = append(uniqueIPs, ip)
+		}
+		if len(uniqueIPs) == 0 {
+			if len(d.Hops) > 0 && (up > 0 || down > 0 || billed > 0) {
+				for _, hop := range d.Hops {
+					if err := s.store.UpsertIPHop(ctx, IPHopUpsert{
+						LedgerDate:    ledgerDate,
+						ServerID:      report.ServerID,
+						Username:      username,
+						UserPackageID: upID,
+						InboundID:     inboundID,
+						ClientIP:      "",
+						IPRegion:      "",
+						HopIndex:      hop.HopIndex,
+						HopServerID:   hop.HopServerID,
+						UplinkBytes:   up,
+						DownlinkBytes: down,
+						BilledBytes:   billed,
+						ConnCount:     d.ActiveConns,
+						PeakBPS:       peakBPS,
+						SeenAt:        ts,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			hops := d.Hops
+			if len(hops) == 0 {
+				hops = []HopEntry{{HopIndex: 0, HopServerID: report.ServerID}}
+			}
+			ipCount := len(uniqueIPs)
+			for idx, ip := range uniqueIPs {
+				region := s.resolver.Resolve(ip)
+				ipUp := splitShare(up, idx, ipCount)
+				ipDown := splitShare(down, idx, ipCount)
+				ipBilled := splitShare(billed, idx, ipCount)
+				for _, hop := range hops {
+					if err := s.store.UpsertIPHop(ctx, IPHopUpsert{
+						LedgerDate:    ledgerDate,
+						ServerID:      report.ServerID,
+						Username:      username,
+						UserPackageID: upID,
+						InboundID:     inboundID,
+						ClientIP:      ip,
+						IPRegion:      region,
+						HopIndex:      hop.HopIndex,
+						HopServerID:   hop.HopServerID,
+						UplinkBytes:   ipUp,
+						DownlinkBytes: ipDown,
+						BilledBytes:   ipBilled,
+						ConnCount:     d.ActiveConns,
+						PeakBPS:       peakBPS,
+						SeenAt:        ts,
+					}); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -722,7 +761,7 @@ func csvHeaderForDimension(dim string) []string {
 	case DimForward:
 		return []string{"forward_chain_id", "server_id", "server_name", "uplink_bytes", "downlink_bytes", "billed_bytes"}
 	case DimHopChain:
-		return []string{"server_id", "server_name", "hop_index", "hop_server_id", "username", "uplink_bytes", "downlink_bytes", "conn_count", "peak_bps"}
+		return []string{"server_id", "server_name", "hop_index", "hop_server_id", "username", "user_package_id", "uplink_bytes", "downlink_bytes", "billed_bytes", "conn_count", "peak_bps"}
 	case DimUnattributed:
 		return []string{"ledger_date", "server_id", "server_name", "xray_total_bytes", "nic_total_bytes", "unattributed_bytes", "unattributed_ratio_pct"}
 	default:
@@ -745,7 +784,7 @@ func csvValuesForRow(dim string, r LedgerRow) []string {
 	case DimForward:
 		return []string{r.ForwardChainID, i64(r.ServerID), r.ServerName, i64(r.UplinkBytes), i64(r.DownlinkBytes), i64(r.BilledBytes)}
 	case DimHopChain:
-		return []string{i64(r.ServerID), r.ServerName, strconv.Itoa(r.HopIndex), i64(r.HopServerID), r.Username, i64(r.UplinkBytes), i64(r.DownlinkBytes), strconv.Itoa(r.ConnCount), i64(r.PeakBPS)}
+		return []string{i64(r.ServerID), r.ServerName, strconv.Itoa(r.HopIndex), i64(r.HopServerID), r.Username, i64(r.UserPackageID), i64(r.UplinkBytes), i64(r.DownlinkBytes), i64(r.BilledBytes), strconv.Itoa(r.ConnCount), i64(r.PeakBPS)}
 	case DimUnattributed:
 		return []string{r.LedgerDate, i64(r.ServerID), r.ServerName, i64(r.XrayTotalBytes), i64(r.NICTotalBytes), i64(r.UnattributedBytes), fmt.Sprintf("%.2f", r.UnattributedRatioPct)}
 	default:
@@ -762,4 +801,15 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func splitShare(total int64, idx, count int) int64 {
+	if total <= 0 || count <= 0 {
+		return 0
+	}
+	base := total / int64(count)
+	if int64(idx) < total%int64(count) {
+		return base + 1
+	}
+	return base
 }

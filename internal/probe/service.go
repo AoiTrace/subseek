@@ -116,7 +116,7 @@ func (s *Service) Start(ctx context.Context) error {
 	if s.store == nil {
 		return nil
 	}
-	st, err := s.store.GetSettings(ctx)
+	st, err := s.store.GetSettings(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}

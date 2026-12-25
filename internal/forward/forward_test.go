@@ -688,8 +688,9 @@ func TestUserSelfForward_QuotaIDORSSRFAndBillingCutoff(t *testing.T) {
 		t.Fatalf("unexpected authorized chains: %+v", quotaBody.AuthorizedChains)
 	}
 
-	// Traffic attribution with 2.5x forward_multiplier and exhaustion auto-disable + re-sync!
+	// Traffic attribution with 2.5x forward_multiplier and exhaustion auto-disable + async re-sync!
 	// Package 101 limit = 10000 bytes. Sending 2000 up + 2500 down = 4500 * 2.5 = 11250 billed >= 10000 -> exhausted!
+	beforeResync := len(disp.snapshotCalls())
 	rep, err := svc.IngestForwardDeltas(context.Background(), 1, []ForwardDelta{
 		{
 			RuleID:        r1.ID,
@@ -726,7 +727,16 @@ func TestUserSelfForward_QuotaIDORSSRFAndBillingCutoff(t *testing.T) {
 		t.Fatalf("expected exhausted & 11250, got status=%s billed=%d", status, billed)
 	}
 
-	// Verify latest forward.sync sent to server 1 no longer includes Alice's disabled rules.
+	// Wait for async resync forward.sync to server 1 and verify Alice's disabled rules are excluded.
+	waitUntil(t, 2*time.Second, func() bool {
+		calls := disp.snapshotCalls()
+		for i := len(calls) - 1; i >= beforeResync; i-- {
+			if calls[i].ServerID == 1 && calls[i].MsgType == MsgForwardSync {
+				return true
+			}
+		}
+		return false
+	}, "expected async resync forward.sync for server 1")
 	calls := disp.snapshotCalls()
 	var lastFwd AgentForwardSyncPayload
 	found := false

@@ -140,7 +140,7 @@ func TestWave1C05ConfirmedSyncAndConvergence(t *testing.T) {
 
 	pusher := &confirmedFakePusher{
 		upsertOutcomes: map[int64]SyncServerOutcome{
-			1: {Version: 10, Queued: true, Err: errors.New("offline")},
+			1: {OpID: "op-srv1", Version: 10, Queued: true, Err: errors.New("offline")},
 			2: {Version: 20, Applied: false, Err: errors.New("rejected")},
 		},
 	}
@@ -157,8 +157,8 @@ func TestWave1C05ConfirmedSyncAndConvergence(t *testing.T) {
 		t.Fatalf("expected credentials_synced=false when servers are queued/failed")
 	}
 
-	// Ack server 1 at required version 10 -> still false because server 2 is failed.
-	if err := svc.AcknowledgeServerConfigVersion(ctx, 1, 10, false); err != nil {
+	// Ack server 1 at required version 10 via delta op -> still false because server 2 is failed.
+	if err := svc.AcknowledgeDeltaConfigOp(ctx, 1, "op-srv1", 10); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ := svc.GetUserPackage(ctx, up.ID)
@@ -166,8 +166,12 @@ func TestWave1C05ConfirmedSyncAndConvergence(t *testing.T) {
 		t.Fatalf("expected credentials_synced=false while server 2 unapplied")
 	}
 
-	// Ack server 2 at lower version 19 -> still false.
-	if err := svc.AcknowledgeServerConfigVersion(ctx, 2, 19, false); err != nil {
+	// Ack server 2 at lower full snapshot version 19 -> still false.
+	snapSeq, err := store.CurrentSyncSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AcknowledgeFullConfigSnapshot(ctx, 2, 19, 19, "hash-19", "hash-19", snapSeq); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ = svc.GetUserPackage(ctx, up.ID)
@@ -175,8 +179,8 @@ func TestWave1C05ConfirmedSyncAndConvergence(t *testing.T) {
 		t.Fatalf("expected credentials_synced=false for stale version ack")
 	}
 
-	// Ack server 2 at required version 20 -> all applied -> true!
-	if err := svc.AcknowledgeServerConfigVersion(ctx, 2, 20, false); err != nil {
+	// Ack server 2 at required full snapshot version 20 -> all applied -> true!
+	if err := svc.AcknowledgeFullConfigSnapshot(ctx, 2, 20, 20, "hash-20", "hash-20", snapSeq); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ = svc.GetUserPackage(ctx, up.ID)

@@ -207,7 +207,7 @@ func startPhase3MasterServer(t *testing.T) (
 	return repo, adminTok, rt, p2, ts
 }
 
-func waitTCPListen(t *testing.T, addr string, timeout time.Duration, logs *bytes.Buffer) {
+func waitTCPListen(t *testing.T, addr string, timeout time.Duration, logs *syncedBuffer) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {

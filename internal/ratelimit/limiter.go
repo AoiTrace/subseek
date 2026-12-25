@@ -120,9 +120,11 @@ type Service struct {
 	pollInterval time.Duration
 	version      atomic.Int64
 
-	// Tracks the last set of server IDs a credential_email was pushed to, for diff removal.
-	srvMu         sync.Mutex
-	pushedServers map[string]map[int64]struct{}
+	// Tracks the last set of server IDs a credential_email was pushed to, for diff removal,
+	// and serializes (live-state read -> version allocation -> PushRateLimits) per serverID.
+	srvMu           sync.Mutex
+	pushedServers   map[string]map[int64]struct{}
+	serverPushLocks map[int64]*sync.Mutex
 
 	monitor *speedMonitor
 }
@@ -151,12 +153,13 @@ func WithPollInterval(d time.Duration) Option {
 // NewService constructs a ratelimit Service.
 func NewService(store RateLimitStore, pusher AgentPusher, opts ...Option) *Service {
 	s := &Service{
-		store:         store,
-		pusher:        pusher,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		pollInterval:  10 * time.Second,
-		pushedServers: make(map[string]map[int64]struct{}),
-		monitor:       newSpeedMonitor(),
+		store:           store,
+		pusher:          pusher,
+		nowFn:           func() time.Time { return time.Now().UTC() },
+		pollInterval:    10 * time.Second,
+		pushedServers:   make(map[string]map[int64]struct{}),
+		serverPushLocks: make(map[int64]*sync.Mutex),
+		monitor:         newSpeedMonitor(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -171,6 +174,24 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) nextVersion() int64 {
+	return s.nextVersionForServer(context.Background(), 0)
+}
+
+func (s *Service) nextVersionForServer(ctx context.Context, serverID int64) int64 {
+	type persistentVersionStore interface {
+		NextVersion(ctx context.Context, serverID int64) (int64, error)
+	}
+	if pvs, ok := s.store.(persistentVersionStore); ok {
+		if ver, err := pvs.NextVersion(ctx, serverID); err == nil && ver > 0 {
+			for {
+				cur := s.version.Load()
+				if ver <= cur || s.version.CompareAndSwap(cur, ver) {
+					break
+				}
+			}
+			return ver
+		}
+	}
 	return s.version.Add(1)
 }
 
@@ -285,6 +306,69 @@ func (s *Service) OnUserPackageChanged(ctx context.Context, userPackageID int64)
 	return s.PushUserPackage(ctx, userPackageID)
 }
 
+func (s *Service) getServerPushLock(serverID int64) *sync.Mutex {
+	s.srvMu.Lock()
+	defer s.srvMu.Unlock()
+	if s.serverPushLocks == nil {
+		s.serverPushLocks = make(map[int64]*sync.Mutex)
+	}
+	mu, ok := s.serverPushLocks[serverID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.serverPushLocks[serverID] = mu
+	}
+	return mu
+}
+
+// pushUserStateOnServer serializes live-state re-read, monotonic version allocation,
+// and PushRateLimits per server so stale temp-limit pushes can never receive a higher
+// version than a concurrent manual ReleaseTempLimit or expiry restore (CA1-R04).
+func (s *Service) pushUserStateOnServer(ctx context.Context, serverID int64, user UserLimitOverride, pkg PackageLimitDefaults, nodes []ServerNodeLimit, forceRemove bool, now time.Time) error {
+	if s.pusher == nil {
+		return nil
+	}
+	mu := s.getServerPushLock(serverID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	liveNow := s.now()
+	if liveNow.IsZero() {
+		liveNow = now
+	}
+	if user.UserPackageID > 0 {
+		if lu, lp, ln, err := s.store.GetUserLimitContext(ctx, user.UserPackageID); err == nil {
+			user, pkg, nodes = lu, lp, ln
+		}
+	}
+	perServerSpeed := resolvePerServerNodeSpeed(nodes)
+	nodeSpeed, present := perServerSpeed[serverID]
+	if forceRemove || (user.Status != "active" && user.Status != "degraded") || !present {
+		payload := PushPayload{
+			Version:      s.nextVersionForServer(ctx, serverID),
+			Users:        []PushUserLimit{},
+			RemoveEmails: []string{user.CredentialEmail},
+		}
+		return s.pusher.PushRateLimits(ctx, serverID, payload)
+	}
+	liveTemp := s.monitor.getActive(user.UserPackageID, liveNow)
+	eff := MergeEffectiveLimit(pkg, user, nodeSpeed, liveTemp, liveNow)
+	payload := PushPayload{
+		Version: s.nextVersionForServer(ctx, serverID),
+		Users: []PushUserLimit{
+			{
+				Email:             eff.CredentialEmail,
+				SpeedLimitBPS:     eff.SpeedLimitBPS,
+				TempSpeedLimitBPS: eff.TempSpeedLimitBPS,
+				DeviceLimit:       eff.DeviceLimit,
+				OnlineIPLimit:     eff.OnlineIPLimit,
+				IPExceedAction:    eff.IPExceedAction,
+				TempUntilUnix:     eff.TempUntilUnix,
+			},
+		},
+	}
+	return s.pusher.PushRateLimits(ctx, serverID, payload)
+}
+
 // OnUserPackageRemoved satisfies billing.RateLimitHook.
 func (s *Service) OnUserPackageRemoved(ctx context.Context, credentialEmail string, serverIDs []int64) error {
 	s.srvMu.Lock()
@@ -305,12 +389,16 @@ func (s *Service) OnUserPackageRemoved(ctx context.Context, credentialEmail stri
 	sortedIDs := sortedKeys(targets)
 	var firstErr error
 	for _, sid := range sortedIDs {
+		mu := s.getServerPushLock(sid)
+		mu.Lock()
 		payload := PushPayload{
-			Version:      s.nextVersion(),
+			Version:      s.nextVersionForServer(ctx, sid),
 			Users:        []PushUserLimit{},
 			RemoveEmails: []string{credentialEmail},
 		}
-		if err := s.pusher.PushRateLimits(ctx, sid, payload); err != nil && firstErr == nil {
+		err := s.pusher.PushRateLimits(ctx, sid, payload)
+		mu.Unlock()
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -331,22 +419,22 @@ func (s *Service) OnPackageLimitsOrNodesChanged(ctx context.Context, _ int64, af
 	}
 	var firstErr error
 	for _, sid := range sortedKeys(seen) {
+		mu := s.getServerPushLock(sid)
+		mu.Lock()
 		snap, err := s.BuildServerSnapshot(ctx, sid)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+		if err == nil {
+			snap.ReplaceAll = true
+			err = s.pusher.PushRateLimits(ctx, sid, *snap)
 		}
-		snap.ReplaceAll = true
-		if err := s.pusher.PushRateLimits(ctx, sid, *snap); err != nil && firstErr == nil {
+		mu.Unlock()
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride, pkg PackageLimitDefaults, nodes []ServerNodeLimit, temp *ActiveTempLimit, now time.Time) error {
+func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride, pkg PackageLimitDefaults, nodes []ServerNodeLimit, _ *ActiveTempLimit, now time.Time) error {
 	if user.Status != "active" && user.Status != "degraded" {
 		return s.OnUserPackageRemoved(ctx, user.CredentialEmail, extractServerIDs(nodes))
 	}
@@ -376,33 +464,13 @@ func (s *Service) pushUserLimitDiff(ctx context.Context, user UserLimitOverride,
 
 	var firstErr error
 	for _, sid := range removedServers {
-		payload := PushPayload{
-			Version:      s.nextVersion(),
-			Users:        []PushUserLimit{},
-			RemoveEmails: []string{user.CredentialEmail},
-		}
-		if err := s.pusher.PushRateLimits(ctx, sid, payload); err != nil && firstErr == nil {
+		if err := s.pushUserStateOnServer(ctx, sid, user, pkg, nodes, true, now); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 
 	for _, sid := range sortedKeys(newSet) {
-		eff := MergeEffectiveLimit(pkg, user, perServerSpeed[sid], temp, now)
-		payload := PushPayload{
-			Version: s.nextVersion(),
-			Users: []PushUserLimit{
-				{
-					Email:             eff.CredentialEmail,
-					SpeedLimitBPS:     eff.SpeedLimitBPS,
-					TempSpeedLimitBPS: eff.TempSpeedLimitBPS,
-					DeviceLimit:       eff.DeviceLimit,
-					OnlineIPLimit:     eff.OnlineIPLimit,
-					IPExceedAction:    eff.IPExceedAction,
-					TempUntilUnix:     eff.TempUntilUnix,
-				},
-			},
-		}
-		if err := s.pusher.PushRateLimits(ctx, sid, payload); err != nil && firstErr == nil {
+		if err := s.pushUserStateOnServer(ctx, sid, user, pkg, nodes, false, now); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -417,7 +485,7 @@ func (s *Service) BuildServerSnapshot(ctx context.Context, serverID int64) (*Pus
 	}
 	ss, ok := s.store.(snapshotStore)
 	if !ok {
-		return &PushPayload{Version: s.nextVersion(), Users: []PushUserLimit{}}, nil
+		return &PushPayload{Version: s.nextVersionForServer(ctx, serverID), Users: []PushUserLimit{}}, nil
 	}
 	now := s.now()
 	contexts, err := ss.ListServerUserLimitContexts(ctx, serverID, now)
@@ -444,14 +512,15 @@ func (s *Service) BuildServerSnapshot(ctx context.Context, serverID int64) (*Pus
 		})
 	}
 	return &PushPayload{
-		Version:    s.nextVersion(),
+		Version:    s.nextVersionForServer(ctx, serverID),
 		ReplaceAll: true,
 		Users:      users,
 	}, nil
 }
 
 // EvaluateSpeedReport feeds an Agent stats.report window through the SpeedMonitor state machine.
-// It sweeps expired temporary limits first, evaluates sustained & burst rules per user,
+// It sweeps expired temporary limits first, batch-loads user contexts (O3-01), evaluates sustained
+// & burst rules with two-phase Dry-Run + OnTxCommit apply when inside a SQLite tx (R3-01),
 // triggers ratelimit.push + applied audit on violation, and returns all newly emitted audits.
 func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) ([]Audit, error) {
 	now := s.now()
@@ -505,11 +574,49 @@ func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) (
 		aggByEmail[email] = cur
 	}
 
+	// O3-01: Batch-prefetch all email contexts before looping to avoid N+1 SQL queries inside stats tx.
+	type batchContextStore interface {
+		GetUserLimitContextsByEmails(ctx context.Context, emails []string) (map[string]ServerUserLimitContext, error)
+	}
+	var ctxByEmail map[string]ServerUserLimitContext
+	if bcs, ok := s.store.(batchContextStore); ok && len(aggOrder) > 0 {
+		loaded, berr := bcs.GetUserLimitContextsByEmails(ctx, aggOrder)
+		if berr != nil {
+			return emitted, berr
+		}
+		ctxByEmail = loaded
+	}
+
+	inTx := storage.TxFromContext(ctx) != nil
+	postCtx := storage.WithoutTx(ctx)
+	pendingPatches := make([]*monitorPatch, 0)
+	type pendingPush struct {
+		user    UserLimitOverride
+		pkg     PackageLimitDefaults
+		nodes   []ServerNodeLimit
+		trigger *ActiveTempLimit
+	}
+	pendingPushes := make([]pendingPush, 0)
+
 	for _, email := range aggOrder {
 		sample := aggByEmail[email]
-		user, pkg, nodes, err := s.store.GetUserLimitContextByEmail(ctx, email)
-		if err != nil {
-			continue
+		var (
+			user  UserLimitOverride
+			pkg   PackageLimitDefaults
+			nodes []ServerNodeLimit
+		)
+		if ctxByEmail != nil {
+			uc, found := ctxByEmail[email]
+			if !found {
+				continue
+			}
+			user, pkg, nodes = uc.User, uc.Pkg, uc.Nodes
+		} else {
+			var gerr error
+			user, pkg, nodes, gerr = s.store.GetUserLimitContextByEmail(ctx, email)
+			if gerr != nil {
+				continue
+			}
 		}
 		if user.Status != "active" && user.Status != "degraded" {
 			continue
@@ -521,18 +628,21 @@ func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) (
 			continue
 		}
 
-		triggered := s.monitor.evaluate(user, nodes, resolvedRules, observedMbps, winStart, winEnd, now)
+		// R3-01: Inside an outer SQLite tx, compute Dry-Run patch without mutating SpeedMonitor memory.
+		triggered, patch := s.monitor.evaluateDryRun(user, nodes, resolvedRules, observedMbps, winStart, winEnd, now)
+		if inTx {
+			if patch != nil {
+				pendingPatches = append(pendingPatches, patch)
+			}
+		} else {
+			s.monitor.applyPatch(patch)
+		}
 		if triggered == nil {
 			continue
 		}
 
-		// P0-01: Defer network ratelimit.push RPC strictly until after any enclosing stats tx commits.
-		if storage.TxFromContext(ctx) != nil {
-			postCtx := storage.WithoutTx(ctx)
-			uCopy, pCopy, nCopy, tCopy := user, pkg, nodes, triggered
-			if !storage.OnTxCommit(ctx, func() { _ = s.pushUserLimitDiff(postCtx, uCopy, pCopy, nCopy, tCopy, now) }) {
-				_ = s.pushUserLimitDiff(postCtx, uCopy, pCopy, nCopy, tCopy, now)
-			}
+		if inTx {
+			pendingPushes = append(pendingPushes, pendingPush{user: user, pkg: pkg, nodes: nodes, trigger: triggered})
 		} else {
 			_ = s.pushUserLimitDiff(ctx, user, pkg, nodes, triggered, now)
 		}
@@ -560,29 +670,42 @@ func (s *Service) EvaluateSpeedReport(ctx context.Context, report SpeedReport) (
 		}
 		emitted = append(emitted, audit)
 	}
+	if inTx && (len(pendingPatches) > 0 || len(pendingPushes) > 0) {
+		patchesCopy := pendingPatches
+		pushesCopy := pendingPushes
+		storage.OnTxCommit(ctx, func() {
+			for _, p := range patchesCopy {
+				s.monitor.applyPatch(p)
+			}
+			for _, pp := range pushesCopy {
+				_ = s.pushUserLimitDiff(postCtx, pp.user, pp.pkg, pp.nodes, pp.trigger, now)
+			}
+		})
+	}
 	return emitted, nil
 }
 
 // SweepExpired restores normal limits for any temporary SpeedMonitor limits whose expires_at has passed.
+// When called inside an active SQLite tx, memory mutation and remote pushes are deferred to OnTxCommit.
 func (s *Service) SweepExpired(ctx context.Context) ([]Audit, error) {
 	now := s.now()
-	expired := s.monitor.popExpired(now)
+	inTx := storage.TxFromContext(ctx) != nil
+	var expired []ActiveTempLimit
+	if inTx {
+		expired = s.monitor.peekExpired(now)
+	} else {
+		expired = s.monitor.popExpired(now)
+	}
 	if len(expired) == 0 {
 		return nil, nil
 	}
+	expiredIDs := make([]int64, 0, len(expired))
 	audits := make([]Audit, 0, len(expired))
+	postCtx := storage.WithoutTx(ctx)
 	for _, temp := range expired {
-		user, pkg, nodes, err := s.store.GetUserLimitContext(ctx, temp.UserPackageID)
-		if err == nil {
-			_ = s.pushUserLimitDiff(ctx, user, pkg, nodes, nil, now)
-		} else if s.pusher != nil {
-			for _, sid := range temp.ServerIDs {
-				_ = s.pusher.PushRateLimits(ctx, sid, PushPayload{
-					Version:      s.nextVersion(),
-					Users:        []PushUserLimit{},
-					RemoveEmails: []string{temp.CredentialEmail},
-				})
-			}
+		expiredIDs = append(expiredIDs, temp.UserPackageID)
+		if !inTx {
+			s.pushExpiredRestore(ctx, temp, now)
 		}
 		upID := temp.UserPackageID
 		ruleID := temp.RuleID
@@ -606,7 +729,36 @@ func (s *Service) SweepExpired(ctx context.Context) ([]Audit, error) {
 		}
 		audits = append(audits, audit)
 	}
+	if inTx {
+		expiredCopy := append([]ActiveTempLimit(nil), expired...)
+		storage.OnTxCommit(ctx, func() {
+			s.monitor.applyExpired(expiredIDs, now)
+			for _, temp := range expiredCopy {
+				s.pushExpiredRestore(postCtx, temp, now)
+			}
+		})
+	}
 	return audits, nil
+}
+
+func (s *Service) pushExpiredRestore(ctx context.Context, temp ActiveTempLimit, now time.Time) {
+	user, pkg, nodes, err := s.store.GetUserLimitContext(ctx, temp.UserPackageID)
+	if err == nil {
+		_ = s.pushUserLimitDiff(ctx, user, pkg, nodes, nil, now)
+		return
+	}
+	if s.pusher != nil {
+		for _, sid := range temp.ServerIDs {
+			mu := s.getServerPushLock(sid)
+			mu.Lock()
+			_ = s.pusher.PushRateLimits(ctx, sid, PushPayload{
+				Version:      s.nextVersionForServer(ctx, sid),
+				Users:        []PushUserLimit{},
+				RemoveEmails: []string{temp.CredentialEmail},
+			})
+			mu.Unlock()
+		}
+	}
 }
 
 // ReleaseTempLimit manually clears an active temporary speed limit, pushes restored normal limits,
@@ -646,20 +798,23 @@ func (s *Service) ReleaseTempLimit(ctx context.Context, userPackageID int64, ope
 	return &audit, nil
 }
 
-// StartScheduler runs periodic expiry recovery until ctx is cancelled.
-func (s *Service) StartScheduler(ctx context.Context) {
+// RunScheduler runs periodic expiry recovery until ctx is cancelled.
+func (s *Service) RunScheduler(ctx context.Context) {
 	ticker := time.NewTicker(s.pollInterval)
-	go func() {
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_, _ = s.SweepExpired(ctx)
-			}
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = s.SweepExpired(ctx)
 		}
-	}()
+	}
+}
+
+// StartScheduler starts periodic expiry recovery in a background goroutine until ctx is cancelled.
+func (s *Service) StartScheduler(ctx context.Context) {
+	go s.RunScheduler(ctx)
 }
 
 func sampleObservedMbps(sample UserSpeedSample, windowDurSec float64) float64 {

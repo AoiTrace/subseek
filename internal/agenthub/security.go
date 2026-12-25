@@ -324,6 +324,31 @@ func CheckRolePermission(role, msgType, op string) error {
 	return ErrRoleForbidden
 }
 
+func serverSupportsXrayPolicy(srv *ServerRecord) bool {
+	return srv != nil && srv.Role == RoleFull && srv.XrayMode != XrayDisabled
+}
+
+// CheckServerCommandPermission is the canonical policy gate combining role and xray_mode checks.
+func CheckServerCommandPermission(srv *ServerRecord, msgType, op string) error {
+	if srv == nil {
+		return ErrServerNotFound
+	}
+	if err := CheckRolePermission(srv.Role, msgType, op); err != nil {
+		return err
+	}
+	if !serverSupportsXrayPolicy(srv) {
+		switch msgType {
+		case MsgXrayConfigSync, MsgXrayModeSwitch, MsgRateLimitPush, MsgXrayInboundsScan:
+			return fmt.Errorf("%w: xray_mode is disabled on server %d", ErrRoleForbidden, srv.ID)
+		case MsgOpsExec:
+			if strings.HasPrefix(op, "xray.") {
+				return fmt.Errorf("%w: cannot execute %s while xray_mode is disabled", ErrRoleForbidden, op)
+			}
+		}
+	}
+	return nil
+}
+
 // HashToken returns the lowercase SHA-256 hex digest of raw.
 func HashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))

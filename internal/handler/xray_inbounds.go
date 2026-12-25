@@ -247,6 +247,10 @@ func (h *XrayInboundHandler) createInbound(w http.ResponseWriter, r *http.Reques
 		Enabled:           enabled,
 	}
 	if err := h.inbounds.CreateInbound(r.Context(), rec); err != nil {
+		if errors.Is(err, xraywizard.ErrInboundTagConflict) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -330,6 +334,10 @@ func (h *XrayInboundHandler) updateInbound(w http.ResponseWriter, r *http.Reques
 		existing.Enabled = *req.Enabled
 	}
 	if err := h.inbounds.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, xraywizard.ErrInboundTagConflict) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -434,6 +442,10 @@ func (h *XrayInboundHandler) createLoadBalancer(w http.ResponseWriter, r *http.R
 		return
 	}
 	if err := h.inbounds.CreateLoadBalancer(r.Context(), &lb); err != nil {
+		if errors.Is(err, xraywizard.ErrLoadBalancerTagConflict) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -459,6 +471,10 @@ func (h *XrayInboundHandler) updateLoadBalancer(w http.ResponseWriter, r *http.R
 	if err := h.inbounds.UpdateLoadBalancer(r.Context(), &lb); err != nil {
 		if errors.Is(err, xraywizard.ErrLoadBalancerNotFound) {
 			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, xraywizard.ErrLoadBalancerTagConflict) {
+			writeError(w, http.StatusConflict, err)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err)

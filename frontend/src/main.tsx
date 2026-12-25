@@ -61,7 +61,6 @@ const queryClient = new QueryClient({
         }
         if (error.response?.status === 500) {
           toast.error('Internal Server Error!')
-          router.navigate({ to: '/' })
         }
         if (error.response?.status === 403) {
           // router.navigate("/forbidden", { replace: true });

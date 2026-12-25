@@ -74,6 +74,9 @@ func (p *Phase2Runtime) Stop() {
 	if p.ProbeSvc != nil {
 		p.ProbeSvc.Stop()
 	}
+	if p.ForwardSvc != nil {
+		_ = p.ForwardSvc.Close()
+	}
 }
 
 // wirePhase2Services ensures schemas, instantiates all 8 Phase 2 modules, mounts routes,
@@ -138,11 +141,13 @@ func wirePhase2Services(
 	}
 	if rt.BillingSvc != nil {
 		rt.BillingSvc.SetPackageUpdateHook(func(ctx context.Context, pkg billing.Package) {
-			if _, rerr := forwardSvc.ReconcilePackageAuthorization(ctx, pkg.ID, pkg.AllowSelfForward, pkg.AllowedForwardChains); rerr != nil {
+			if _, rerr := forwardSvc.ReconcilePackageByID(ctx, pkg.ID); rerr != nil {
 				logger.Warn("Phase2 套餐变更后对账用户转发规则失败", "package_id", pkg.ID, "error", rerr)
 			}
 		})
 	}
+	rt.setForwardService(forwardSvc)
+	_ = forwardSvc.FlushDirtyServers(context.Background())
 	forward.RegisterRoutes(mux, tokenStore, userRepo, forwardSvc)
 	handler.SetDefaultInboundEntryResolver(forwardSvc)
 	if rt.NodeSyncer != nil {
@@ -150,58 +155,23 @@ func wirePhase2Services(
 		_ = rt.NodeSyncer.ReconcileAll(parentCtx)
 	}
 
-	// Wire automatic disabling/unsyncing of user forward rules when a user package expires/exhausts/suspends/degrades.
-	if rt.pkgHook != nil && rt.BillingStore != nil {
-		rt.pkgHook.mu.Lock()
-		rt.pkgHook.onChange = func(ctx context.Context, userPackageID int64) {
-			up, err := rt.BillingStore.GetUserPackage(ctx, userPackageID)
-			if err != nil {
-				return
+	// C3-05: Cascade user_package deletions and lifecycle transitions inside the same SQLite write tx.
+	if rt.BillingSvc != nil {
+		rt.BillingSvc.SetLifecycleTxHook(func(txCtx context.Context, ev billing.LifecycleTxEvent) error {
+			switch ev.Event {
+			case "deleted":
+				_, _, err := forwardSvc.HandleUserPackageDeletedTx(txCtx, ev.UserPackage.ID)
+				return err
+			case "status_changed", "degraded":
+				_, _, err := forwardSvc.HandleUserPackageStateTx(txCtx, ev.UserPackage.ID, ev.UserPackage.PackageID, ev.NewStatus)
+				return err
+			case "limits_changed":
+				_, err := forwardSvc.ReconcileUserPackageLimitsTx(txCtx, ev.UserPackage.ID, ev.UserPackage.PackageID)
+				return err
+			default:
+				return nil
 			}
-			if up.Status == billing.StatusActive {
-				return
-			}
-			if up.Status == billing.StatusDegraded {
-				pkg, perr := rt.BillingStore.GetPackage(ctx, up.PackageID)
-				if perr != nil {
-					return
-				}
-				if !pkg.AllowSelfForward {
-					srvs, count, derr := forwardSvc.Store().DisableRulesByUserPackage(ctx, userPackageID, "degraded_no_self_forward")
-					if derr == nil && count > 0 {
-						for _, sid := range srvs {
-							_ = forwardSvc.SyncServer(ctx, sid)
-						}
-					}
-					return
-				}
-				if len(pkg.AllowedForwardChains) > 0 {
-					if _, rerr := forwardSvc.ReconcilePackageAuthorization(ctx, pkg.ID, pkg.AllowSelfForward, pkg.AllowedForwardChains); rerr != nil {
-						logger.Warn("Phase2 降级套餐对账用户转发规则失败", "user_package_id", userPackageID, "package_id", pkg.ID, "error", rerr)
-					}
-				}
-				return
-			}
-			srvs, count, derr := forwardSvc.Store().DisableRulesByUserPackage(ctx, userPackageID, up.Status)
-			if derr == nil && count > 0 {
-				for _, sid := range srvs {
-					_ = forwardSvc.SyncServer(ctx, sid)
-				}
-			}
-		}
-		rt.pkgHook.onRemove = func(ctx context.Context, credentialEmail string, _ []int64) {
-			up, err := rt.BillingStore.GetUserPackageByEmail(ctx, credentialEmail)
-			if err != nil {
-				return
-			}
-			srvs, count, derr := forwardSvc.Store().DisableRulesByUserPackage(ctx, up.ID, "removed")
-			if derr == nil && count > 0 {
-				for _, sid := range srvs {
-					_ = forwardSvc.SyncServer(ctx, sid)
-				}
-			}
-		}
-		rt.pkgHook.mu.Unlock()
+		})
 	}
 
 	// 3. Telegram Bot & Announcement Center (M3) — constructed before probe so GFW events can announce.
@@ -454,6 +424,7 @@ func wirePhase2Services(
 			for _, fd := range report.ForwardDeltas {
 				deltas = append(deltas, forward.ForwardDelta{
 					RuleID:        fd.RuleID,
+					Revision:      fd.Revision,
 					ChainID:       fd.ChainID,
 					HopIndex:      fd.HopIndex,
 					UserPackageID: fd.UserPackageID,
@@ -471,7 +442,10 @@ func wirePhase2Services(
 
 		// Federation inbound traffic accounting (match inbound tag prefix on serverID).
 		if len(report.InboundDeltas) > 0 {
-			recordFederationInboundDeltas(cbCtx, fedSvc, serverID, report.InboundDeltas)
+			if ferr := recordFederationInboundDeltas(cbCtx, fedSvc, serverID, report.InboundDeltas); ferr != nil {
+				logger.Warn("Phase2 联邦入站流量落库失败", "server_id", serverID, "error", ferr)
+				return ferr
+			}
 		}
 		return nil
 	})
@@ -1174,10 +1148,13 @@ func listFederationCredsForInbound(ctx context.Context, db *sql.DB, enc agenthub
 	return out, rows.Err()
 }
 
-func recordFederationInboundDeltas(ctx context.Context, fedSvc *federation.Service, serverID int64, deltas []agenthub.InboundTrafficDelta) {
+func recordFederationInboundDeltas(ctx context.Context, fedSvc *federation.Service, serverID int64, deltas []agenthub.InboundTrafficDelta) error {
 	shares, err := fedSvc.ListShares(ctx)
-	if err != nil || len(shares) == 0 {
-		return
+	if err != nil {
+		return err
+	}
+	if len(shares) == 0 {
+		return nil
 	}
 	for _, inb := range deltas {
 		if inb.UpBytes <= 0 && inb.DownBytes <= 0 {
@@ -1187,11 +1164,14 @@ func recordFederationInboundDeltas(ctx context.Context, fedSvc *federation.Servi
 		for _, sh := range shares {
 			if sh.ServerID == serverID && sh.Enabled && sh.RevokedAt == nil &&
 				sh.FixedInboundPrefix != "" && strings.HasPrefix(tag, sh.FixedInboundPrefix) {
-				_ = fedSvc.RecordShareTraffic(ctx, sh.ID, inb.UpBytes, inb.DownBytes)
+				if err := fedSvc.RecordShareTraffic(ctx, sh.ID, inb.UpBytes, inb.DownBytes); err != nil {
+					return err
+				}
 				break
 			}
 		}
 	}
+	return nil
 }
 
 // --- M4 MCP DataProvider Adapter ---

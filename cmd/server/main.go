@@ -426,11 +426,7 @@ func main() {
 	nodesHandler.
 		WithInboundStore(subseekRuntime.InboundStore).
 		WithNodeSyncer(subseekRuntime.NodeSyncer).
-		WithConfigChanged(func(ctx context.Context, serverID int64) {
-			if err := subseekRuntime.Compiler.SyncServerFullConfig(ctx, serverID); err != nil {
-				logger.Warn("Subseek 节点变更同步 Xray 配置失败", "server_id", serverID, "error", err)
-			}
-		}).
+		WithConfigChanged(subseekRuntime.NotifyServerConfigChanged).
 		WithEntryResolver(phase2Runtime.ForwardSvc.ResolveInboundEntry)
 
 	// 静默模式中间件
@@ -614,17 +610,17 @@ func waitForShutdown(srv *http.Server, cancels ...context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error("优雅关闭失败", "error", err)
+	} else {
+		logger.Info("服务器已安全关闭")
+	}
+
 	// 停止所有后台任务
 	for _, cancelFunc := range cancels {
 		if cancelFunc != nil {
 			cancelFunc()
 		}
-	}
-
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Error("优雅关闭失败", "error", err)
-	} else {
-		logger.Info("服务器已安全关闭")
 	}
 }
 

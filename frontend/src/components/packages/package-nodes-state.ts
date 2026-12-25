@@ -1,5 +1,230 @@
 import type { PackageNodeSetting } from '@/lib/subseek-types'
 
+export interface PackageNodesQueryLike {
+  isPending: boolean
+  isSuccess: boolean
+  isError: boolean
+  isFetching?: boolean
+  error: unknown
+}
+
+export interface PackageNodesQueryRefetchLike {
+  isError: boolean
+  refetch: () => unknown
+}
+
+export interface PackageNodesQueryErrorItem {
+  label: string
+  message: string
+}
+
+export interface PackageNodesDialogState {
+  sessionKey: string | null
+  hasQueryError: boolean
+  allQueriesSuccess: boolean
+  isFetching: boolean
+  canInitialize: boolean
+  isDialogReady: boolean
+  isLoading: boolean
+  canSave: boolean
+  errorItems: PackageNodesQueryErrorItem[]
+}
+
+export interface PackageFormNodesState extends PackageNodesDialogState {
+  isEditMode: boolean
+  isReady: boolean
+}
+
+export function getPackageNodesSessionKey(
+  open: boolean,
+  pkg: { id: number; bind_all_nodes?: boolean } | null
+): string | null {
+  if (!open || !pkg) return null
+  return `${pkg.id}:${pkg.bind_all_nodes ? 'all' : 'explicit'}`
+}
+
+export function getPackageFormNodesSessionKey(
+  open: boolean,
+  pkg: { id: number; bind_all_nodes?: boolean } | null
+): string | null {
+  if (!open) return null
+  if (!pkg) return 'new'
+  return getPackageNodesSessionKey(true, pkg)
+}
+
+export function formatPackageNodesQueryError(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const maybeAxios = error as {
+      response?: { data?: { error?: unknown; message?: unknown } }
+      message?: unknown
+    }
+    const respErr = maybeAxios.response?.data?.error
+    if (typeof respErr === 'string' && respErr.trim() !== '') return respErr.trim()
+    const respMsg = maybeAxios.response?.data?.message
+    if (typeof respMsg === 'string' && respMsg.trim() !== '') return respMsg.trim()
+    if (typeof maybeAxios.message === 'string' && maybeAxios.message.trim() !== '') {
+      return maybeAxios.message.trim()
+    }
+  }
+  if (typeof error === 'string' && error.trim() !== '') return error.trim()
+  return '请求失败，请稍后重试'
+}
+
+function deriveQuerySessionState(params: {
+  sessionKey: string | null
+  initializedSession: string | null
+  serversQuery: PackageNodesQueryLike
+  inboundsQuery: PackageNodesQueryLike
+  boundNodesQuery?: PackageNodesQueryLike
+  isSaving: boolean
+}): PackageNodesDialogState {
+  const errorItems: PackageNodesQueryErrorItem[] = []
+  if (params.serversQuery.isError) {
+    errorItems.push({
+      label: '服务器列表',
+      message: formatPackageNodesQueryError(params.serversQuery.error),
+    })
+  }
+  if (params.inboundsQuery.isError) {
+    errorItems.push({
+      label: '入站节点列表',
+      message: formatPackageNodesQueryError(params.inboundsQuery.error),
+    })
+  }
+  if (params.boundNodesQuery?.isError) {
+    errorItems.push({
+      label: '套餐节点绑定',
+      message: formatPackageNodesQueryError(params.boundNodesQuery.error),
+    })
+  }
+
+  const hasQueryError = errorItems.length > 0
+  const isFetching = Boolean(
+    params.serversQuery.isFetching ||
+      params.inboundsQuery.isFetching ||
+      params.boundNodesQuery?.isFetching
+  )
+  const allQueriesSuccess =
+    params.serversQuery.isSuccess &&
+    params.inboundsQuery.isSuccess &&
+    (params.boundNodesQuery ? params.boundNodesQuery.isSuccess : true) &&
+    !hasQueryError
+  const isSessionInitialized =
+    params.sessionKey !== null && params.initializedSession === params.sessionKey
+  // Wait for active refetches to settle before locking a fresh open session so stale cache never wins.
+  const canInitialize = Boolean(
+    params.sessionKey !== null && allQueriesSuccess && !isFetching && !hasQueryError
+  )
+  const isDialogReady = Boolean(
+    isSessionInitialized && allQueriesSuccess && !hasQueryError
+  )
+  const isLoading = Boolean(params.sessionKey !== null && !hasQueryError && !isDialogReady)
+  const canSave = Boolean(isDialogReady && !params.isSaving)
+
+  return {
+    sessionKey: params.sessionKey,
+    hasQueryError,
+    allQueriesSuccess,
+    isFetching,
+    canInitialize,
+    isDialogReady,
+    isLoading,
+    canSave,
+    errorItems,
+  }
+}
+
+export function derivePackageNodesDialogState(params: {
+  open: boolean
+  pkg: { id: number; bind_all_nodes?: boolean } | null
+  initializedSession: string | null
+  serversQuery: PackageNodesQueryLike
+  inboundsQuery: PackageNodesQueryLike
+  boundNodesQuery: PackageNodesQueryLike
+  isSaving: boolean
+}): PackageNodesDialogState {
+  return deriveQuerySessionState({
+    sessionKey: getPackageNodesSessionKey(params.open, params.pkg),
+    initializedSession: params.initializedSession,
+    serversQuery: params.serversQuery,
+    inboundsQuery: params.inboundsQuery,
+    boundNodesQuery: params.boundNodesQuery,
+    isSaving: params.isSaving,
+  })
+}
+
+export function derivePackageFormNodesState(params: {
+  open: boolean
+  pkg: { id: number; bind_all_nodes?: boolean } | null
+  initializedSession: string | null
+  serversQuery: PackageNodesQueryLike
+  inboundsQuery: PackageNodesQueryLike
+  boundNodesQuery?: PackageNodesQueryLike
+  isSaving: boolean
+}): PackageFormNodesState {
+  const isEditMode = Boolean(params.pkg)
+  const base = deriveQuerySessionState({
+    sessionKey: getPackageFormNodesSessionKey(params.open, params.pkg),
+    initializedSession: params.initializedSession,
+    serversQuery: params.serversQuery,
+    inboundsQuery: params.inboundsQuery,
+    boundNodesQuery: isEditMode ? params.boundNodesQuery : undefined,
+    isSaving: params.isSaving,
+  })
+  return {
+    ...base,
+    isEditMode,
+    isReady: base.isDialogReady,
+  }
+}
+
+export function assertPackageNodesCanSave(params: {
+  pkg: { id: number } | null
+  isDialogReady: boolean
+  hasQueryError: boolean
+}): void {
+  if (!params.pkg || !params.isDialogReady || params.hasQueryError) {
+    throw new Error('套餐节点配置尚未就绪或加载失败，已禁止保存以防覆盖原有绑定')
+  }
+}
+
+export function assertPackageFormNodesCanSave(params: {
+  isEdit: boolean
+  pkg: { id: number } | null
+  isReady: boolean
+  hasQueryError: boolean
+}): void {
+  if (params.isEdit) {
+    assertPackageNodesCanSave({
+      pkg: params.pkg,
+      isDialogReady: params.isReady,
+      hasQueryError: params.hasQueryError,
+    })
+    return
+  }
+  if (!params.isReady || params.hasQueryError) {
+    throw new Error('入站节点配置尚未就绪或加载失败，已禁止保存')
+  }
+}
+
+export async function refetchFailedPackageNodeQueries(queries: {
+  serversQuery: PackageNodesQueryRefetchLike
+  inboundsQuery: PackageNodesQueryRefetchLike
+  boundNodesQuery?: PackageNodesQueryRefetchLike
+}): Promise<void> {
+  const tasks: Promise<unknown>[] = []
+  if (queries.serversQuery.isError) {
+    tasks.push(Promise.resolve(queries.serversQuery.refetch()))
+  }
+  if (queries.inboundsQuery.isError) {
+    tasks.push(Promise.resolve(queries.inboundsQuery.refetch()))
+  }
+  if (queries.boundNodesQuery?.isError) {
+    tasks.push(Promise.resolve(queries.boundNodesQuery.refetch()))
+  }
+  await Promise.all(tasks)
+}
+
 export interface ServerSummaryLike {
   id: number
   name: string

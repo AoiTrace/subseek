@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AoiTrace/subseek/internal/storage"
@@ -15,12 +16,54 @@ const sqliteTimeLayout = "2006-01-02 15:04:05"
 
 // SQLStore is a 100% parameterized *sql.DB adapter implementing RateLimitStore.
 type SQLStore struct {
-	db *sql.DB
+	db       *sql.DB
+	schemaMu sync.Mutex
+	schemaOK bool
 }
 
 // NewSQLStore wraps an existing SQLite *sql.DB connection.
 func NewSQLStore(db *sql.DB) *SQLStore {
 	return &SQLStore{db: db}
+}
+
+func (s *SQLStore) ensureVersionSchema(ctx context.Context) error {
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.schemaOK {
+		return nil
+	}
+	inTx := storage.TxFromContext(ctx) != nil
+	if _, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS ratelimit_version_seq (
+			server_id INTEGER PRIMARY KEY,
+			version   INTEGER NOT NULL DEFAULT 0
+		)`); err != nil {
+		return fmt.Errorf("ratelimit: ensure ratelimit_version_seq: %w", err)
+	}
+	if !inTx {
+		s.schemaOK = true
+	}
+	return nil
+}
+
+// NextVersion atomically allocates a strictly monotonically increasing rate limit version
+// persisted in SQLite for serverID (or 0 for global scope).
+func (s *SQLStore) NextVersion(ctx context.Context, serverID int64) (int64, error) {
+	if err := s.ensureVersionSchema(ctx); err != nil {
+		return 0, err
+	}
+	q := storage.DBTXFromContext(ctx, s.db)
+	if _, err := q.ExecContext(ctx, `
+		INSERT INTO ratelimit_version_seq (server_id, version)
+		VALUES (?, 1)
+		ON CONFLICT(server_id) DO UPDATE SET version = version + 1`, serverID); err != nil {
+		return 0, err
+	}
+	var ver int64
+	if err := q.QueryRowContext(ctx, `SELECT version FROM ratelimit_version_seq WHERE server_id = ?`, serverID).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
 }
 
 func boolToInt(b bool) int {
@@ -109,7 +152,7 @@ func scanRule(row interface{ Scan(dest ...any) error }) (Rule, error) {
 
 func (s *SQLStore) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 	now := formatTime(time.Now().UTC())
-	res, err := s.db.ExecContext(ctx, `
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		INSERT INTO ratelimit_rules (
 			scope, scope_id, mode, threshold_mbps, sustain_seconds,
 			window_seconds, burst_count, limit_mbps, duration_seconds, cooldown_seconds,
@@ -131,7 +174,7 @@ func (s *SQLStore) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 
 func (s *SQLStore) UpdateRule(ctx context.Context, r Rule) (Rule, error) {
 	now := formatTime(time.Now().UTC())
-	res, err := s.db.ExecContext(ctx, `
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
 		UPDATE ratelimit_rules SET
 			scope = ?, scope_id = ?, mode = ?, threshold_mbps = ?, sustain_seconds = ?,
 			window_seconds = ?, burst_count = ?, limit_mbps = ?, duration_seconds = ?,
@@ -152,7 +195,7 @@ func (s *SQLStore) UpdateRule(ctx context.Context, r Rule) (Rule, error) {
 }
 
 func (s *SQLStore) DeleteRule(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM ratelimit_rules WHERE id = ?`, id)
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `DELETE FROM ratelimit_rules WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -164,7 +207,7 @@ func (s *SQLStore) DeleteRule(ctx context.Context, id int64) error {
 }
 
 func (s *SQLStore) GetRule(ctx context.Context, id int64) (Rule, error) {
-	return scanRule(s.db.QueryRowContext(ctx, `SELECT `+ruleColumns+` FROM ratelimit_rules WHERE id = ?`, id))
+	return scanRule(storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `SELECT `+ruleColumns+` FROM ratelimit_rules WHERE id = ?`, id))
 }
 
 func (s *SQLStore) ListRules(ctx context.Context, scope string, scopeID *int64) ([]Rule, error) {
@@ -247,7 +290,8 @@ func (s *SQLStore) ListAudits(ctx context.Context, filter AuditFilter) ([]Audit,
 		where = " WHERE " + strings.Join(clauses, " AND ")
 	}
 	var total int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM speed_limit_audits`+where, args...).Scan(&total); err != nil {
+	q := storage.DBTXFromContext(ctx, s.db)
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM speed_limit_audits`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -264,7 +308,7 @@ func (s *SQLStore) ListAudits(ctx context.Context, filter AuditFilter) ([]Audit,
 		action, detail, triggered_at, expires_at
 		FROM speed_limit_audits` + where + ` ORDER BY id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -413,7 +457,7 @@ func (s *SQLStore) ListServerUserLimitContexts(ctx context.Context, serverID int
 		  AND (pns.id IS NULL OR pns.enabled = 1)%s
 		ORDER BY up.id ASC, xi.id ASC`, wherePkgEnabled, whereBind, whereExp)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -491,8 +535,151 @@ func (s *SQLStore) GetUserLimitContextByEmail(ctx context.Context, email string)
 	return s.scanUserLimitContext(ctx, "up.credential_email = ?", strings.TrimSpace(email))
 }
 
+func (s *SQLStore) queryServerNodeLimitsBatch(ctx context.Context, packageIDs []int64) (map[int64][]ServerNodeLimit, error) {
+	out := make(map[int64][]ServerNodeLimit, len(packageIDs))
+	if len(packageIDs) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(packageIDs))
+	args := make([]any, len(packageIDs))
+	for i, pid := range packageIDs {
+		ph[i] = "?"
+		args[i] = pid
+	}
+	inClause := strings.Join(ph, ",")
+	pkgCols := s.tableColumns(ctx, "packages")
+	q := storage.DBTXFromContext(ctx, s.db)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if pkgCols["bind_all_nodes"] && pkgCols["enabled"] {
+		rows, err = q.QueryContext(ctx, `
+			SELECT p.id, xi.server_id, COALESCE(pns.speed_override_mbps, -1)
+			FROM packages p
+			JOIN xray_inbounds xi ON xi.enabled = 1
+			LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+			WHERE p.id IN (`+inClause+`) AND p.enabled = 1
+			  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+			  AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY p.id ASC, xi.server_id ASC, xi.id ASC`, args...)
+	} else if pkgCols["bind_all_nodes"] {
+		rows, err = q.QueryContext(ctx, `
+			SELECT p.id, xi.server_id, COALESCE(pns.speed_override_mbps, -1)
+			FROM packages p
+			JOIN xray_inbounds xi ON xi.enabled = 1
+			LEFT JOIN package_node_settings pns ON pns.package_id = p.id AND pns.inbound_id = xi.id
+			WHERE p.id IN (`+inClause+`)
+			  AND (p.bind_all_nodes = 1 OR pns.id IS NOT NULL)
+			  AND (pns.id IS NULL OR pns.enabled = 1)
+			ORDER BY p.id ASC, xi.server_id ASC, xi.id ASC`, args...)
+	} else {
+		rows, err = q.QueryContext(ctx, `
+			SELECT pns.package_id, xi.server_id, pns.speed_override_mbps
+			FROM package_node_settings pns
+			JOIN xray_inbounds xi ON xi.id = pns.inbound_id
+			WHERE pns.package_id IN (`+inClause+`) AND pns.enabled = 1 AND xi.enabled = 1
+			ORDER BY pns.package_id ASC, xi.server_id ASC, xi.id ASC`, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			pkgID int64
+			l     ServerNodeLimit
+		)
+		if err := rows.Scan(&pkgID, &l.ServerID, &l.SpeedOverrideMbps); err != nil {
+			return nil, err
+		}
+		out[pkgID] = append(out[pkgID], l)
+	}
+	return out, rows.Err()
+}
+
+// GetUserLimitContextsByEmails batch-loads user package limit contexts and bound server node limits
+// for all requested credential emails in 2 queries to eliminate N+1 reads in EvaluateSpeedReport (O3-01).
+func (s *SQLStore) GetUserLimitContextsByEmails(ctx context.Context, emails []string) (map[string]ServerUserLimitContext, error) {
+	out := make(map[string]ServerUserLimitContext, len(emails))
+	seen := make(map[string]struct{}, len(emails))
+	clean := make([]string, 0, len(emails))
+	for _, e := range emails {
+		trimmed := strings.TrimSpace(e)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			clean = append(clean, trimmed)
+		}
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(clean))
+	args := make([]any, len(clean))
+	for i, e := range clean {
+		ph[i] = "?"
+		args[i] = e
+	}
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `
+		SELECT
+			up.id, up.package_id, up.username, up.credential_email, up.status,
+			up.speed_override_mbps, up.device_override, up.online_ip_override,
+			p.id, p.speed_limit_mbps, p.device_limit, p.online_ip_limit, p.ip_exceed_action
+		FROM user_packages up
+		JOIN packages p ON p.id = up.package_id
+		WHERE up.credential_email IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	pkgSeen := make(map[int64]struct{})
+	pkgIDs := make([]int64, 0)
+	type entry struct {
+		u UserLimitOverride
+		p PackageLimitDefaults
+	}
+	entries := make([]entry, 0, len(clean))
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(
+			&e.u.UserPackageID, &e.u.PackageID, &e.u.Username, &e.u.CredentialEmail, &e.u.Status,
+			&e.u.SpeedOverrideMbps, &e.u.DeviceOverride, &e.u.OnlineIPOverride,
+			&e.p.PackageID, &e.p.SpeedLimitMbps, &e.p.DeviceLimit, &e.p.OnlineIPLimit, &e.p.IPExceedAction,
+		); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		entries = append(entries, e)
+		if _, ok := pkgSeen[e.p.PackageID]; !ok {
+			pkgSeen[e.p.PackageID] = struct{}{}
+			pkgIDs = append(pkgIDs, e.p.PackageID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	nodesByPkg, err := s.queryServerNodeLimitsBatch(ctx, pkgIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		nodes := append([]ServerNodeLimit(nil), nodesByPkg[e.p.PackageID]...)
+		out[e.u.CredentialEmail] = ServerUserLimitContext{
+			User:  e.u,
+			Pkg:   e.p,
+			Nodes: nodes,
+		}
+	}
+	return out, nil
+}
+
 func (s *SQLStore) ListActiveUserPackagesByPackage(ctx context.Context, packageID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `
 		SELECT id FROM user_packages
 		WHERE package_id = ? AND status IN ('active', 'degraded')
 		ORDER BY id ASC`, packageID)
