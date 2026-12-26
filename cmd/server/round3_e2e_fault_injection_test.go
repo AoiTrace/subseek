@@ -391,13 +391,40 @@ func TestRound3_E2E_T04_C306_TombstoneOpIDFullHashAndRenewal(t *testing.T) {
 		t.Fatalf("C3-06 failed: matching (opID, version) did not settle dispatched tombstone (rem=%+v)", remOff)
 	}
 
-	// 9. R3-02: ratelimit dirty marker for online srv is flushed and cleared by outbox reconciliation,
+	// 9. R3-02 + R4-03: ratelimit dirty marker for online srv is flushed and cleared after ratelimit.ack,
 	// while offline srvOff retains its durable ratelimit dirty marker until it reconnects (Round 9 P3a).
+	go func() {
+		for {
+			select {
+			case env := <-agent.received:
+				if env.Type == agenthub.MsgRateLimitPush {
+					var rl agenthub.RateLimitPushPayload
+					if json.Unmarshal(env.Payload, &rl) == nil {
+						ackRaw, _ := json.Marshal(agenthub.RateLimitAckPayload{
+							OK:      true,
+							Version: rl.Version,
+							Applied: len(rl.Users),
+						})
+						_ = agent.writeJSON(agenthub.Envelope{
+							ID:        "rl-ack-" + env.ID,
+							Type:      agenthub.MsgRateLimitAck,
+							Timestamp: time.Now().UTC().Unix(),
+							ServerID:  srv.ID,
+							ReplyTo:   env.ID,
+							Payload:   ackRaw,
+						})
+					}
+				}
+			case <-agent.closed:
+				return
+			}
+		}
+	}()
 	if err := rt.ServerStore.MarkServerDirty(ctx, srv.ID, "ratelimit", "injected_push_failure"); err != nil {
 		t.Fatal(err)
 	}
 	rt.triggerOutboxFlush(srv.ID)
-	waitForCondition(t, 3*time.Second, "online srv ratelimit dirty outbox cleared after flush", func() bool {
+	waitForCondition(t, 3*time.Second, "online srv ratelimit dirty outbox cleared after flush and ack", func() bool {
 		dirty, derr := rt.ServerStore.ListDirtyServers(ctx, "ratelimit")
 		if derr != nil {
 			return false

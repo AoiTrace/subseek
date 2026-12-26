@@ -44,11 +44,13 @@ const (
 	MsgStatsReport          = "stats.report"
 	MsgStatsReportAck       = "stats.report_ack"
 	MsgXrayModeSwitch       = "xray.mode.switch"
+	MsgXrayModeSwitchResult = "xray.mode.switch_result"
 	MsgXrayConfigSync       = "xray.config.sync"
 	MsgXrayConfigSyncResult = "xray.config.sync_result"
 	MsgXrayInboundsScan     = "xray.inbounds.scan"
 	MsgXrayInboundsScanResp = "xray.inbounds.scan_result"
 	MsgRateLimitPush        = "ratelimit.push"
+	MsgRateLimitAck         = "ratelimit.ack"
 	MsgOpsExec              = "ops.exec"
 	MsgOpsStream            = "ops.stream"
 	MsgRealityProbe         = "reality.probe"
@@ -305,6 +307,19 @@ type ModeSwitchPayload struct {
 	GeodataURLs   map[string]string `json:"geodata_urls,omitempty"`
 }
 
+// ModeSwitchResultPayload reports the outcome of xray.mode.switch from an agent.
+// Field tags match subseek-agent/internal/protocol.XrayModeSwitchResultPayload,
+// with RolledBack included for explicit rollback signaling.
+type ModeSwitchResultPayload struct {
+	OK           bool   `json:"ok"`
+	ActiveMode   string `json:"active_mode"`
+	MergedFiles  int    `json:"merged_files,omitempty"`
+	GeoDataReady bool   `json:"geodata_ready"`
+	NeedFullSync bool   `json:"need_full_sync,omitempty"`
+	RolledBack   bool   `json:"rolled_back,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
 // InboundUserDelta represents a single user entry in delta config sync.
 type InboundUserDelta struct {
 	InboundTag string          `json:"inbound_tag"`
@@ -399,6 +414,14 @@ type RateLimitPushPayload struct {
 	ReplaceAll   bool            `json:"replace_all,omitempty"`
 	Users        []UserRateLimit `json:"users"`
 	RemoveEmails []string        `json:"remove_emails,omitempty"`
+}
+
+// RateLimitAckPayload confirms rate limit policy application by an agent.
+type RateLimitAckPayload struct {
+	OK      bool   `json:"ok"`
+	Version int64  `json:"version,omitempty"`
+	Applied int    `json:"applied"`
+	Error   string `json:"error,omitempty"`
 }
 
 // OpsExecPayload commands a whitelisted operational task.

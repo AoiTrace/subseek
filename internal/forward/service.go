@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/AoiTrace/subseek/internal/agenthub"
+	"github.com/AoiTrace/subseek/internal/logger"
 	"github.com/AoiTrace/subseek/internal/storage"
 	"github.com/google/uuid"
 )
@@ -64,9 +65,11 @@ type Service struct {
 	statusMu          sync.RWMutex
 	activeEngines     map[int64]string                    // serverID -> nftables|iptables|relay
 	lastForwardStatus map[int64]AgentForwardStatusPayload // serverID -> latest forward.status payload
-	hadTunnels        map[int64]bool                      // serverID -> whether last tunnel.sync pushed >= 1 active tunnel
-	hydratedDirtyAt   map[int64]string                    // serverID -> dirty_forward_servers.updated_at served to HTTP/Pull
+	dispatchedFwd     map[int64]map[int64]int64           // serverID -> fwdVersion -> target forward_dirty_seq
+	dispatchedTun     map[int64]map[int64]int64           // serverID -> tunVersion -> target tunnel_dirty_seq
 }
+
+const maxInFlightVersionsPerServer = 64
 
 // NewService constructs a forward orchestration Service with zero background goroutines.
 func NewService(deps Deps) (*Service, error) {
@@ -126,10 +129,14 @@ func NewService(deps Deps) (*Service, error) {
 		bgCancel:          bgCancel,
 		activeEngines:     make(map[int64]string),
 		lastForwardStatus: make(map[int64]AgentForwardStatusPayload),
-		hadTunnels:        make(map[int64]bool),
-		hydratedDirtyAt:   make(map[int64]string),
+		dispatchedFwd:     make(map[int64]map[int64]int64),
+		dispatchedTun:     make(map[int64]map[int64]int64),
 	}
-	s.versionCounter.Store(nowFn().UnixMilli())
+	seedVer := nowFn().UnixMilli()
+	if maxDBVer, err := store.maxDispatchedVersion(context.Background()); err == nil && maxDBVer > seedVer {
+		seedVer = maxDBVer
+	}
+	s.versionCounter.Store(seedVer)
 	return s, nil
 }
 
@@ -178,23 +185,121 @@ func (s *Service) recordForwardStatus(serverID int64, status AgentForwardStatusP
 	s.statusMu.Unlock()
 }
 
-// HandleForwardStatus records the active forwarding engine and per-rule runtime status
-// (including degraded rollback failures) reported by an agent via forward.status or forward.sync_result.
-// When status.OK confirms a previously hydrated HTTP/Pull snapshot, it clears dirty_forward_servers via CAS.
-func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
-	s.recordForwardStatus(serverID, status)
-	if serverID <= 0 || !status.OK || s.store == nil {
+func putBoundedVersionMap(m map[int64]map[int64]int64, serverID, version, targetSeq int64) {
+	inner := m[serverID]
+	if inner == nil {
+		inner = make(map[int64]int64)
+		m[serverID] = inner
+	}
+	inner[version] = targetSeq
+	for len(inner) > maxInFlightVersionsPerServer {
+		var oldest int64
+		first := true
+		for v := range inner {
+			if first || v < oldest {
+				oldest = v
+				first = false
+			}
+		}
+		delete(inner, oldest)
+	}
+}
+
+func pruneVersionMapLE(m map[int64]map[int64]int64, serverID, version int64) {
+	inner := m[serverID]
+	if len(inner) == 0 {
 		return
 	}
+	for v := range inner {
+		if v <= version {
+			delete(inner, v)
+		}
+	}
+	if len(inner) == 0 {
+		delete(m, serverID)
+	}
+}
+
+func (s *Service) recordForwardDispatch(ctx context.Context, serverID, version, targetSeq int64) error {
 	s.statusMu.Lock()
-	snapAt, ok := s.hydratedDirtyAt[serverID]
-	if ok {
-		delete(s.hydratedDirtyAt, serverID)
-	}
+	putBoundedVersionMap(s.dispatchedFwd, serverID, version, targetSeq)
 	s.statusMu.Unlock()
-	if ok && snapAt != "" {
-		_ = s.store.clearDirtyServerIfUnchanged(context.Background(), serverID, snapAt)
+	return s.store.recordDispatchedForward(ctx, serverID, version, targetSeq)
+}
+
+func (s *Service) recordTunnelDispatch(ctx context.Context, serverID, version, targetSeq int64) error {
+	s.statusMu.Lock()
+	putBoundedVersionMap(s.dispatchedTun, serverID, version, targetSeq)
+	s.statusMu.Unlock()
+	return s.store.recordDispatchedTunnel(ctx, serverID, version, targetSeq)
+}
+
+func (s *Service) lookupForwardDispatchSeq(ctx context.Context, serverID, version int64) (int64, bool) {
+	s.statusMu.RLock()
+	seq, ok := s.dispatchedFwd[serverID][version]
+	s.statusMu.RUnlock()
+	if ok {
+		return seq, true
 	}
+	entry, found, err := s.store.getDirtyServerEntry(ctx, serverID)
+	if err == nil && found && entry.DispatchedFwdVersion == version && entry.DispatchedFwdSeq > 0 {
+		return entry.DispatchedFwdSeq, true
+	}
+	return 0, false
+}
+
+func (s *Service) lookupTunnelDispatchSeq(ctx context.Context, serverID, version int64) (int64, bool) {
+	s.statusMu.RLock()
+	seq, ok := s.dispatchedTun[serverID][version]
+	s.statusMu.RUnlock()
+	if ok {
+		return seq, true
+	}
+	entry, found, err := s.store.getDirtyServerEntry(ctx, serverID)
+	if err == nil && found && entry.DispatchedTunVersion == version {
+		return entry.DispatchedTunSeq, true
+	}
+	return 0, false
+}
+
+func (s *Service) pruneForwardDispatch(serverID, version int64) {
+	s.statusMu.Lock()
+	pruneVersionMapLE(s.dispatchedFwd, serverID, version)
+	s.statusMu.Unlock()
+}
+
+func (s *Service) pruneTunnelDispatch(serverID, version int64) {
+	s.statusMu.Lock()
+	pruneVersionMapLE(s.dispatchedTun, serverID, version)
+	s.statusMu.Unlock()
+}
+
+func (s *Service) clearDispatchBindings(serverID int64) {
+	s.statusMu.Lock()
+	delete(s.dispatchedFwd, serverID)
+	delete(s.dispatchedTun, serverID)
+	s.statusMu.Unlock()
+}
+
+// HandleForwardStatus records the active forwarding engine and per-rule runtime status
+// (including degraded rollback failures) reported by an agent via forward.status or forward.sync_result.
+// When status.OK carries a Version matching a dispatched forward.sync, it clears only
+// forward_dirty_seq <= targetFwdSeq via SQLite CAS and never clears tunnel dirty state.
+func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusPayload) {
+	s.recordForwardStatus(serverID, status)
+	if serverID <= 0 || !status.OK || status.Version <= 0 || s.store == nil {
+		return
+	}
+	ctx := context.Background()
+	targetSeq, ok := s.lookupForwardDispatchSeq(ctx, serverID, status.Version)
+	if !ok || targetSeq <= 0 {
+		return
+	}
+	if err := s.store.clearDirtyForwardIfSeqLE(ctx, serverID, targetSeq); err != nil {
+		logger.Warn("Forward dirty ACK CAS failed", "server_id", serverID, "version", status.Version, "error", err)
+		return
+	}
+	s.pruneForwardDispatch(serverID, status.Version)
 }
 
 // GetServerForwardStatus returns the latest forward.status snapshot reported by serverID.
@@ -248,6 +353,26 @@ func (s *Service) HandleTunnelSyncResult(ctx context.Context, serverID int64, re
 				_ = s.store.UpdateTunnelStatus(ctx, t.ID, status, errMsg)
 			}
 		}
+	}
+	if serverID <= 0 || !res.OK || len(res.DegradedServers) > 0 || len(res.DegradedClients) > 0 || s.store == nil {
+		return
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	if res.Version > 0 {
+		targetSeq, ok := s.lookupTunnelDispatchSeq(baseCtx, serverID, res.Version)
+		if !ok {
+			return
+		}
+		if err := s.store.clearDirtyTunnelIfSeqLE(baseCtx, serverID, targetSeq); err != nil {
+			logger.Warn("Tunnel dirty ACK CAS failed", "server_id", serverID, "version", res.Version, "error", err)
+			return
+		}
+		s.pruneTunnelDispatch(serverID, res.Version)
+		return
+	}
+	// Legacy unversioned response: clear only when no newer tunnel mutation raced past dispatch.
+	if err := s.store.clearDirtyTunnelIfUnchangedSeq(baseCtx, serverID); err != nil {
+		logger.Warn("Tunnel legacy dirty ACK CAS failed", "server_id", serverID, "error", err)
 	}
 }
 
@@ -652,26 +777,9 @@ func (s *Service) BuildServerTunnelPayload(ctx context.Context, serverID int64) 
 	return payload, nil
 }
 
-// SyncServer pushes forward.sync and tunnel.sync (including empty teardown snapshots when
-// previously active tunnels on serverID were removed or disabled).
+// SyncServer pushes forward.sync and tunnel.sync for serverID.
 func (s *Service) SyncServer(ctx context.Context, serverID int64) error {
 	return s.syncServer(ctx, serverID, false)
-}
-
-func (s *Service) getHadTunnels(serverID int64) bool {
-	s.statusMu.RLock()
-	defer s.statusMu.RUnlock()
-	return s.hadTunnels[serverID]
-}
-
-func (s *Service) setHadTunnels(serverID int64, active bool) {
-	s.statusMu.Lock()
-	if active {
-		s.hadTunnels[serverID] = true
-	} else {
-		delete(s.hadTunnels, serverID)
-	}
-	s.statusMu.Unlock()
 }
 
 func (s *Service) syncServer(ctx context.Context, serverID int64, forceTunnelSync bool) error {
@@ -686,38 +794,67 @@ func (s *Service) syncServerWithResult(ctx context.Context, serverID int64, forc
 	if serverID <= 0 {
 		return nil, nil
 	}
-	fwdPayload, err := s.BuildServerForwardPayload(ctx, serverID)
-	if err != nil {
-		return nil, err
+	hasAnyTunnel, _ := s.store.HasAnyTunnelOnServer(ctx, serverID)
+	needTunnel := forceTunnelSync || hasAnyTunnel
+	return s.dispatchServerSync(ctx, serverID, true, needTunnel, nil)
+}
+
+func (s *Service) dispatchServerSync(
+	ctx context.Context,
+	serverID int64,
+	needForward bool,
+	needTunnel bool,
+	dirty *DirtyServerEntry,
+) (*AgentForwardStatusPayload, error) {
+	if s.dispatcher == nil {
+		return nil, ErrDispatcherUnset
+	}
+	if serverID <= 0 {
+		return nil, nil
 	}
 	var fwdStatus *AgentForwardStatusPayload
-	rawResp, reqErr := s.dispatcher.RequestCommand(ctx, serverID, MsgForwardSync, fwdPayload, 8*time.Second)
-	if reqErr != nil {
-		return nil, reqErr
-	}
-	if len(rawResp) > 0 {
-		var st AgentForwardStatusPayload
-		if json.Unmarshal(rawResp, &st) == nil {
-			s.recordForwardStatus(serverID, st)
-			fwdStatus = &st
+	if needForward {
+		fwdPayload, err := s.BuildServerForwardPayload(ctx, serverID)
+		if err != nil {
+			return nil, err
+		}
+		trackFwd := dirty != nil && dirty.ForwardDirtySeq > 0
+		if trackFwd {
+			if err := s.recordForwardDispatch(ctx, serverID, fwdPayload.Version, dirty.ForwardDirtySeq); err != nil {
+				return nil, err
+			}
+		}
+		rawResp, reqErr := s.dispatcher.RequestCommand(ctx, serverID, MsgForwardSync, fwdPayload, 8*time.Second)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		if len(rawResp) > 0 {
+			var st AgentForwardStatusPayload
+			if json.Unmarshal(rawResp, &st) == nil {
+				s.recordForwardStatus(serverID, st)
+				fwdStatus = &st
+				if st.OK && trackFwd && (st.Version == 0 || st.Version == fwdPayload.Version) {
+					if err := s.store.clearDirtyForwardIfSeqLE(ctx, serverID, dirty.ForwardDirtySeq); err != nil {
+						return fwdStatus, err
+					}
+					s.pruneForwardDispatch(serverID, fwdPayload.Version)
+				}
+			}
 		}
 	}
-	tunPayload, err := s.BuildServerTunnelPayload(ctx, serverID)
-	if err != nil {
-		return fwdStatus, err
-	}
-	hasActive := len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0
-	shouldSyncTunnel := hasActive || forceTunnelSync || s.getHadTunnels(serverID)
-	if !shouldSyncTunnel {
-		if hasAny, herr := s.store.HasAnyTunnelOnServer(ctx, serverID); herr == nil && hasAny {
-			shouldSyncTunnel = true
+	if needTunnel {
+		tunPayload, err := s.BuildServerTunnelPayload(ctx, serverID)
+		if err != nil {
+			return fwdStatus, err
 		}
-	}
-	if shouldSyncTunnel {
+		if dirty != nil && (dirty.TunnelDirtySeq > 0 || dirty.NeedsTunnelSync) {
+			if err := s.recordTunnelDispatch(ctx, serverID, tunPayload.Version, dirty.TunnelDirtySeq); err != nil {
+				return fwdStatus, err
+			}
+		}
 		if _, err := s.dispatcher.DispatchCommand(ctx, serverID, MsgTunnelSync, tunPayload); err != nil {
 			return fwdStatus, err
 		}
-		s.setHadTunnels(serverID, hasActive)
 	}
 	return fwdStatus, nil
 }
@@ -733,14 +870,29 @@ func (s *Service) syncServersAndRecordStatus(
 	var statusErrMsg string
 	anyDegraded := false
 	anyFailed := false
-	dirtyBefore := make(map[int64]string)
-	if entries, derr := s.store.listDirtyServerEntries(storage.WithoutTx(ctx)); derr == nil {
+	baseCtx := storage.WithoutTx(ctx)
+	dirtyByID := make(map[int64]DirtyServerEntry)
+	if entries, derr := s.store.listDirtyServerEntries(baseCtx); derr == nil {
 		for _, e := range entries {
-			dirtyBefore[e.ServerID] = e.UpdatedAt
+			dirtyByID[e.ServerID] = e
 		}
 	}
 	for _, sid := range serverIDs {
-		st, err := s.syncServerWithResult(ctx, sid, tunnelServerSet[sid])
+		var dirtyPtr *DirtyServerEntry
+		needTunnel := tunnelServerSet[sid]
+		if e, ok := dirtyByID[sid]; ok {
+			cp := e
+			dirtyPtr = &cp
+			if e.TunnelDirtySeq > 0 || e.NeedsTunnelSync {
+				needTunnel = true
+			}
+		}
+		if !needTunnel {
+			if hasAny, herr := s.store.HasAnyTunnelOnServer(baseCtx, sid); herr == nil && hasAny {
+				needTunnel = true
+			}
+		}
+		st, err := s.dispatchServerSync(baseCtx, sid, true, needTunnel, dirtyPtr)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -748,11 +900,6 @@ func (s *Service) syncServersAndRecordStatus(
 			continue
 		}
 		if st != nil {
-			if st.OK {
-				if snapAt := dirtyBefore[sid]; snapAt != "" {
-					_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), sid, snapAt)
-				}
-			}
 			hasDegradedRule := false
 			for _, rs := range st.Rules {
 				if strings.EqualFold(strings.TrimSpace(rs.State), StatusDegraded) {
@@ -1198,10 +1345,85 @@ func isTerminalDirtySyncErr(err error) bool {
 		errors.Is(err, ErrNotFound)
 }
 
+// ListDirtyServerIDs returns sorted server IDs that have pending entries in dirty_forward_servers.
+func (s *Service) ListDirtyServerIDs(ctx context.Context) ([]int64, error) {
+	if s == nil {
+		return nil, nil
+	}
+	entries, err := s.store.listDirtyServerEntries(storage.WithoutTx(ctx))
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(entries))
+	for _, e := range entries {
+		if e.ServerID > 0 {
+			ids = append(ids, e.ServerID)
+		}
+	}
+	return ids, nil
+}
+
+// FlushDirtyServer retries forward.sync / tunnel.sync for a single server persisted in dirty_forward_servers,
+// allowing callers to flush distinct servers concurrently without cross-server head-of-line blocking.
+func (s *Service) FlushDirtyServer(ctx context.Context, serverID int64) error {
+	if s == nil || serverID <= 0 {
+		return nil
+	}
+	if s.dispatcher == nil {
+		return ErrDispatcherUnset
+	}
+	baseCtx := storage.WithoutTx(ctx)
+	entry, ok, err := s.store.getDirtyServerEntry(baseCtx, serverID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	return s.flushOneDirtyEntry(baseCtx, entry, nil)
+}
+
+func (s *Service) flushOneDirtyEntry(baseCtx context.Context, e DirtyServerEntry, forceTunnel map[int64]bool) error {
+	if e.ServerID <= 0 {
+		_ = s.store.clearDirtyServerIfUnchanged(baseCtx, e.ServerID, e.UpdatedAt)
+		return nil
+	}
+	needFwd := e.ForwardDirtySeq > 0
+	needTun := e.TunnelDirtySeq > 0 || e.NeedsTunnelSync || forceTunnel[e.ServerID]
+	cp := e
+	if _, serr := s.dispatchServerSync(baseCtx, e.ServerID, needFwd, needTun, &cp); serr != nil {
+		if isTerminalDirtySyncErr(serr) {
+			s.clearDispatchBindings(e.ServerID)
+			_ = s.store.clearDirtyServerIfUnchanged(baseCtx, e.ServerID, e.UpdatedAt)
+			return nil
+		}
+		return fmt.Errorf("server %d: %w", e.ServerID, serr)
+	}
+	return nil
+}
+
 // FlushDirtyServers retries forward.sync / tunnel.sync for all servers persisted in dirty_forward_servers.
-// A dirty marker is cleared only after a live {ok:true} ACK (or terminal server/role error)
-// and only if the row was not concurrently updated.
+// Each capability is cleared independently only after a matching {ok:true} ACK (or terminal server/role error).
 func (s *Service) FlushDirtyServers(ctx context.Context) error {
+	return s.flushDirtyEntries(ctx, nil, nil)
+}
+
+// flushDirtyServerIDs flushes dirty markers only for targetIDs, clearing each capability independently
+// only after a matching {ok:true} ACK (or terminal error) so offline/queued pushes remain persisted.
+func (s *Service) flushDirtyServerIDs(ctx context.Context, targetIDs []int64, forceTunnel map[int64]bool) error {
+	if s == nil || len(targetIDs) == 0 {
+		return nil
+	}
+	want := make(map[int64]struct{}, len(targetIDs))
+	for _, sid := range targetIDs {
+		if sid > 0 {
+			want[sid] = struct{}{}
+		}
+	}
+	return s.flushDirtyEntries(ctx, want, forceTunnel)
+}
+
+func (s *Service) flushDirtyEntries(ctx context.Context, want map[int64]struct{}, forceTunnel map[int64]bool) error {
 	if s == nil {
 		return nil
 	}
@@ -1211,71 +1433,20 @@ func (s *Service) FlushDirtyServers(ctx context.Context) error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
-	entries, err := s.store.listDirtyServerEntries(storage.WithoutTx(ctx))
+	baseCtx := storage.WithoutTx(ctx)
+	entries, err := s.store.listDirtyServerEntries(baseCtx)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.ServerID <= 0 {
-			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
-			continue
-		}
-		st, serr := s.syncServerWithResult(storage.WithoutTx(ctx), e.ServerID, false)
-		if serr != nil {
-			if isTerminalDirtySyncErr(serr) {
-				_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+		if want != nil {
+			if _, ok := want[e.ServerID]; !ok {
 				continue
 			}
-			errs = append(errs, fmt.Errorf("server %d: %w", e.ServerID, serr))
-			continue
 		}
-		if st != nil && st.OK {
-			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// flushDirtyServerIDs flushes dirty markers only for targetIDs, clearing each marker via
-// timestamp CAS only after a live {ok:true} ACK (or terminal error) so offline/queued pushes
-// remain persisted in dirty_forward_servers until acknowledged.
-func (s *Service) flushDirtyServerIDs(ctx context.Context, targetIDs []int64, forceTunnel map[int64]bool) error {
-	if s == nil || len(targetIDs) == 0 {
-		return nil
-	}
-	if s.dispatcher == nil {
-		return ErrDispatcherUnset
-	}
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
-
-	want := make(map[int64]struct{}, len(targetIDs))
-	for _, sid := range targetIDs {
-		if sid > 0 {
-			want[sid] = struct{}{}
-		}
-	}
-	entries, err := s.store.listDirtyServerEntries(storage.WithoutTx(ctx))
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, e := range entries {
-		if _, ok := want[e.ServerID]; !ok {
-			continue
-		}
-		st, serr := s.syncServerWithResult(storage.WithoutTx(ctx), e.ServerID, forceTunnel[e.ServerID])
-		if serr != nil {
-			if isTerminalDirtySyncErr(serr) {
-				_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
-				continue
-			}
-			errs = append(errs, fmt.Errorf("server %d: %w", e.ServerID, serr))
-			continue
-		}
-		if st != nil && st.OK {
-			_ = s.store.clearDirtyServerIfUnchanged(storage.WithoutTx(ctx), e.ServerID, e.UpdatedAt)
+		if ferr := s.flushOneDirtyEntry(baseCtx, e, forceTunnel); ferr != nil {
+			errs = append(errs, ferr)
 		}
 	}
 	return errors.Join(errs...)
@@ -1288,35 +1459,31 @@ func (s *Service) BootstrapServerSession(ctx context.Context, serverID int64) er
 		return nil
 	}
 	baseCtx := storage.WithoutTx(ctx)
-	needSync := s.getHadTunnels(serverID)
-	if !needSync {
-		if rules, err := s.store.ListEnabledRulesByServer(baseCtx, serverID); err == nil && len(rules) > 0 {
-			needSync = true
-		}
+	hasRules := false
+	if rules, err := s.store.ListEnabledRulesByServer(baseCtx, serverID); err == nil && len(rules) > 0 {
+		hasRules = true
 	}
-	if !needSync {
-		if hasAny, err := s.store.HasAnyTunnelOnServer(baseCtx, serverID); err == nil && hasAny {
-			needSync = true
-		}
+	hasAnyTunnel, _ := s.store.HasAnyTunnelOnServer(baseCtx, serverID)
+	entry, hasDirty, err := s.store.getDirtyServerEntry(baseCtx, serverID)
+	if err != nil {
+		return err
 	}
-	var dirtySnapAt string
-	if entries, err := s.store.listDirtyServerEntries(baseCtx); err == nil {
-		for _, e := range entries {
-			if e.ServerID == serverID {
-				dirtySnapAt = e.UpdatedAt
-				needSync = true
-				break
-			}
-		}
-	}
-	if !needSync {
+	needFwd := hasRules || hasAnyTunnel || (hasDirty && entry.ForwardDirtySeq > 0)
+	needTun := hasAnyTunnel || (hasDirty && (entry.TunnelDirtySeq > 0 || entry.NeedsTunnelSync))
+	if !needFwd && !needTun {
 		return nil
 	}
-	st, err := s.syncServerWithResult(baseCtx, serverID, false)
-	if err == nil && st != nil && st.OK && dirtySnapAt != "" {
-		_ = s.store.clearDirtyServerIfUnchanged(baseCtx, serverID, dirtySnapAt)
+	var dirtyPtr *DirtyServerEntry
+	if hasDirty {
+		cp := entry
+		dirtyPtr = &cp
 	}
-	return err
+	_, derr := s.dispatchServerSync(baseCtx, serverID, needFwd, needTun, dirtyPtr)
+	if derr != nil && hasDirty && isTerminalDirtySyncErr(derr) {
+		s.clearDispatchBindings(serverID)
+		_ = s.store.clearDirtyServerIfUnchanged(baseCtx, serverID, entry.UpdatedAt)
+	}
+	return derr
 }
 
 // HydrateDirtyServer enqueues forward.sync / tunnel.sync into the dispatcher for an HTTP/Pull
@@ -1327,56 +1494,78 @@ func (s *Service) HydrateDirtyServer(ctx context.Context, serverID int64) error 
 
 // HydrateServerOutbox enqueues forward.sync / tunnel.sync into the dispatcher for an HTTP/Pull
 // agent when serverID has a pending dirty_forward_servers marker or is undergoing a cold boot,
-// without clearing SQLite dirty until confirmed by forward.sync_result.
+// without clearing SQLite dirty until confirmed by version-matched forward/tunnel ACKs.
 func (s *Service) HydrateServerOutbox(ctx context.Context, serverID int64, coldBoot bool) error {
 	if s == nil || s.dispatcher == nil || serverID <= 0 {
 		return nil
 	}
 	baseCtx := storage.WithoutTx(ctx)
-	entries, err := s.store.listDirtyServerEntries(baseCtx)
+	entry, hasDirty, err := s.store.getDirtyServerEntry(baseCtx, serverID)
 	if err != nil {
 		return err
 	}
-	var snapAt string
-	for _, e := range entries {
-		if e.ServerID == serverID {
-			snapAt = e.UpdatedAt
-			break
-		}
-	}
-	isDirty := snapAt != ""
-	if !isDirty && !coldBoot {
+	if !hasDirty && !coldBoot {
 		return nil
 	}
-	fwdPayload, err := s.BuildServerForwardPayload(baseCtx, serverID)
-	if err != nil {
-		return err
+	var (
+		fwdPayload   AgentForwardSyncPayload
+		tunPayload   AgentTunnelSyncPayload
+		hasAnyTunnel bool
+	)
+	if coldBoot {
+		fwdPayload, err = s.BuildServerForwardPayload(baseCtx, serverID)
+		if err != nil {
+			return err
+		}
+		tunPayload, err = s.BuildServerTunnelPayload(baseCtx, serverID)
+		if err != nil {
+			return err
+		}
+		hasAnyTunnel, _ = s.store.HasAnyTunnelOnServer(baseCtx, serverID)
 	}
-	tunPayload, err := s.BuildServerTunnelPayload(baseCtx, serverID)
-	if err != nil {
-		return err
-	}
-	hasAnyTunnel, _ := s.store.HasAnyTunnelOnServer(baseCtx, serverID)
-	hadTunnels := s.getHadTunnels(serverID)
 	hasRules := len(fwdPayload.Rules) > 0
 	hasActiveTunnels := len(tunPayload.Servers) > 0 || len(tunPayload.Clients) > 0
-	needForward := isDirty || (coldBoot && (hasRules || hasActiveTunnels || hasAnyTunnel || hadTunnels))
-	needTunnel := (isDirty || coldBoot) && (hasActiveTunnels || hasAnyTunnel || hadTunnels)
-	if isDirty {
-		s.statusMu.Lock()
-		s.hydratedDirtyAt[serverID] = snapAt
-		s.statusMu.Unlock()
-	}
+	needForward := (hasDirty && entry.ForwardDirtySeq > 0) || (coldBoot && (hasRules || hasActiveTunnels || hasAnyTunnel))
+	needTunnel := (hasDirty && (entry.TunnelDirtySeq > 0 || entry.NeedsTunnelSync)) || (coldBoot && (hasActiveTunnels || hasAnyTunnel))
 	if needForward {
+		if !coldBoot {
+			fwdPayload, err = s.BuildServerForwardPayload(baseCtx, serverID)
+			if err != nil {
+				return err
+			}
+		}
+		if hasDirty && entry.ForwardDirtySeq > 0 {
+			if err := s.recordForwardDispatch(baseCtx, serverID, fwdPayload.Version, entry.ForwardDirtySeq); err != nil {
+				return err
+			}
+		}
 		if _, err := s.dispatcher.DispatchCommand(baseCtx, serverID, MsgForwardSync, fwdPayload); err != nil {
+			if hasDirty && isTerminalDirtySyncErr(err) {
+				s.clearDispatchBindings(serverID)
+				_ = s.store.clearDirtyServerIfUnchanged(baseCtx, serverID, entry.UpdatedAt)
+			}
 			return err
 		}
 	}
 	if needTunnel {
+		if !coldBoot {
+			tunPayload, err = s.BuildServerTunnelPayload(baseCtx, serverID)
+			if err != nil {
+				return err
+			}
+		}
+		if hasDirty && (entry.TunnelDirtySeq > 0 || entry.NeedsTunnelSync) {
+			if err := s.recordTunnelDispatch(baseCtx, serverID, tunPayload.Version, entry.TunnelDirtySeq); err != nil {
+				return err
+			}
+		}
 		if _, err := s.dispatcher.DispatchCommand(baseCtx, serverID, MsgTunnelSync, tunPayload); err != nil {
+			if hasDirty && isTerminalDirtySyncErr(err) {
+				s.clearDispatchBindings(serverID)
+				_ = s.store.clearDirtyServerIfUnchanged(baseCtx, serverID, entry.UpdatedAt)
+			}
 			return err
 		}
-		s.setHadTunnels(serverID, hasActiveTunnels)
 	}
 	return nil
 }
@@ -1940,22 +2129,49 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 		owner := ""
 		hopServerID := serverID
 		hasRevSnapshot := false
+		quarantined := false
 		mult := 1.0
 		billLanding := false
 
-		if revRec != nil {
-			// Authoritative historical attribution: never overwrite with latest existing.UserPackageID or client-supplied d.UserPackageID.
-			hasRevSnapshot = true
-			chainID = revRec.ChainID
-			hopIdx = revRec.HopIndex
-			userPkgID = revRec.UserPackageID
-			owner = revRec.OwnerUsername
-			if revRec.ServerID > 0 {
-				hopServerID = revRec.ServerID
+		if d.Revision > 0 {
+			if revRec != nil {
+				// Authoritative historical attribution: never overwrite with latest existing.UserPackageID or client-supplied d.UserPackageID.
+				hasRevSnapshot = true
+				chainID = revRec.ChainID
+				hopIdx = revRec.HopIndex
+				userPkgID = revRec.UserPackageID
+				owner = revRec.OwnerUsername
+				if revRec.ServerID > 0 {
+					hopServerID = revRec.ServerID
+				}
+				mult = clampMultiplier(revRec.TrafficMultiplier)
+				billLanding = revRec.BillLandingNodes
+			} else {
+				// C4-03: Unknown positive revision quarantine. Never fall back to current rule's package
+				// or client-supplied d.UserPackageID; record raw physical bytes only with zero billed delta.
+				quarantined = true
+				userPkgID = 0
+				owner = ""
+				if existing != nil {
+					if chainID == "" {
+						chainID = existing.ChainID
+					}
+					hopIdx = existing.HopIndex
+					if existing.ServerID > 0 {
+						hopServerID = existing.ServerID
+					}
+				}
+				logger.Warn("Forward delta with unknown positive revision quarantined",
+					"rule_id", d.RuleID,
+					"revision", d.Revision,
+					"server_id", serverID,
+					"reported_user_package_id", d.UserPackageID,
+					"up_bytes", d.UpBytes,
+					"down_bytes", d.DownBytes,
+				)
 			}
-			mult = clampMultiplier(revRec.TrafficMultiplier)
-			billLanding = revRec.BillLandingNodes
 		} else if existing != nil {
+			// Legacy compatibility path (d.Revision == 0): settle under current rule attribution.
 			if chainID == "" {
 				chainID = existing.ChainID
 			}
@@ -1970,8 +2186,8 @@ func (s *Service) IngestForwardDeltas(ctx context.Context, serverID int64, delta
 		}
 
 		pkgDeleted := false
-		shouldBill := true
-		if userPkgID > 0 {
+		shouldBill := !quarantined
+		if !quarantined && userPkgID > 0 {
 			if hasRevSnapshot {
 				shouldBill = hopIdx == 0 || billLanding
 			} else {
@@ -2234,9 +2450,11 @@ func (s *Service) validateUserPackageQuota(ctx context.Context, username string,
 	if checkLimit && chosen.MaxForwardRules > 0 {
 		used := chosen.UsedForwardRules
 		if len(excludeRuleID) > 0 && excludeRuleID[0] != "" {
-			if cnt, cerr := s.store.CountUserRulesExcluding(ctx, username, userPkgID, excludeRuleID[0]); cerr == nil {
-				used = cnt
+			cnt, cerr := s.store.CountUserRulesExcluding(ctx, username, userPkgID, excludeRuleID[0])
+			if cerr != nil {
+				return nil, cerr
 			}
+			used = cnt
 		}
 		if used >= chosen.MaxForwardRules {
 			return nil, fmt.Errorf("%w: reached max_forward_rules limit (%d/%d)", ErrQuotaExceeded, used, chosen.MaxForwardRules)
@@ -2428,7 +2646,18 @@ func (s *Service) UpdateUserRule(ctx context.Context, username, ruleID string, r
 			targetPkgID = req.UserPackageID
 		}
 		migratingPkg := targetPkgID != existing.UserPackageID
-		pkg, err := s.validateUserPackageQuota(txCtx, username, targetPkgID, migratingPkg, existing.ID)
+		wasCounted, err := s.store.IsActiveUserRule(txCtx, existing.ID)
+		if err != nil {
+			return err
+		}
+		willBeEnabled := existing.Enabled
+		if req.Enabled != nil {
+			willBeEnabled = *req.Enabled
+		}
+		// R4-05: Guard against bypass via re-enabling a disabled rule or migrating an
+		// inactive-chain rule back onto an authorized chain while already at quota.
+		needQuotaCheck := migratingPkg || (willBeEnabled && !wasCounted)
+		pkg, err := s.validateUserPackageQuota(txCtx, username, targetPkgID, needQuotaCheck, existing.ID)
 		if err != nil {
 			return err
 		}

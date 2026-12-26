@@ -2,17 +2,17 @@
 
 > 本文档为 `Subseek` 主控端（`github.com/AoiTrace/subseek`）与受控端（`github.com/AoiTrace/subseek-agent`）的权威架构契约，用于指导多个并发 Worker 零冲突并行开发 Steps 1–3 全部能力。
 
-- **许可证策略**：两个仓库所有自研源码均为 **纯 MIT License**；无任何许可证验签、槽位或功能配额限制。
-  - `subseek/LICENSE`：保留 `iluobei (miaomiaowu v0.10.1)` 与 `Sat Naing (shadcn-admin)` 原始 MIT Copyright 声明，并追加 `Copyright (c) 2026 AoiTrace and Subseek Contributors`。
+- **许可证策略**：两个仓库所有自研源码 **100% 为纯 MIT License**；无任何许可证验签、槽位或功能配额限制。第三方外部模块保持各自原始开源许可证，并统一通过 `THIRD_PARTY_NOTICES.md` 声明。
+  - `subseek/LICENSE`：保留 `iluobei (miaomiaowu v0.10.1)` 与 `Sat Naing (shadcn-admin)` 原始 MIT Copyright 声明，并追加 `Copyright (c) 2026 AoiTrace and Subseek Contributors`（第三方依赖清单见 `subseek/THIRD_PARTY_NOTICES.md`）。
   - `subseek-agent/LICENSE`：`Copyright (c) 2026 AoiTrace and Subseek Contributors`。
   - `github.com/iluobei/Xray-core-mmwx`（MPL-2.0）仅在 `subseek-agent` 中作为**未修改的外部 Go Module 依赖**通过 `replace` 引入，严禁复制或修改其源码入库（详见 `subseek-agent/THIRD_PARTY_NOTICES.md`）。
-- **构建与验证环境**：所有后端编译、`go test -race ./...`、前端 `tsc` / `vite build` 及双端实机联调均统一在 **WSL2 `kali-linux`（`/mnt/e/miaomiaow`，Go `1.27.4` + Node `v24.24.0` + pnpm `12.30.1`）** 执行，不在 Windows 宿主直接构建。
+- **构建与验证环境**：所有后端编译、`go test -race ./...`、前端 `tsc` / `vite build` 及双端实机联调均统一在 **WSL2 `kali-linux`（工作区根目录 `subseek/` 与 `subseek-agent/`，Go `1.27.4` + Node `v24.24.0` + pnpm `12.30.1`）** 执行，不在 Windows 宿主直接构建。
 
 ---
 
 ## 1. 双仓目录结构与无冲突模块分片边界
 
-### 1.1 主控端仓库 `/mnt/e/miaomiaow/subseek`
+### 1.1 主控端仓库 `subseek/`
 
 模块名：`github.com/AoiTrace/subseek`（远端 `origin`: `https://github.com/AoiTrace/subseek.git`；上游 `upstream`: `https://github.com/iluobei/miaomiaowu.git`，push 已禁用为 `no_push`）。
 
@@ -21,23 +21,23 @@
 
 | 模块分片（并发 Worker 归属） | 独占目录 / 文件边界 | 职责说明 |
 | :--- | :--- | :--- |
-| **W1: 品牌替换与 MIT 合规** | `miaomiaowu/index.html`, `miaomiaowu/site.json`, `miaomiaowu/SITE_CONFIG.md`, `miaomiaowu/public/images/**`（新 Subseek SVG 图标）, `miaomiaowu/src/components/layout/**`, `miaomiaowu/src/components/mmwx-dialog.tsx`（移除或替换）, `internal/web/pwa.go`, `internal/web/handler.go`（占位符 `MMW_*` → `SUBSEEK_*`）, `internal/notify/channel_*.go`（品牌文案）, `internal/handler/two_factor.go`（Issuer 文案）, `internal/auth/token_store.go`（`contextKey`）, `internal/handler/traffic_summary.go`（UA）, `README.md`, `install.sh`, `quick-install.sh`, `build.sh`, `scripts/**`, `rule_templates/*.yaml`, `proxy_groups/*.json` | 彻底清除“妙妙屋 / Miaomiaowu / mmwx / mmw.111.re / miaomiaowu.net / in.miaomiaowu.net 统计脚本”与旧 Logo；生成全新 `Subseek` SVG 图标并替换 favicon/logo/PWA manifest；保留 `mmwX-plugins/proxyparser` 外部 MIT 依赖引用不变（仅替换自研文案与域名）。 |
+| **W1: 品牌替换与 MIT 合规** | `frontend/index.html`, `frontend/site.json`, `frontend/SITE_CONFIG.md`, `frontend/public/images/**`（新 Subseek SVG 图标）, `frontend/src/components/layout/**`, `frontend/src/components/mmwx-dialog.tsx`（移除或替换）, `internal/web/pwa.go`, `internal/web/handler.go`（占位符 `MMW_*` → `SUBSEEK_*`）, `internal/notify/channel_*.go`（品牌文案）, `internal/handler/two_factor.go`（Issuer 文案）, `internal/auth/token_store.go`（`contextKey`）, `internal/handler/traffic_summary.go`（UA）, `README.md`, `install.sh`, `quick-install.sh`, `build.sh`, `scripts/**`, `rule_templates/*.yaml`, `proxy_groups/*.json` | 彻底清除上游历史品牌文案、旧统计脚本与旧图标；生成全新 `Subseek` SVG 图标并替换 favicon/logo/PWA manifest；保留 `mmwX-plugins/proxyparser` 外部 MIT 依赖引用不变（仅替换自研文案与域名）。 |
 | **W2: 纯 Go SQLite (WAL) 存储层与无损迁移** | `internal/storage/traffic.go`（仅 PRAGMA `foreign_keys=ON` 挂接与 `migrate()` 调用点）, 新增 `internal/storage/schema_subseek.go`, `internal/storage/servers.go`, `internal/storage/packages.go`, `internal/storage/ratelimit.go`, `internal/storage/ledger.go`, `internal/storage/acme.go`, `internal/storage/migrate_mmw.go`, `internal/storage/*_test.go` | 唯一 SQLite 驱动 `modernc.org/sqlite`（禁用 PostgreSQL）。实现全部新表 CRUD、WAL/busy_timeout/foreign_keys 初始化、原版 `miaomiaowu` 数据库 `ATTACH DATABASE` 事务无损迁移（保持短链与 UUID 不变）。 |
 | **W3: Master ↔ Agent 中心、31+ 协议向导、ACME 与转发编排** | 新增 `internal/agenthub/`（WS/HTTP/Pull 会话注册、HMAC 鉴权、心跳、SSE 运维任务转发、配置全量/增量下发、限速热推送、在线 IP 与流量聚合接收）, 新增 `internal/xraywizard/`（31+ 协议组合构建器、JSON 校验预览、Reality「偷自己」Nginx socket 回落配置、整节点落地/按用户路由出站、远程入站认领）, 新增 `internal/acme/`（Let's Encrypt / ZeroSSL + DNS-01 / Standalone / Webroot 自动签发与续期）, 新增 `internal/handler/servers.go`, `internal/handler/xray_inbounds.go`, `internal/handler/reality_domains.go`, `internal/handler/acme.go`, `internal/handler/user_exits.go`, `internal/handler/migrate_mmw.go` | 负责远程服务器（`full`/`monitor_only`/`lite_landing`）、分组、全局共享负载均衡器、流量配额、入站向导、Reality 16 并发优选域名池、ACME 证书管理及 Agent SSE 流式运维 API。 |
 | **W4: 套餐拼车、实时/自动限速、兑换码与 8 维账本** | 新增 `internal/billing/`（多套餐实例生命周期、单/双向与节点倍率计费、到期/超额断权与自动降级调度器）, 新增 `internal/ratelimit/`（两级优先级合并器 + `SpeedMonitor` `sustained`/`burst` 自动限速状态机）, 新增 `internal/ledger/`（8 维日账本聚合、`ip2region` 接口扩展、配额耗尽预测、CSV 导出）, 新增 `internal/handler/packages.go`, `internal/handler/ratelimit.go`, `internal/handler/redeem_codes.go`, `internal/handler/traffic_ledger.go` | 套餐创建/绑定/凭据同步、自动移除过期用户 Xray 凭据、实时限速推送、自动限速审计、兑换码管理、流量大盘 4 视图与 8 维明细接口。 |
-| **W5: 前端页面与路由集成** | `miaomiaowu/`（建议 W1 完成后或按目录分片：`src/routes/` 新增 `xray-servers.tsx`, `packages.tsx`, `traffic-ledger.tsx`, `certificates.tsx`, `user-exits.tsx`, `redeem-codes.tsx`, `migrate-from-mmw.tsx`；`src/components/servers/`, `src/components/packages/`, `src/components/xray-wizard/`, `src/components/ledger/`, `src/components/certificates/`；`src/lib/api/` 新增对应客户端） | 基于既有 React 19 + TanStack Router v1 + TanStack Query v5 + Radix UI + Tailwind v4 + Recharts v3 构建新页面，并同步更新 `cmd/server/main.go` 的 `reservedFrontendRoutes`（防短链暴力探测误封新路由）。 |
-| **共享胶水点（串行合入 / 主架构师统筹）** | `cmd/server/main.go`（路由挂载、后台调度器启动、`reservedFrontendRoutes`）, `miaomiaowu/src/routeTree.gen.ts`（自动生成）, `go.mod` / `go.sum` | 各 Worker 在各自包内暴露 `RegisterRoutes(mux, deps)` 或标准 `http.Handler` 构造函数，最后由集成步骤统一在 `cmd/server/main.go` 接线，避免多 Worker 冲突编辑。 |
+| **W5: 前端页面与路由集成** | `frontend/`（建议 W1 完成后或按目录分片：`src/routes/` 新增 `xray-servers.tsx`, `packages.tsx`, `traffic-ledger.tsx`, `certificates.tsx`, `user-exits.tsx`, `redeem-codes.tsx`, `migrate-from-mmw.tsx`；`src/components/servers/`, `src/components/packages/`, `src/components/xray-wizard/`, `src/components/ledger/`, `src/components/certificates/`；`src/lib/api/` 新增对应客户端） | 基于既有 React 19 + TanStack Router v1 + TanStack Query v5 + Radix UI + Tailwind v4 + Recharts v3 构建新页面，并同步更新 `cmd/server/main.go` 的 `reservedFrontendRoutes`（防短链暴力探测误封新路由）。 |
+| **共享胶水点（串行合入 / 主架构师统筹）** | `cmd/server/main.go`（路由挂载、后台调度器启动、`reservedFrontendRoutes`）, `frontend/src/routeTree.gen.ts`（自动生成）, `go.mod` / `go.sum` | 各 Worker 在各自包内暴露 `RegisterRoutes(mux, deps)` 或标准 `http.Handler` 构造函数，最后由集成步骤统一在 `cmd/server/main.go` 接线，避免多 Worker 冲突编辑。 |
 
 ### 1.2 现有基线（`v0.10.1`）关键事实速查
 
 - **数据库**：`internal/storage/traffic.go` 已使用纯 Go `modernc.org/sqlite v1.39.1`，`db.SetMaxOpenConns(1)`，已启用 `PRAGMA journal_mode=WAL;`、`PRAGMA busy_timeout=5000`、`PRAGMA synchronous=NORMAL`、`PRAGMA journal_size_limit=67108864`。**注意：基线尚未启用 `PRAGMA foreign_keys=ON`**，W2 接入新表时须在检查存量引用一致性后启用。
 - **鉴权中间件**：`internal/auth` 提供 `auth.RequireToken(tokenStore, next)` 与 `auth.RequireAdmin(tokenStore, userRepo, next)`，支持密码（bcrypt）+ TOTP 2FA + Passkey (WebAuthn) + Turnstile。
 - **路由与中间件栈**（`cmd/server/main.go`）：`withCORS` → `silentModeManager.Middleware` → `handler.OperationAuditMiddleware` → `http.ServeMux`。`reservedFrontendRoutes` 需登记所有新增单段纯字母数字 SPA 路由。
-- **前端构建嵌入**：`internal/web/handler.go` 使用 `//go:embed dist/*`（`miaomiaowu/` 构建输出至 `internal/web/dist`）。`internal/web/dist` 已被 `.gitignore` 忽略，首次运行 `go build ./...` / `go test ./internal/web` 前须先执行前端 `npm run build` 或生成占位 `dist/index.html`（W1/CI 处理）。
+- **前端构建嵌入**：`internal/web/handler.go` 使用 `//go:embed all:dist`（`frontend/` 构建输出至 `internal/web/dist`）。仓库保留 `internal/web/dist/.gitkeep` 且内置 `fallbackIndexHTML`，干净检出无需预先执行 `npm run build` 即可直接通过 `go build ./...` 与 `go test ./...`（正式发行构建前仍应执行前端 `npm run build` 以内嵌完整 Web 控制台）。
 - **既有能力**：`internal/speedtest`（mihomo 测速 + `speedtester_ws.go` 反向 WS）、`internal/notify`（6 渠道推送）、`internal/backupstore`（WebDAV/S3/GDrive 加密备份）、`internal/scriptengine`（goja JS 覆写）、`github.com/MMWOrg/mmwX-plugins/proxyparser v0.4.6`（MIT 订阅转换）。
-- **无授权限制**：基线无任何 license 验签或槽位配额代码；`internal/handler/panel_wallpaper.go` 注释已明确无授权门控；`miaomiaowu/src/components/mmwx-dialog.tsx` 仅为对比弹窗 UI，交由 W1 移除/替换。
+- **无授权限制**：基线无任何 license 验签或槽位配额代码；`internal/handler/panel_wallpaper.go` 注释已明确无授权门控；`frontend/src/components/mmwx-dialog.tsx` 仅为对比弹窗 UI，交由 W1 移除/替换。
 
-### 1.3 受控端仓库 `/mnt/e/miaomiaow/subseek-agent`
+### 1.3 受控端仓库 `subseek-agent/`
 
 模块名：`github.com/AoiTrace/subseek-agent`（远端 `origin`: `https://github.com/AoiTrace/subseek-agent.git`）。
 
@@ -463,11 +463,17 @@ CREATE INDEX IF NOT EXISTS idx_ledger_ip_date ON traffic_ledger_ip_hops(ledger_d
 
 ### 3.4 三种服务器角色行为矩阵
 
-| 角色 | 运行组件 | 允许下发的指令 |
+| 角色 | 运行组件 | 允许下发的指令与禁止边界 |
 | :--- | :--- | :--- |
-| `full` | Agent + Xray（`embedded`/`external`）+ Nginx（可选）+ 转发 | 全部指令 |
-| `monitor_only` | Agent + 指标采集 + 转发（禁装/禁启 Xray） | `agent.*`, `stats.report`（仅 nic/forward）, `forward.sync`, `nginx.deploy`（可选）, `ops.exec`（排除 `xray.*`） |
-| `lite_landing` | 轻量 Agent（128MB 内存友好）+ WireGuard/SOCKS5 反向落地隧道 | `agent.*`, `reality.probe`（低并发）, `forward.sync`, `ops.exec`（仅 `agent.upgrade`） |
+| `full` | Agent + Xray（`embedded`/`external`/`disabled`）+ Nginx（可选）+ 转发与反向隧道 | 允许全部指令（Xray 相关指令受 `xray_mode` `embedded`/`external`/`disabled` 约束）。 |
+| `monitor_only` | Agent + 系统指标采集 + Nginx 部署 + 非 Xray 运维/自升级 | 允许 `agent.*`, `stats.report`（仅系统/网卡）, `nginx.deploy`, `probe.netcheck`, `forward.hop_probe`, `reality.probe`, `ops.exec`（排除 `xray.*`）；**禁止 Xray、禁止限速、禁止 `forward.sync` 与 `tunnel.sync`（及 `forward.iperf3`）**；在线降权时自动回收已有 Xray/转发/隧道运行资源。 |
+| `lite_landing` | 轻量 Agent（128MB 内存友好）+ 转发与反向落地隧道 | 允许 `agent.*`, `forward.sync`, `tunnel.sync`, 低并发 `reality.probe`, `probe.netcheck`, `forward.hop_probe`, `forward.iperf3`, `ops.exec`（仅 `agent.upgrade`）；**禁止 Xray、禁止限速、禁止 `nginx.deploy`**。 |
+
+> **关键协议与计费契约补充**：
+> - **字段类型兼容**：`NginxDeployPayload.SiteID`（及对应结果回执）采用 `FlexString` 兼容字符串与数值标识；`ConfigVersion`（含 `xray.config.sync` 的 `Version`）支持 `FlexInt64`，同时兼容 JSON 数值与数字字符串。
+> - **降级续存与转发权限**：处于 `degraded`（降级续存）状态的套餐实例，在对应目标套餐开启 `allow_self_forward = 1` 时按设计保留降级转发权限（未开启时阻断为 `degraded_no_self_forward`）。
+> - **转发修订快照隔离**：转发流量上报携带 `Revision > 0` 但缺失对应历史规则快照时严格隔离处理，不回退扣除用户当前套餐流量。
+> - **开源许可证边界**：自研源码 100% MIT；第三方外部模块（如 `Xray-core-mmwx` MPL-2.0）保持各自原始开源许可证并通过 `THIRD_PARTY_NOTICES.md` 声明，发行归档包按平台自包含 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
 
 ---
 

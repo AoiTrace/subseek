@@ -468,6 +468,7 @@ func (h *ServerHandler) updateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wasXrayCapable := storage.ServerSupportsXray(existing.Role, existing.XrayMode)
+	prevXrayMode := existing.XrayMode
 	existing.Name = req.Name
 	existing.Host = req.Host
 	existing.AgentDomain = req.AgentDomain
@@ -520,7 +521,9 @@ func (h *ServerHandler) updateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.hub != nil {
-		_ = h.hub.SyncServerSessionPolicy(r.Context(), existing.ID)
+		if syncErr := h.hub.SyncServerSessionPolicy(r.Context(), existing.ID); syncErr != nil {
+			log.Printf("WARN: failed syncing session policy for server %d: %v", existing.ID, syncErr)
+		}
 	}
 	nowXrayCapable := storage.ServerSupportsXray(existing.Role, existing.XrayMode)
 	if wasXrayCapable && !nowXrayCapable {
@@ -535,6 +538,10 @@ func (h *ServerHandler) updateServer(w http.ResponseWriter, r *http.Request) {
 				log.Printf("WARN: nodesync failed reconciling nodes for promoted server %d: %v", existing.ID, syncErr)
 			}
 		}
+		if h.onConfigChanged != nil {
+			h.onConfigChanged(r.Context(), existing.ID)
+		}
+	} else if wasXrayCapable && nowXrayCapable && prevXrayMode != existing.XrayMode {
 		if h.onConfigChanged != nil {
 			h.onConfigChanged(r.Context(), existing.ID)
 		}
@@ -659,7 +666,14 @@ func (h *ServerHandler) switchXrayMode(w http.ResponseWriter, r *http.Request) {
 	}
 	msgID, err := h.hub.SwitchXrayMode(r.Context(), id, req)
 	if err != nil {
-		h.dispatchErr(w, err)
+		switch {
+		case errors.Is(err, agenthub.ErrModeSwitchRejected):
+			writeError(w, http.StatusConflict, err)
+		case errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, err)
+		default:
+			h.dispatchErr(w, err)
+		}
 		return
 	}
 	respondJSON(w, http.StatusAccepted, map[string]any{"msg_id": msgID})

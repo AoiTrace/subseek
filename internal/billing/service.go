@@ -35,8 +35,10 @@ type Service struct {
 	nowFn         func() time.Time
 	pollInterval  time.Duration
 
-	hookMu            sync.RWMutex
-	packageUpdateHook func(ctx context.Context, pkg Package)
+	hookMu             sync.RWMutex
+	packageUpdateHook  func(ctx context.Context, pkg Package)
+	dirtyMarker        func(ctx context.Context, serverIDs []int64, reason string) error
+	postCommitDispatch func(fn func())
 
 	reportsProcessed atomic.Uint64
 	batchesCommitted atomic.Uint64
@@ -70,6 +72,50 @@ func WithRateLimitHook(h RateLimitHook) Option {
 	return func(s *Service) {
 		s.rateLimitHook = h
 	}
+}
+
+// WithDirtyMarker registers an optional transactional hook called inside an active SQLite tx
+// to persist durable rate-limit dirty markers before commit (R4-03).
+func WithDirtyMarker(fn func(ctx context.Context, serverIDs []int64, reason string) error) Option {
+	return func(s *Service) {
+		s.dirtyMarker = fn
+	}
+}
+
+// WithPostCommitDispatcher registers an optional async dispatcher for post-commit push work
+// so tx commit hooks never block on remote network I/O (R4-03).
+func WithPostCommitDispatcher(fn func(fn func())) Option {
+	return func(s *Service) {
+		s.postCommitDispatch = fn
+	}
+}
+
+// SetDirtyMarker registers or replaces the transactional dirty marker hook thread-safely.
+func (s *Service) SetDirtyMarker(fn func(ctx context.Context, serverIDs []int64, reason string) error) {
+	s.hookMu.Lock()
+	s.dirtyMarker = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Service) getDirtyMarker() func(ctx context.Context, serverIDs []int64, reason string) error {
+	s.hookMu.RLock()
+	fn := s.dirtyMarker
+	s.hookMu.RUnlock()
+	return fn
+}
+
+// SetPostCommitDispatcher registers or replaces the async post-commit dispatcher thread-safely.
+func (s *Service) SetPostCommitDispatcher(fn func(fn func())) {
+	s.hookMu.Lock()
+	s.postCommitDispatch = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Service) getPostCommitDispatcher() func(fn func()) {
+	s.hookMu.RLock()
+	fn := s.postCommitDispatch
+	s.hookMu.RUnlock()
+	return fn
 }
 
 // WithPackageUpdateHook registers a listener notified after a package template is updated.
@@ -1318,7 +1364,10 @@ func (s *Service) DeductForwardUsageForPackage(ctx context.Context, userPackageI
 		return false, false, false, "stale_package_generation", nil
 	}
 	pkgCache := make(map[int64]Package)
-	act := s.enforceOne(ctx, updated, now, pkgCache)
+	act, enfErr := s.enforceOne(ctx, updated, now, pkgCache)
+	if enfErr != nil {
+		return false, false, false, "", enfErr
+	}
 
 	if act != nil {
 		// P0-08: Strict 3-way outcome distinction: DB transition error must NOT report exhausted.
@@ -1599,8 +1648,12 @@ func (s *Service) ApplyStatsReport(ctx context.Context, report StatsReport) (*Ap
 		enforceReport := &EnforceReport{}
 		for _, up := range touchedSnapshots {
 			enforceReport.CheckedCount++
-			if act := s.enforceOne(ctx, up, now, pkgCache); act != nil {
+			act, enfErr := s.enforceOne(ctx, up, now, pkgCache)
+			if act != nil {
 				tallyEnforceAction(enforceReport, *act)
+			}
+			if enfErr != nil {
+				return result, enfErr
 			}
 		}
 		result.EnforceReport = enforceReport
@@ -1678,32 +1731,37 @@ func (s *Service) ScanAndEnforce(ctx context.Context) (*EnforceReport, error) {
 	if err != nil {
 		return report, err
 	}
+	var firstErr error
 	for _, up := range instances {
 		report.CheckedCount++
-		if act := s.enforceOne(ctx, up, now, pkgCache); act != nil {
+		act, enfErr := s.enforceOne(ctx, up, now, pkgCache)
+		if act != nil {
 			tallyEnforceAction(report, *act)
+		}
+		if enfErr != nil && firstErr == nil {
+			firstErr = enfErr
 		}
 	}
 	// P0-07: Replay any durable pending revocation tombstones for offline/reconnected servers.
 	_ = s.ReplayPendingRevocations(ctx, 0)
-	return report, nil
+	return report, firstErr
 }
 
-func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time, pkgCache map[int64]Package) *EnforceAction {
+func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time, pkgCache map[int64]Package) (*EnforceAction, error) {
 	// Retry credential removal if a previous revoke/disable attempt failed or was queued offline.
 	if (up.Status == StatusExpired || up.Status == StatusExhausted || up.Status == StatusDisabled) && !up.CredentialsSynced {
 		// P0-01: Never perform synchronous retry RPCs while an outer SQLite tx is open;
 		// ScanAndEnforce retries pending revocations outside transactions, and any transition
 		// performed earlier in this same tx already registered a post-commit revocation hook.
 		if storage.TxFromContext(ctx) != nil {
-			return nil
+			return nil, nil
 		}
 		targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 		if err != nil {
 			return &EnforceAction{
 				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 				Action: up.Status, Error: err.Error(),
-			}
+			}, nil
 		}
 		pendingTargets := s.filterUnappliedTargets(ctx, up.ID, targets, "remove")
 		allApplied, pushErr := s.syncRemoveCredentialsDetailed(ctx, up.ID, up.CredentialEmail, targets, pendingTargets)
@@ -1715,17 +1773,17 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			return &EnforceAction{
 				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 				Action: up.Status, Error: msg,
-			}
+			}, nil
 		}
 		_ = s.store.SetUserPackageCredentialsSynced(ctx, up.ID, true)
 		return &EnforceAction{
 			UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 			Action: up.Status, RemovedCount: len(pendingTargets),
-		}
+		}, nil
 	}
 
 	if up.Status != StatusActive && up.Status != StatusDegraded {
-		return nil
+		return nil, nil
 	}
 
 	pkg, ok := pkgCache[up.PackageID]
@@ -1733,7 +1791,7 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		var err error
 		pkg, err = s.store.GetPackage(ctx, up.PackageID)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		pkgCache[up.PackageID] = pkg
 	}
@@ -1752,14 +1810,14 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		if !up.CredentialsSynced {
 			// P0-01: Never perform synchronous retry RPCs while an outer SQLite tx is open.
 			if storage.TxFromContext(ctx) != nil {
-				return nil
+				return nil, nil
 			}
 			targets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 			if err != nil {
 				return &EnforceAction{
 					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 					Action: "upsert_retry", Error: err.Error(),
-				}
+				}, nil
 			}
 			pendingTargets := s.filterUnappliedTargets(ctx, up.ID, targets, "upsert")
 			allApplied, pushErr := s.syncUpsertTargetsDetailed(ctx, up, targets, pendingTargets)
@@ -1768,7 +1826,7 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 				return &EnforceAction{
 					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 					Action: "upsert_retry", UpsertedCount: len(pendingTargets),
-				}
+				}, nil
 			}
 			msg := "pending server confirmation"
 			if pushErr != nil {
@@ -1777,17 +1835,22 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			return &EnforceAction{
 				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 				Action: "upsert_retry", Error: msg,
-			}
+			}, nil
 		}
-		return nil
+		return nil, nil
 	}
 
+	inTx := storage.TxFromContext(ctx) != nil
 	oldTargets, err := s.store.GetInboundTargets(ctx, up.PackageID)
 	if err != nil {
-		return &EnforceAction{
+		act := &EnforceAction{
 			UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 			Action: reason, Error: err.Error(),
 		}
+		if inTx {
+			return act, err
+		}
+		return act, nil
 	}
 
 	// Fallback package downgrade when configured (and not already degraded onto itself).
@@ -1796,25 +1859,55 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		if fbErr == nil && fbPkg.Enabled {
 			degraded, transitioned, dErr := s.store.DegradeUserPackage(ctx, up.ID, []string{StatusActive}, fbPkg, now)
 			if dErr != nil {
-				return &EnforceAction{
+				act := &EnforceAction{
 					UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 					Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Transitioned: false, Error: dErr.Error(),
 				}
+				if inTx {
+					return act, dErr
+				}
+				return act, nil
 			}
 			if !transitioned {
-				return nil
+				return nil, nil
 			}
-			newTargets, _ := s.store.GetInboundTargets(ctx, fbPkg.ID)
+			newTargets, ntErr := s.store.GetInboundTargets(ctx, fbPkg.ID)
+			if ntErr != nil && inTx {
+				return &EnforceAction{
+					UserPackageID: degraded.ID, Username: degraded.Username, CredentialEmail: degraded.CredentialEmail,
+					Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Transitioned: true, Error: ntErr.Error(),
+				}, ntErr
+			}
 			removeDiff := diffTargets(oldTargets, newTargets)
 			// Capture any durable tombstones persisted by DegradeUserPackage for removeDiff.
 			var degradeTasks []CredentialRevocationTask
 			if rls, ok := s.store.(interface {
 				ListPendingRevocations(context.Context, int64) ([]CredentialRevocationTask, error)
 			}); ok && len(removeDiff) > 0 {
-				if allPending, err := rls.ListPendingRevocations(ctx, 0); err == nil {
+				allPending, lpErr := rls.ListPendingRevocations(ctx, 0)
+				if lpErr != nil && inTx {
+					return &EnforceAction{
+						UserPackageID: degraded.ID, Username: degraded.Username, CredentialEmail: degraded.CredentialEmail,
+						Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Transitioned: true, Error: lpErr.Error(),
+					}, lpErr
+				}
+				if lpErr == nil {
 					for _, t := range allPending {
 						if t.UserPackageID == degraded.ID && t.CredentialEmail == degraded.CredentialEmail {
 							degradeTasks = append(degradeTasks, t)
+						}
+					}
+				}
+			}
+			if inTx {
+				if marker := s.getDirtyMarker(); marker != nil {
+					affected := uniqueServerIDs(append(append([]InboundTarget(nil), oldTargets...), newTargets...))
+					if len(affected) > 0 {
+						if mErr := marker(ctx, affected, "billing_degraded"); mErr != nil {
+							return &EnforceAction{
+								UserPackageID: degraded.ID, Username: degraded.Username, CredentialEmail: degraded.CredentialEmail,
+								Action: "degraded", FromPackageID: pkg.ID, ToPackageID: fbPkg.ID, Transitioned: true, Error: mErr.Error(),
+							}, mErr
 						}
 					}
 				}
@@ -1854,9 +1947,16 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 			}
 			var pushErrMsg string
 			// P0-01: Never perform synchronous network RPC pushes while an outer SQLite tx is open.
-			if storage.TxFromContext(ctx) != nil {
+			if inTx {
 				postCtx := storage.WithoutTx(ctx)
-				if !storage.OnTxCommit(ctx, func() { _ = runSideEffects(postCtx) }) {
+				hookFn := func() {
+					if disp := s.getPostCommitDispatcher(); disp != nil {
+						disp(func() { _ = runSideEffects(postCtx) })
+					} else {
+						_ = runSideEffects(postCtx)
+					}
+				}
+				if !storage.OnTxCommit(ctx, hookFn) {
 					pushErrMsg = runSideEffects(postCtx)
 				}
 			} else {
@@ -1874,22 +1974,27 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 				Transitioned:    true,
 				PushError:       pushErrMsg,
 				Error:           pushErrMsg,
-			}
+			}, nil
 		}
 	}
 
 	// Hard revoke: atomically mark expired/exhausted (CAS-guarded in SQL) and remove user credentials from all associated servers.
 	transitioned, err := s.store.TransitionStatus(ctx, up.ID, []string{StatusActive, StatusDegraded}, reason, false, now)
 	if err != nil {
-		return &EnforceAction{
+		act := &EnforceAction{
 			UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
 			Action: reason, Transitioned: false, Error: err.Error(),
 		}
+		if inTx {
+			return act, err
+		}
+		return act, nil
 	}
 	if !transitioned {
-		return nil
+		return nil, nil
 	}
 	// Persist durable pending revocation tombstones inside the active transaction as well (P0-07).
+	// R4-03: Never swallow EnqueueRevocationTasks errors; abort immediately so the enclosing tx rolls back.
 	var revokeTasks []CredentialRevocationTask
 	if enq, ok := s.store.(interface {
 		EnqueueRevocationTasks(context.Context, []CredentialRevocationTask, time.Time) ([]CredentialRevocationTask, error)
@@ -1907,7 +2012,26 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 				Status:          RevocationPending,
 			})
 		}
-		revokeTasks, _ = enq.EnqueueRevocationTasks(ctx, toEnqueue, now)
+		revokeTasks, err = enq.EnqueueRevocationTasks(ctx, toEnqueue, now)
+		if err != nil {
+			return &EnforceAction{
+				UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
+				Action: reason, Transitioned: false, Error: err.Error(),
+			}, err
+		}
+	}
+	if inTx {
+		if marker := s.getDirtyMarker(); marker != nil {
+			affected := uniqueServerIDs(oldTargets)
+			if len(affected) > 0 {
+				if mErr := marker(ctx, affected, "billing_"+reason); mErr != nil {
+					return &EnforceAction{
+						UserPackageID: up.ID, Username: up.Username, CredentialEmail: up.CredentialEmail,
+						Action: reason, Transitioned: true, Error: mErr.Error(),
+					}, mErr
+				}
+			}
+		}
 	}
 	runRevokeEffects := func(sideCtx context.Context) string {
 		allApplied, pushErr := s.syncRemoveCredentialsDetailed(sideCtx, up.ID, up.CredentialEmail, oldTargets, oldTargets)
@@ -1926,9 +2050,16 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		return ""
 	}
 	var pushErrMsg string
-	if storage.TxFromContext(ctx) != nil {
+	if inTx {
 		postCtx := storage.WithoutTx(ctx)
-		if !storage.OnTxCommit(ctx, func() { _ = runRevokeEffects(postCtx) }) {
+		hookFn := func() {
+			if disp := s.getPostCommitDispatcher(); disp != nil {
+				disp(func() { _ = runRevokeEffects(postCtx) })
+			} else {
+				_ = runRevokeEffects(postCtx)
+			}
+		}
+		if !storage.OnTxCommit(ctx, hookFn) {
 			pushErrMsg = runRevokeEffects(postCtx)
 		}
 	} else {
@@ -1944,7 +2075,7 @@ func (s *Service) enforceOne(ctx context.Context, up UserPackage, now time.Time,
 		Transitioned:    true,
 		PushError:       pushErrMsg,
 		Error:           pushErrMsg,
-	}
+	}, nil
 }
 
 func (s *Service) updateDegradeTaskOutcomes(ctx context.Context, upID int64, _ string, tasks []CredentialRevocationTask, pushErr error, allApplied bool, now time.Time) {

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "npm run build:only && node scripts/inject-site-config.js",
     "build:only": "tsc -b && vite build && node -e \"require('fs').writeFileSync('../internal/web/dist/.gitkeep', '')\"",
-    "test": "tsx --tsconfig tsconfig.app.json --test src/**/*.test.ts src/**/*.test.tsx",
+    "test": "tsx --tsconfig tsconfig.app.json --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
     "lint": "eslint .",
     "preview": "vite preview",
     "format:check": "prettier --check .",

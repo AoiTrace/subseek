@@ -79,18 +79,23 @@ jobs:
           - goos: linux
             goarch: amd64
             output: subseek-linux-amd64
+            archive: subseek-linux-amd64.tar.gz
           - goos: linux
             goarch: arm64
             output: subseek-linux-arm64
+            archive: subseek-linux-arm64.tar.gz
           - goos: darwin
             goarch: amd64
             output: subseek-darwin-amd64
+            archive: subseek-darwin-amd64.tar.gz
           - goos: darwin
             goarch: arm64
             output: subseek-darwin-arm64
+            archive: subseek-darwin-arm64.tar.gz
           - goos: windows
             goarch: amd64
             output: subseek-windows-amd64.exe
+            archive: subseek-windows-amd64.zip
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -126,11 +131,33 @@ jobs:
         run: |
           go build -trimpath -ldflags="-s -w" -o build/${{ matrix.output }} ./cmd/server
 
+      - name: Package self-contained archive with license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_dir="build/pkg-${{ matrix.goos }}-${{ matrix.goarch }}"
+          rm -rf "$pkg_dir"
+          mkdir -p "$pkg_dir"
+          cp "build/${{ matrix.output }}" "$pkg_dir/${{ matrix.output }}"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$pkg_dir/"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd "$pkg_dir" && zip -q "../${{ matrix.archive }}" "${{ matrix.output }}" LICENSE THIRD_PARTY_NOTICES.md)
+          else
+            chmod +x "$pkg_dir/${{ matrix.output }}"
+            tar -C "$pkg_dir" -czf "build/${{ matrix.archive }}" "${{ matrix.output }}" LICENSE THIRD_PARTY_NOTICES.md
+          fi
+          cp LICENSE THIRD_PARTY_NOTICES.md build/
+          rm -rf "$pkg_dir"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
-          path: build/${{ matrix.output }}
+          path: |
+            build/${{ matrix.output }}
+            build/${{ matrix.archive }}
+            build/LICENSE
+            build/THIRD_PARTY_NOTICES.md
           retention-days: 7
 
   docker:
@@ -227,10 +254,15 @@ jobs:
           make_latest: true
           files: |
             release/subseek-linux-amd64
+            release/subseek-linux-amd64.tar.gz
             release/subseek-linux-arm64
+            release/subseek-linux-arm64.tar.gz
             release/subseek-darwin-amd64
+            release/subseek-darwin-amd64.tar.gz
             release/subseek-darwin-arm64
+            release/subseek-darwin-arm64.tar.gz
             release/subseek-windows-amd64.exe
+            release/subseek-windows-amd64.zip
             release/LICENSE
             release/THIRD_PARTY_NOTICES.md
             release/checksums.txt

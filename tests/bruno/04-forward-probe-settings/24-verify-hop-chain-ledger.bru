@@ -39,7 +39,11 @@ tests {
     expect(landingRows.length).to.be.greaterThan(0);
     landingRows.forEach(r => {
       expect(Number(r.uplink_bytes || 0) + Number(r.downlink_bytes || 0)).to.be.greaterThan(0);
+      expect(Object.prototype.hasOwnProperty.call(r, "billed_bytes")).to.equal(true);
+      expect(r.billed_bytes).to.equal(0);
       expect(Number(r.billed_bytes)).to.equal(0);
+      expect(Number(r.hop_index)).to.be.greaterThan(0);
+      expect(Number(r.user_package_id)).to.equal(alicePkgId);
     });
   });
 }

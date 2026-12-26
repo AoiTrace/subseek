@@ -34,14 +34,25 @@ func (s *Store) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Store) tableExists(ctx context.Context, table string) bool {
+func (s *Store) tableExistsE(ctx context.Context, db storage.DBTX, table string) (bool, error) {
 	var name string
-	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(
+	err := db.QueryRowContext(
 		ctx,
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
 		table,
 	).Scan(&name)
-	return err == nil && name != ""
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return name != "", nil
+}
+
+func (s *Store) tableExists(ctx context.Context, table string) bool {
+	ok, err := s.tableExistsE(ctx, storage.DBTXFromContext(ctx, s.db), table)
+	return err == nil && ok
 }
 
 func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -300,7 +311,7 @@ func (s *Store) DeleteChain(ctx context.Context, id string) ([]int64, error) {
 	}
 	defer tx.Rollback()
 
-	serverSet := make(map[int64]struct{})
+	dirtyCaps := make(map[int64]dirtyCapability)
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT server_id FROM forward_rules WHERE chain_id = ?`, id)
 	if err != nil {
 		return nil, err
@@ -308,7 +319,9 @@ func (s *Store) DeleteChain(ctx context.Context, id string) ([]int64, error) {
 	for rows.Next() {
 		var sid int64
 		if err := rows.Scan(&sid); err == nil && sid > 0 {
-			serverSet[sid] = struct{}{}
+			c := dirtyCaps[sid]
+			c.forward = true
+			dirtyCaps[sid] = c
 		}
 	}
 	rows.Close()
@@ -321,10 +334,10 @@ func (s *Store) DeleteChain(ctx context.Context, id string) ([]int64, error) {
 		var es, ls int64
 		if err := tRows.Scan(&es, &ls); err == nil {
 			if es > 0 {
-				serverSet[es] = struct{}{}
+				dirtyCaps[es] = dirtyCapability{forward: true, tunnel: true}
 			}
 			if ls > 0 {
-				serverSet[ls] = struct{}{}
+				dirtyCaps[ls] = dirtyCapability{forward: true, tunnel: true}
 			}
 		}
 	}
@@ -347,12 +360,12 @@ func (s *Store) DeleteChain(ctx context.Context, id string) ([]int64, error) {
 	if aff == 0 {
 		return nil, ErrNotFound
 	}
-	out := make([]int64, 0, len(serverSet))
-	for sid := range serverSet {
+	out := make([]int64, 0, len(dirtyCaps))
+	for sid := range dirtyCaps {
 		out = append(out, sid)
 	}
-	if len(out) > 0 {
-		if err := markServersDirtyTx(storage.WithTx(ctx, tx), tx, out, "chain_deleted"); err != nil {
+	if len(dirtyCaps) > 0 {
+		if err := markServersDirtyCapsTx(storage.WithTx(ctx, tx), tx, dirtyCaps, "chain_deleted"); err != nil {
 			return nil, err
 		}
 	}
@@ -430,16 +443,31 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 		if err != nil {
 			return err
 		}
-		affectedSet := make(map[int64]struct{})
+		dirtyCaps := make(map[int64]dirtyCapability)
+		markFwd := func(sid int64) {
+			if sid <= 0 {
+				return
+			}
+			c := dirtyCaps[sid]
+			c.forward = true
+			dirtyCaps[sid] = c
+		}
+		markTun := func(sid int64) {
+			if sid <= 0 {
+				return
+			}
+			c := dirtyCaps[sid]
+			c.forward = true
+			c.tunnel = true
+			dirtyCaps[sid] = c
+		}
 		for rRows.Next() {
 			var rid string
 			var prevSrvID int64
 			var tc ruleCarry
 			if err := rRows.Scan(&rid, &prevSrvID, &tc.up, &tc.down, &tc.billed, &tc.conns, &tc.revision); err == nil {
 				prevRules[rid] = tc
-				if prevSrvID > 0 {
-					affectedSet[prevSrvID] = struct{}{}
-				}
+				markFwd(prevSrvID)
 			}
 		}
 		_ = rRows.Close()
@@ -451,12 +479,8 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 		for tRows.Next() {
 			var entryID, landID int64
 			if err := tRows.Scan(&entryID, &landID); err == nil {
-				if entryID > 0 {
-					affectedSet[entryID] = struct{}{}
-				}
-				if landID > 0 {
-					affectedSet[landID] = struct{}{}
-				}
+				markTun(entryID)
+				markTun(landID)
 			}
 		}
 		_ = tRows.Close()
@@ -481,21 +505,15 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 			if err := s.insertRuleTx(txCtx, tx, r, now); err != nil {
 				return err
 			}
-			if r.ServerID > 0 {
-				affectedSet[r.ServerID] = struct{}{}
-			}
+			markFwd(r.ServerID)
 		}
 
 		if _, err := tx.ExecContext(txCtx, `DELETE FROM forward_tunnels WHERE chain_id = ?`, chain.ID); err != nil {
 			return err
 		}
 		for _, t := range tunnels {
-			if t.EntryServerID > 0 {
-				affectedSet[t.EntryServerID] = struct{}{}
-			}
-			if t.LandingServerID > 0 {
-				affectedSet[t.LandingServerID] = struct{}{}
-			}
+			markTun(t.EntryServerID)
+			markTun(t.LandingServerID)
 			allowedJSON, _ := json.Marshal(t.AllowedTargets)
 			bindJSON, _ := json.Marshal(t.BindForwards)
 			if _, err := tx.ExecContext(txCtx, `
@@ -513,6 +531,7 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 		}
 
 		// R3-07: Reflect chain self-forward availability on user rules and persist dirty server markers in the same tx.
+		dirtyReason := "chain_saved"
 		if !chain.Enabled || !chain.AllowUserSelfForward {
 			uRows, err := tx.QueryContext(txCtx, `
 				SELECT DISTINCT server_id FROM forward_rules
@@ -520,15 +539,16 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 			if err != nil {
 				return err
 			}
-			var dirtyServers []int64
+			var hasDisabledUserRules bool
 			for uRows.Next() {
 				var sid int64
 				if err := uRows.Scan(&sid); err == nil && sid > 0 {
-					dirtyServers = append(dirtyServers, sid)
+					markFwd(sid)
+					hasDisabledUserRules = true
 				}
 			}
 			_ = uRows.Close()
-			if len(dirtyServers) > 0 {
+			if hasDisabledUserRules {
 				if _, err := tx.ExecContext(txCtx, `
 					UPDATE forward_rules
 					SET status_reason = 'chain_self_forward_disabled', updated_at = ?
@@ -537,9 +557,7 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 				); err != nil {
 					return err
 				}
-				if err := markServersDirtyTx(txCtx, tx, dirtyServers, "chain_self_forward_disabled"); err != nil {
-					return err
-				}
+				dirtyReason = "chain_self_forward_disabled"
 			}
 		} else {
 			if _, err := tx.ExecContext(txCtx, `
@@ -552,12 +570,8 @@ func (s *Store) SaveChainArtifacts(ctx context.Context, chain ChainRecord, rules
 			}
 		}
 
-		if len(affectedSet) > 0 {
-			dirtyChainServers := make([]int64, 0, len(affectedSet))
-			for sid := range affectedSet {
-				dirtyChainServers = append(dirtyChainServers, sid)
-			}
-			if err := markServersDirtyTx(txCtx, tx, dirtyChainServers, "chain_saved"); err != nil {
+		if len(dirtyCaps) > 0 {
+			if err := markServersDirtyCapsTx(txCtx, tx, dirtyCaps, dirtyReason); err != nil {
 				return err
 			}
 		}
@@ -590,15 +604,26 @@ func (s *Store) UpdateChainSyncStatus(ctx context.Context, chainID, status, last
 
 // --- Rules ---
 
-func (s *Store) resolveRuleBillingSnapshotTx(ctx context.Context, db storage.DBTX, userPackageID int64) (packageID int64, multiplier float64, billLanding bool) {
+func (s *Store) resolveRuleBillingSnapshotTx(ctx context.Context, db storage.DBTX, userPackageID int64, allowMissingPkg bool) (packageID int64, multiplier float64, billLanding bool, err error) {
 	multiplier = 1.0
 	if userPackageID <= 0 {
-		return 0, multiplier, false
+		return 0, multiplier, false, nil
 	}
-	if !s.tableExists(ctx, "user_packages") || !s.tableExists(ctx, "packages") {
-		return 0, multiplier, false
+	hasUp, err := s.tableExistsE(ctx, db, "user_packages")
+	if err != nil {
+		return 0, 0, false, err
 	}
-	pkgCols := s.tableColumns(ctx, "packages")
+	hasPkg, err := s.tableExistsE(ctx, db, "packages")
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if !hasUp || !hasPkg {
+		return 0, multiplier, false, nil
+	}
+	pkgCols, err := s.tableColumnsE(ctx, db, "packages")
+	if err != nil {
+		return 0, 0, false, err
+	}
 	multExpr := "1.0"
 	if pkgCols["forward_multiplier"] {
 		multExpr = "COALESCE(p.forward_multiplier, 1.0)"
@@ -608,15 +633,21 @@ func (s *Store) resolveRuleBillingSnapshotTx(ctx context.Context, db storage.DBT
 		billExpr = "COALESCE(p.bill_landing_nodes, 0)"
 	}
 	var billInt int
-	err := db.QueryRowContext(ctx, `
+	err = db.QueryRowContext(ctx, `
 		SELECT up.package_id, `+multExpr+`, `+billExpr+`
 		FROM user_packages up
 		JOIN packages p ON p.id = up.package_id
 		WHERE up.id = ?`, userPackageID).Scan(&packageID, &multiplier, &billInt)
 	if err != nil {
-		return 0, 1.0, false
+		if errors.Is(err, sql.ErrNoRows) {
+			if allowMissingPkg {
+				return 0, 1.0, false, nil
+			}
+			return 0, 0, false, fmt.Errorf("%w: user_package %d not found", ErrNotFound, userPackageID)
+		}
+		return 0, 0, false, err
 	}
-	return packageID, clampMultiplier(multiplier), billInt != 0
+	return packageID, clampMultiplier(multiplier), billInt != 0, nil
 }
 
 // nextRuleRevisionTx allocates a globally monotonic per-rule revision exceeding every
@@ -638,8 +669,11 @@ func (s *Store) recordRuleRevisionTx(ctx context.Context, db storage.DBTX, r Rul
 	if rev <= 0 {
 		rev = 1
 	}
-	pkgID, mult, billLanding := s.resolveRuleBillingSnapshotTx(ctx, db, r.UserPackageID)
-	_, err := db.ExecContext(ctx, `
+	pkgID, mult, billLanding, err := s.resolveRuleBillingSnapshotTx(ctx, db, r.UserPackageID, !r.Enabled)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO forward_rule_revisions (
 			rule_id, revision, owner_username, user_package_id, package_id,
 			chain_id, hop_index, server_id, traffic_multiplier, bill_landing_nodes, created_at
@@ -810,12 +844,47 @@ func (s *Store) ListRules(ctx context.Context, chainID, ownerUsername string, se
 	return out, rows.Err()
 }
 
-func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([]RuleRecord, error) {
-	q := storage.DBTXFromContext(ctx, s.db)
+// activeUserRulePredicates returns the canonical SQL predicate set shared by
+// ListEnabledRulesByServer, CountUserRulesExcluding, and IsActiveUserRule so
+// runtime enforcement and quota accounting never drift apart (R3-07 / R4-05).
+func (s *Store) activeUserRulePredicates(ctx context.Context) (hasPkgTables bool, preds []string, args []any, allowedExpr string) {
 	hasUp := s.tableExists(ctx, "user_packages")
 	hasPkg := s.tableExists(ctx, "packages")
-
+	preds = []string{
+		"fr.enabled = 1",
+		"fc.id IS NOT NULL AND fc.enabled = 1 AND fc.allow_user_self_forward = 1",
+	}
+	allowedExpr = "'[]'"
 	if !hasUp || !hasPkg {
+		return false, preds, nil, allowedExpr
+	}
+	pkgCols := s.tableColumns(ctx, "packages")
+	upCols := s.tableColumns(ctx, "user_packages")
+	preds = append(preds, "up.id IS NOT NULL AND up.status IN ('active', 'degraded')")
+	if upCols["expires_at"] {
+		preds = append(preds, "(up.expires_at IS NULL OR up.expires_at = '' OR datetime(up.expires_at) > datetime(?))")
+		args = append(args, formatSQLiteTime(s.now()))
+	}
+	if upCols["traffic_billed"] && upCols["traffic_limit_bytes"] && pkgCols["traffic_limit_bytes"] {
+		preds = append(preds, "(CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END = 0 OR up.traffic_billed < CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END)")
+	}
+	if pkgCols["enabled"] {
+		preds = append(preds, "p.enabled = 1")
+	}
+	if pkgCols["allow_self_forward"] {
+		preds = append(preds, "p.allow_self_forward = 1")
+	}
+	if pkgCols["allowed_forward_chains_json"] {
+		allowedExpr = "COALESCE(p.allowed_forward_chains_json, '[]')"
+	}
+	return true, preds, args, allowedExpr
+}
+
+func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([]RuleRecord, error) {
+	q := storage.DBTXFromContext(ctx, s.db)
+	hasPkgTables, userPreds, predArgs, allowedExpr := s.activeUserRulePredicates(ctx)
+
+	if !hasPkgTables {
 		rows, err := q.QueryContext(ctx, `
 			SELECT `+ruleSelectColsAliased+`
 			FROM forward_rules fr
@@ -839,33 +908,8 @@ func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([
 		return out, rows.Err()
 	}
 
-	pkgCols := s.tableColumns(ctx, "packages")
-	upCols := s.tableColumns(ctx, "user_packages")
-
-	userPreds := []string{
-		"(fr.owner_username != '' OR fr.user_package_id > 0)",
-		"fc.id IS NOT NULL AND fc.enabled = 1 AND fc.allow_user_self_forward = 1",
-		"up.id IS NOT NULL AND up.status IN ('active', 'degraded')",
-	}
-	args := []any{serverID}
-	if upCols["expires_at"] {
-		userPreds = append(userPreds, "(up.expires_at IS NULL OR up.expires_at = '' OR datetime(up.expires_at) > datetime(?))")
-		args = append(args, formatSQLiteTime(s.now()))
-	}
-	if upCols["traffic_billed"] && upCols["traffic_limit_bytes"] && pkgCols["traffic_limit_bytes"] {
-		userPreds = append(userPreds, "(CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END = 0 OR up.traffic_billed < CASE WHEN up.traffic_limit_bytes > 0 THEN up.traffic_limit_bytes ELSE p.traffic_limit_bytes END)")
-	}
-	if pkgCols["enabled"] {
-		userPreds = append(userPreds, "p.enabled = 1")
-	}
-	if pkgCols["allow_self_forward"] {
-		userPreds = append(userPreds, "p.allow_self_forward = 1")
-	}
-
-	allowedExpr := "'[]'"
-	if pkgCols["allowed_forward_chains_json"] {
-		allowedExpr = "COALESCE(p.allowed_forward_chains_json, '[]')"
-	}
+	userConds := append([]string{"(fr.owner_username != '' OR fr.user_package_id > 0)"}, userPreds...)
+	args := append([]any{serverID}, predArgs...)
 
 	query := `
 		SELECT ` + ruleSelectColsAliased + `, ` + allowedExpr + `
@@ -876,7 +920,7 @@ func (s *Store) ListEnabledRulesByServer(ctx context.Context, serverID int64) ([
 		WHERE fr.server_id = ? AND fr.enabled = 1
 		  AND (
 		      (fr.owner_username = '' AND fr.user_package_id = 0 AND (fr.chain_id IS NULL OR fr.chain_id = '' OR fc.enabled = 1))
-		      OR (` + strings.Join(userPreds, " AND ") + `)
+		      OR (` + strings.Join(userConds, " AND ") + `)
 		  )
 		ORDER BY fr.hop_index ASC, fr.listen_port ASC, fr.id ASC`
 
@@ -1034,20 +1078,94 @@ func (s *Store) CountUserRules(ctx context.Context, username string, userPackage
 }
 
 func (s *Store) CountUserRulesExcluding(ctx context.Context, username string, userPackageID int64, excludeRuleID string) (int, error) {
-	var cnt int
-	var err error
 	q := storage.DBTXFromContext(ctx, s.db)
-	switch {
-	case userPackageID > 0 && excludeRuleID != "":
-		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ? AND id != ?`, username, userPackageID, excludeRuleID).Scan(&cnt)
-	case userPackageID > 0:
-		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND user_package_id = ?`, username, userPackageID).Scan(&cnt)
-	case excludeRuleID != "":
-		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ? AND id != ?`, username, excludeRuleID).Scan(&cnt)
-	default:
-		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_rules WHERE owner_username = ?`, username).Scan(&cnt)
+	hasPkgTables, preds, args, allowedExpr := s.activeUserRulePredicates(ctx)
+
+	where := append([]string{"fr.owner_username = ?"}, preds...)
+	queryArgs := []any{username}
+	queryArgs = append(queryArgs, args...)
+	if userPackageID > 0 {
+		where = append(where, "fr.user_package_id = ?")
+		queryArgs = append(queryArgs, userPackageID)
 	}
-	return cnt, err
+	if excludeRuleID != "" {
+		where = append(where, "fr.id != ?")
+		queryArgs = append(queryArgs, excludeRuleID)
+	}
+
+	var query string
+	if hasPkgTables {
+		query = `
+			SELECT COALESCE(fr.chain_id, ''), ` + allowedExpr + `
+			FROM forward_rules fr
+			LEFT JOIN forward_chains fc ON fc.id = fr.chain_id
+			LEFT JOIN user_packages up ON up.id = fr.user_package_id
+			LEFT JOIN packages p ON p.id = up.package_id
+			WHERE ` + strings.Join(where, " AND ")
+	} else {
+		query = `
+			SELECT COALESCE(fr.chain_id, ''), '[]'
+			FROM forward_rules fr
+			LEFT JOIN forward_chains fc ON fc.id = fr.chain_id
+			WHERE ` + strings.Join(where, " AND ")
+	}
+	rows, err := q.QueryContext(ctx, query, queryArgs...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	cnt := 0
+	for rows.Next() {
+		var chainID, allowedChainsJSON string
+		if err := rows.Scan(&chainID, &allowedChainsJSON); err != nil {
+			return 0, err
+		}
+		if hasPkgTables && !isChainIDAllowed(chainID, parseAllowedChainsJSON(allowedChainsJSON)) {
+			continue
+		}
+		cnt++
+	}
+	return cnt, rows.Err()
+}
+
+// IsActiveUserRule reports whether ruleID currently counts as an active self-forward rule
+// under the same predicate used by ListEnabledRulesByServer and CountUserRules.
+func (s *Store) IsActiveUserRule(ctx context.Context, ruleID string) (bool, error) {
+	if strings.TrimSpace(ruleID) == "" {
+		return false, nil
+	}
+	q := storage.DBTXFromContext(ctx, s.db)
+	hasPkgTables, preds, args, allowedExpr := s.activeUserRulePredicates(ctx)
+	where := append([]string{"fr.id = ?"}, preds...)
+	queryArgs := append([]any{ruleID}, args...)
+	var query string
+	if hasPkgTables {
+		query = `
+			SELECT COALESCE(fr.chain_id, ''), ` + allowedExpr + `
+			FROM forward_rules fr
+			LEFT JOIN forward_chains fc ON fc.id = fr.chain_id
+			LEFT JOIN user_packages up ON up.id = fr.user_package_id
+			LEFT JOIN packages p ON p.id = up.package_id
+			WHERE ` + strings.Join(where, " AND ")
+	} else {
+		query = `
+			SELECT COALESCE(fr.chain_id, ''), '[]'
+			FROM forward_rules fr
+			LEFT JOIN forward_chains fc ON fc.id = fr.chain_id
+			WHERE ` + strings.Join(where, " AND ")
+	}
+	var chainID, allowedChainsJSON string
+	err := q.QueryRowContext(ctx, query, queryArgs...).Scan(&chainID, &allowedChainsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if hasPkgTables && !isChainIDAllowed(chainID, parseAllowedChainsJSON(allowedChainsJSON)) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *Store) ApplyForwardDelta(ctx context.Context, d ForwardDelta, billedBytes int64) (*RuleRecord, error) {
@@ -1120,38 +1238,71 @@ func (s *Store) DisableRulesByUserPackage(ctx context.Context, userPackageID int
 	return servers, count, err
 }
 
-// DirtyServerEntry describes one persisted pending forward-sync server marker.
+// DirtyServerEntry describes one persisted pending forward/tunnel-sync server marker.
 type DirtyServerEntry struct {
-	ServerID  int64
-	Reason    string
-	UpdatedAt string
+	ServerID             int64
+	Reason               string
+	UpdatedAt            string
+	ForwardDirtySeq      int64
+	TunnelDirtySeq       int64
+	NeedsTunnelSync      bool
+	DispatchedFwdVersion int64
+	DispatchedFwdSeq     int64
+	DispatchedTunVersion int64
+	DispatchedTunSeq     int64
+}
+
+type dirtyCapability struct {
+	forward bool
+	tunnel  bool
 }
 
 func dirtyTimestampNow() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
 
-func markServersDirtyTx(ctx context.Context, db storage.DBTX, serverIDs []int64, reason string) error {
+func normalizeDirtyEntry(e DirtyServerEntry) DirtyServerEntry {
+	if e.ForwardDirtySeq == 0 && e.TunnelDirtySeq == 0 && !e.NeedsTunnelSync {
+		e.ForwardDirtySeq = 1
+	}
+	return e
+}
+
+func markServersDirtyCapsTx(ctx context.Context, db storage.DBTX, caps map[int64]dirtyCapability, reason string) error {
 	now := dirtyTimestampNow()
-	seen := make(map[int64]struct{}, len(serverIDs))
-	for _, sid := range serverIDs {
-		if sid <= 0 {
+	for sid, c := range caps {
+		if sid <= 0 || (!c.forward && !c.tunnel) {
 			continue
 		}
-		if _, dup := seen[sid]; dup {
-			continue
-		}
-		seen[sid] = struct{}{}
 		if _, err := db.ExecContext(ctx, `
-			INSERT INTO dirty_forward_servers (server_id, reason, updated_at)
-			VALUES (?, ?, ?)
-			ON CONFLICT(server_id) DO UPDATE SET reason = excluded.reason, updated_at = excluded.updated_at`,
-			sid, reason, now,
+			INSERT INTO dirty_forward_servers (
+				server_id, reason, updated_at, forward_dirty_seq, tunnel_dirty_seq, needs_tunnel_sync
+			) VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(server_id) DO UPDATE SET
+				reason = excluded.reason,
+				updated_at = excluded.updated_at,
+				forward_dirty_seq = forward_dirty_seq + excluded.forward_dirty_seq,
+				tunnel_dirty_seq = tunnel_dirty_seq + excluded.tunnel_dirty_seq,
+				needs_tunnel_sync = CASE WHEN excluded.needs_tunnel_sync = 1 THEN 1 ELSE needs_tunnel_sync END`,
+			sid, reason, now, boolToInt(c.forward), boolToInt(c.tunnel), boolToInt(c.tunnel),
 		); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func markServersDirtyTx(ctx context.Context, db storage.DBTX, serverIDs []int64, reason string) error {
+	caps := make(map[int64]dirtyCapability, len(serverIDs))
+	for _, sid := range serverIDs {
+		if sid > 0 {
+			caps[sid] = dirtyCapability{forward: true}
+		}
+	}
+	if len(caps) == 0 {
+		return nil
+	}
+	return markServersDirtyCapsTx(ctx, db, caps, reason)
 }
 
 // MarkServersDirty persists pending forward-sync markers in dirty_forward_servers inside the ambient transaction if any.
@@ -1164,7 +1315,7 @@ func (s *Store) MarkServersDirty(ctx context.Context, serverIDs []int64, reason 
 	})
 }
 
-// ListDirtyServers returns server IDs awaiting forward-config re-sync.
+// ListDirtyServers returns server IDs awaiting forward-config or tunnel-config re-sync.
 func (s *Store) ListDirtyServers(ctx context.Context) ([]int64, error) {
 	entries, err := s.listDirtyServerEntries(ctx)
 	if err != nil {
@@ -1177,9 +1328,30 @@ func (s *Store) ListDirtyServers(ctx context.Context) ([]int64, error) {
 	return out, nil
 }
 
+const dirtyServerSelectCols = `
+	server_id, reason, CAST(updated_at AS TEXT),
+	forward_dirty_seq, tunnel_dirty_seq, needs_tunnel_sync,
+	dispatched_fwd_version, dispatched_fwd_seq, dispatched_tun_version, dispatched_tun_seq`
+
+func scanDirtyServerEntry(scanner interface{ Scan(dest ...any) error }) (DirtyServerEntry, error) {
+	var (
+		e          DirtyServerEntry
+		needsTun   int
+	)
+	if err := scanner.Scan(
+		&e.ServerID, &e.Reason, &e.UpdatedAt,
+		&e.ForwardDirtySeq, &e.TunnelDirtySeq, &needsTun,
+		&e.DispatchedFwdVersion, &e.DispatchedFwdSeq, &e.DispatchedTunVersion, &e.DispatchedTunSeq,
+	); err != nil {
+		return DirtyServerEntry{}, err
+	}
+	e.NeedsTunnelSync = needsTun != 0
+	return normalizeDirtyEntry(e), nil
+}
+
 func (s *Store) listDirtyServerEntries(ctx context.Context) ([]DirtyServerEntry, error) {
 	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `
-		SELECT server_id, reason, CAST(updated_at AS TEXT)
+		SELECT `+dirtyServerSelectCols+`
 		FROM dirty_forward_servers
 		ORDER BY server_id ASC`)
 	if err != nil {
@@ -1188,13 +1360,64 @@ func (s *Store) listDirtyServerEntries(ctx context.Context) ([]DirtyServerEntry,
 	defer rows.Close()
 	out := make([]DirtyServerEntry, 0)
 	for rows.Next() {
-		var e DirtyServerEntry
-		if err := rows.Scan(&e.ServerID, &e.Reason, &e.UpdatedAt); err != nil {
+		e, err := scanDirtyServerEntry(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) getDirtyServerEntry(ctx context.Context, serverID int64) (DirtyServerEntry, bool, error) {
+	e, err := scanDirtyServerEntry(storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `
+		SELECT `+dirtyServerSelectCols+`
+		FROM dirty_forward_servers
+		WHERE server_id = ?`, serverID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return DirtyServerEntry{}, false, nil
+	}
+	if err != nil {
+		return DirtyServerEntry{}, false, err
+	}
+	return e, true, nil
+}
+
+func (s *Store) maxDispatchedVersion(ctx context.Context) (int64, error) {
+	var maxVer int64
+	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(CASE WHEN dispatched_fwd_version >= dispatched_tun_version THEN dispatched_fwd_version ELSE dispatched_tun_version END), 0)
+		FROM dirty_forward_servers`).Scan(&maxVer)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return maxVer, nil
+}
+
+func (s *Store) recordDispatchedForward(ctx context.Context, serverID, version, targetSeq int64) error {
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
+		UPDATE dirty_forward_servers
+		SET forward_dirty_seq = CASE WHEN forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0 THEN 1 ELSE forward_dirty_seq END,
+		    dispatched_fwd_version = ?,
+		    dispatched_fwd_seq = ?
+		WHERE server_id = ?`,
+		version, targetSeq, serverID,
+	)
+	return err
+}
+
+func (s *Store) recordDispatchedTunnel(ctx context.Context, serverID, version, targetSeq int64) error {
+	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
+		UPDATE dirty_forward_servers
+		SET dispatched_tun_version = ?,
+		    dispatched_tun_seq = ?
+		WHERE server_id = ?`,
+		version, targetSeq, serverID,
+	)
+	return err
 }
 
 // ClearDirtyServer removes a dirty server marker unconditionally.
@@ -1210,6 +1433,67 @@ func (s *Store) clearDirtyServerIfUnchanged(ctx context.Context, serverID int64,
 		serverID, updatedAt,
 	)
 	return err
+}
+
+func (s *Store) clearDirtyForwardIfSeqLE(ctx context.Context, serverID, targetSeq int64) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dirty_forward_servers
+			SET forward_dirty_seq = CASE WHEN forward_dirty_seq <= ? THEN 0 ELSE forward_dirty_seq END
+			WHERE server_id = ? AND forward_dirty_seq > 0`,
+			targetSeq, serverID,
+		); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM dirty_forward_servers
+			WHERE server_id = ? AND forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`,
+			serverID,
+		)
+		return err
+	})
+}
+
+func (s *Store) clearDirtyTunnelIfSeqLE(ctx context.Context, serverID, targetSeq int64) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dirty_forward_servers
+			SET tunnel_dirty_seq = CASE WHEN tunnel_dirty_seq <= ? THEN 0 ELSE tunnel_dirty_seq END,
+			    needs_tunnel_sync = CASE WHEN tunnel_dirty_seq <= ? THEN 0 ELSE needs_tunnel_sync END
+			WHERE server_id = ?`,
+			targetSeq, targetSeq, serverID,
+		); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM dirty_forward_servers
+			WHERE server_id = ? AND forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`,
+			serverID,
+		)
+		return err
+	})
+}
+
+func (s *Store) clearDirtyTunnelIfUnchangedSeq(ctx context.Context, serverID int64) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dirty_forward_servers
+			SET tunnel_dirty_seq = 0,
+			    needs_tunnel_sync = 0
+			WHERE server_id = ?
+			  AND dispatched_tun_version > 0
+			  AND dispatched_tun_seq = tunnel_dirty_seq`,
+			serverID,
+		); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM dirty_forward_servers
+			WHERE server_id = ? AND forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`,
+			serverID,
+		)
+		return err
+	})
 }
 
 // --- Tunnels ---
@@ -1569,11 +1853,11 @@ func NewSQLPackageQuotaReader(store *Store) *SQLPackageQuotaReader {
 	}
 }
 
-func (s *Store) tableColumns(ctx context.Context, table string) map[string]bool {
+func (s *Store) tableColumnsE(ctx context.Context, db storage.DBTX, table string) (map[string]bool, error) {
 	cols := make(map[string]bool)
-	rows, err := storage.DBTXFromContext(ctx, s.db).QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
-		return cols
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1585,9 +1869,20 @@ func (s *Store) tableColumns(ctx context.Context, table string) map[string]bool 
 			primaryKey int
 		)
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
-			break
+			return nil, err
 		}
 		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
+
+func (s *Store) tableColumns(ctx context.Context, table string) map[string]bool {
+	cols, err := s.tableColumnsE(ctx, storage.DBTXFromContext(ctx, s.db), table)
+	if err != nil {
+		return make(map[string]bool)
 	}
 	return cols
 }
@@ -1673,9 +1968,10 @@ func (q *SQLPackageQuotaReader) GetUserForwardPackages(ctx context.Context, user
 	}
 	for i := range out {
 		cnt, err := q.store.CountUserRules(ctx, username, out[i].UserPackageID)
-		if err == nil {
-			out[i].UsedForwardRules = cnt
+		if err != nil {
+			return nil, err
 		}
+		out[i].UsedForwardRules = cnt
 	}
 	return out, nil
 }

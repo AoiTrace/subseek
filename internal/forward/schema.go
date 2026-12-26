@@ -96,9 +96,16 @@ CREATE TABLE IF NOT EXISTS forward_rule_revisions (
 CREATE INDEX IF NOT EXISTS idx_fwd_rule_rev_upkg ON forward_rule_revisions(user_package_id);
 
 CREATE TABLE IF NOT EXISTS dirty_forward_servers (
-    server_id  INTEGER PRIMARY KEY,
-    reason     TEXT NOT NULL DEFAULT '',
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    server_id              INTEGER PRIMARY KEY,
+    reason                 TEXT NOT NULL DEFAULT '',
+    updated_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    forward_dirty_seq      INTEGER NOT NULL DEFAULT 0,
+    tunnel_dirty_seq       INTEGER NOT NULL DEFAULT 0,
+    needs_tunnel_sync      INTEGER NOT NULL DEFAULT 0,
+    dispatched_fwd_version INTEGER NOT NULL DEFAULT 0,
+    dispatched_fwd_seq     INTEGER NOT NULL DEFAULT 0,
+    dispatched_tun_version INTEGER NOT NULL DEFAULT 0,
+    dispatched_tun_seq     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS forward_tunnels (
@@ -180,10 +187,44 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureForwardRulesRevisionColumn(ctx, db); err != nil {
 		return fmt.Errorf("forward: ensure revision column: %w", err)
 	}
+	if err := ensureDirtyForwardServerColumns(ctx, db); err != nil {
+		return fmt.Errorf("forward: ensure dirty_forward_servers columns: %w", err)
+	}
 	if err := backfillRuleRevisions(ctx, db); err != nil {
 		return fmt.Errorf("forward: backfill rule revisions: %w", err)
 	}
 	return nil
+}
+
+func ensureDirtyForwardServerColumns(ctx context.Context, db *sql.DB) error {
+	cols := schemaTableColumns(ctx, db, "dirty_forward_servers")
+	addCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"forward_dirty_seq", `ALTER TABLE dirty_forward_servers ADD COLUMN forward_dirty_seq INTEGER NOT NULL DEFAULT 0`},
+		{"tunnel_dirty_seq", `ALTER TABLE dirty_forward_servers ADD COLUMN tunnel_dirty_seq INTEGER NOT NULL DEFAULT 0`},
+		{"needs_tunnel_sync", `ALTER TABLE dirty_forward_servers ADD COLUMN needs_tunnel_sync INTEGER NOT NULL DEFAULT 0`},
+		{"dispatched_fwd_version", `ALTER TABLE dirty_forward_servers ADD COLUMN dispatched_fwd_version INTEGER NOT NULL DEFAULT 0`},
+		{"dispatched_fwd_seq", `ALTER TABLE dirty_forward_servers ADD COLUMN dispatched_fwd_seq INTEGER NOT NULL DEFAULT 0`},
+		{"dispatched_tun_version", `ALTER TABLE dirty_forward_servers ADD COLUMN dispatched_tun_version INTEGER NOT NULL DEFAULT 0`},
+		{"dispatched_tun_seq", `ALTER TABLE dirty_forward_servers ADD COLUMN dispatched_tun_seq INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, c := range addCols {
+		if cols[c.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+			return err
+		}
+	}
+	// Legacy upgrade compatibility: rows created before dual-capability seq columns
+	// had all seq/flag fields at 0; treat them as pending forward sync (seq = 1).
+	_, err := db.ExecContext(ctx, `
+		UPDATE dirty_forward_servers
+		SET forward_dirty_seq = 1
+		WHERE forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`)
+	return err
 }
 
 func schemaTableExists(ctx context.Context, db *sql.DB, table string) bool {

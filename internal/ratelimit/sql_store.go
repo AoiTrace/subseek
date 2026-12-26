@@ -47,8 +47,26 @@ func (s *SQLStore) ensureVersionSchema(ctx context.Context) error {
 }
 
 // NextVersion atomically allocates a strictly monotonically increasing rate limit version
-// persisted in SQLite for serverID (or 0 for global scope).
+// persisted in SQLite for serverID (or 0 for global scope) in a single UPSERT ... RETURNING statement.
 func (s *SQLStore) NextVersion(ctx context.Context, serverID int64) (int64, error) {
+	if err := s.ensureVersionSchema(ctx); err != nil {
+		return 0, err
+	}
+	q := storage.DBTXFromContext(ctx, s.db)
+	var ver int64
+	if err := q.QueryRowContext(ctx, `
+		INSERT INTO ratelimit_version_seq (server_id, version)
+		VALUES (?, 1)
+		ON CONFLICT(server_id) DO UPDATE SET version = ratelimit_version_seq.version + 1
+		RETURNING version`, serverID).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
+}
+
+// CurrentVersion returns the persisted rate limit version for serverID without incrementing
+// an existing row, lazily initializing unseen servers to version 1.
+func (s *SQLStore) CurrentVersion(ctx context.Context, serverID int64) (int64, error) {
 	if err := s.ensureVersionSchema(ctx); err != nil {
 		return 0, err
 	}
@@ -56,7 +74,7 @@ func (s *SQLStore) NextVersion(ctx context.Context, serverID int64) (int64, erro
 	if _, err := q.ExecContext(ctx, `
 		INSERT INTO ratelimit_version_seq (server_id, version)
 		VALUES (?, 1)
-		ON CONFLICT(server_id) DO UPDATE SET version = version + 1`, serverID); err != nil {
+		ON CONFLICT(server_id) DO NOTHING`, serverID); err != nil {
 		return 0, err
 	}
 	var ver int64

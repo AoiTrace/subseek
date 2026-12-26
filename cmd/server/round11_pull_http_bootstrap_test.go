@@ -52,20 +52,66 @@ func countCmdTypes(cmds []agenthub.Envelope) (xrayCount, rlCount, fwdCount, tunC
 	return
 }
 
-func ackForwardSync(t *testing.T, cli *http.Client, baseURL, tok, sec string, serverID int64) {
+func ackForwardSync(t *testing.T, cli *http.Client, baseURL, tok, sec string, serverID int64, cmds []agenthub.Envelope) {
 	t.Helper()
-	fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: 1, ActiveEngine: "builtin"})
-	st, raw := postSignedAgent(t, cli, baseURL, "/api/agent/report", tok, sec, []agenthub.Envelope{
-		{
-			ID:        "r11-fwd-ack-" + time.Now().UTC().Format("150405.000000000"),
-			Type:      agenthub.MsgForwardSyncResult,
-			Timestamp: time.Now().UTC().Unix(),
-			ServerID:  serverID,
-			Payload:   fwdResRaw,
-		},
-	})
+	var reports []agenthub.Envelope
+	nowUnix := time.Now().UTC().Unix()
+	stamp := time.Now().UTC().Format("150405.000000000")
+	for _, env := range cmds {
+		switch env.Type {
+		case agenthub.MsgForwardSync:
+			var fwd agenthub.ForwardSyncPayload
+			if err := json.Unmarshal(env.Payload, &fwd); err != nil {
+				t.Fatalf("decode forward.sync payload: %v", err)
+			}
+			fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: fwd.Version, ActiveEngine: "relay"})
+			reports = append(reports, agenthub.Envelope{
+				ID:        "r11-fwd-ack-" + stamp + "-" + itoa64(fwd.Version),
+				Type:      agenthub.MsgForwardSyncResult,
+				Timestamp: nowUnix,
+				ServerID:  serverID,
+				ReplyTo:   env.ID,
+				Payload:   fwdResRaw,
+			})
+		case agenthub.MsgTunnelSync:
+			var tun forward.AgentTunnelSyncPayload
+			if err := json.Unmarshal(env.Payload, &tun); err != nil {
+				t.Fatalf("decode tunnel.sync payload: %v", err)
+			}
+			activeServers := make([]string, 0, len(tun.Servers))
+			for _, s := range tun.Servers {
+				if s.Enabled {
+					activeServers = append(activeServers, s.TunnelID)
+				}
+			}
+			connectedClients := make([]string, 0, len(tun.Clients))
+			for _, c := range tun.Clients {
+				if c.Enabled {
+					connectedClients = append(connectedClients, c.TunnelID)
+				}
+			}
+			tunResRaw, _ := json.Marshal(forward.AgentTunnelSyncResult{
+				OK:               true,
+				Version:          tun.Version,
+				ActiveServers:    activeServers,
+				ConnectedClients: connectedClients,
+			})
+			reports = append(reports, agenthub.Envelope{
+				ID:        "r11-tun-ack-" + stamp + "-" + itoa64(tun.Version),
+				Type:      agenthub.MsgTunnelSyncResult,
+				Timestamp: nowUnix,
+				ServerID:  serverID,
+				ReplyTo:   env.ID,
+				Payload:   tunResRaw,
+			})
+		}
+	}
+	if len(reports) == 0 {
+		t.Fatalf("ackForwardSync: no forward.sync or tunnel.sync commands found for server %d", serverID)
+	}
+	st, raw := postSignedAgent(t, cli, baseURL, "/api/agent/report", tok, sec, reports)
 	if st != http.StatusOK {
-		t.Fatalf("POST /api/agent/report forward ack status=%d body=%s", st, string(raw))
+		t.Fatalf("POST /api/agent/report forward/tunnel ack status=%d body=%s", st, string(raw))
 	}
 }
 
@@ -144,8 +190,8 @@ func TestRound11_CA10_C01_PullModeRestartRecoversForwardAndTunnel(t *testing.T) 
 	}
 
 	// 2. ACKs clear dirty_forward_servers on both servers.
-	ackForwardSync(t, ts.Client(), ts.URL, fullTok, fullSec, fullSrv.ID)
-	ackForwardSync(t, ts.Client(), ts.URL, liteTok, liteSec, liteSrv.ID)
+	ackForwardSync(t, ts.Client(), ts.URL, fullTok, fullSec, fullSrv.ID, fullResp1.PendingCommands)
+	ackForwardSync(t, ts.Client(), ts.URL, liteTok, liteSec, liteSrv.ID, liteResp1.PendingCommands)
 	waitForCondition(t, 3*time.Second, "dirty_forward_servers cleared for both pull servers", func() bool {
 		return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_forward_servers WHERE server_id IN (?, ?)`, fullSrv.ID, liteSrv.ID) == 0
 	})
@@ -212,8 +258,8 @@ func TestRound11_CA10_C01_PullModeRestartRecoversForwardAndTunnel(t *testing.T) 
 		if _, _, f, tun := countCmdTypes(l1.PendingCommands); f != 1 || tun != 1 {
 			t.Fatalf("legacy lite initial expected fwd=1 tun=1, got fwd=%d tun=%d", f, tun)
 		}
-		ackForwardSync(t, ts.Client(), ts.URL, legFullTok, legFullSec, legFull.ID)
-		ackForwardSync(t, ts.Client(), ts.URL, legLiteTok, legLiteSec, legLite.ID)
+		ackForwardSync(t, ts.Client(), ts.URL, legFullTok, legFullSec, legFull.ID, f1.PendingCommands)
+		ackForwardSync(t, ts.Client(), ts.URL, legLiteTok, legLiteSec, legLite.ID, l1.PendingCommands)
 		waitForCondition(t, 3*time.Second, "legacy dirty cleared", func() bool {
 			return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_forward_servers WHERE server_id IN (?, ?)`, legFull.ID, legLite.ID) == 0
 		})
@@ -359,7 +405,7 @@ func TestRound11_CA10_R01_HTTPNonXraySteadyStateNoBootstrapStormAndRestartRecove
 			if x, rl, f, _ := countCmdTypes(cmds1); x != 0 || rl != 0 || f != 1 {
 				t.Fatalf("tick 1 expected xray=0 rl=0 fwd=1, got xray=%d rl=%d fwd=%d", x, rl, f)
 			}
-			ackForwardSync(t, ts.Client(), ts.URL, tok, sec, srv.ID)
+			ackForwardSync(t, ts.Client(), ts.URL, tok, sec, srv.ID, cmds1)
 			waitForCondition(t, 3*time.Second, "dirty_forward_servers cleared", func() bool {
 				return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_forward_servers WHERE server_id = ?`, srv.ID) == 0
 			})
@@ -407,7 +453,7 @@ func TestRound11_CA10_R01_HTTPNonXraySteadyStateNoBootstrapStormAndRestartRecove
 			if _, _, f, _ := countCmdTypes(cmds1); f != 1 {
 				t.Fatalf("legacy tick 1 expected fwd=1, got %d", f)
 			}
-			ackForwardSync(t, ts.Client(), ts.URL, tok, sec, srv.ID)
+			ackForwardSync(t, ts.Client(), ts.URL, tok, sec, srv.ID, cmds1)
 			waitForCondition(t, 3*time.Second, "legacy dirty_forward_servers cleared", func() bool {
 				return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_forward_servers WHERE server_id = ?`, srv.ID) == 0
 			})
@@ -467,17 +513,66 @@ func TestRound11_CA10_R01_HTTPNonXraySteadyStateNoBootstrapStormAndRestartRecove
 			t.Fatalf("full HTTP tick 1 expected xray=1 rl=1 fwd=1, got xray=%d rl=%d fwd=%d", x1, rl1, f1)
 		}
 		var xrayCfg agenthub.ConfigSyncPayload
+		var rlPayload agenthub.RateLimitPushPayload
+		var rlEnvID string
+		var fwdPayload agenthub.ForwardSyncPayload
+		var fwdEnvID string
+		var tunPayloads []struct {
+			envID   string
+			payload forward.AgentTunnelSyncPayload
+		}
 		for _, env := range cmds1 {
-			if env.Type == agenthub.MsgXrayConfigSync {
+			switch env.Type {
+			case agenthub.MsgXrayConfigSync:
 				_ = json.Unmarshal(env.Payload, &xrayCfg)
+			case agenthub.MsgRateLimitPush:
+				_ = json.Unmarshal(env.Payload, &rlPayload)
+				rlEnvID = env.ID
+			case agenthub.MsgForwardSync:
+				_ = json.Unmarshal(env.Payload, &fwdPayload)
+				fwdEnvID = env.ID
+			case agenthub.MsgTunnelSync:
+				var tun forward.AgentTunnelSyncPayload
+				_ = json.Unmarshal(env.Payload, &tun)
+				tunPayloads = append(tunPayloads, struct {
+					envID   string
+					payload forward.AgentTunnelSyncPayload
+				}{envID: env.ID, payload: tun})
 			}
 		}
+		nowUnix := time.Now().UTC().Unix()
 		xrayResRaw, _ := json.Marshal(agenthub.ConfigSyncResultPayload{OK: true, OpID: xrayCfg.OpID, Version: xrayCfg.Version, ConfigHash: xrayCfg.ConfigHash})
-		fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: 1, ActiveEngine: "builtin"})
-		st, raw := postSignedAgent(t, ts.Client(), ts.URL, "/api/agent/report", tok, sec, []agenthub.Envelope{
-			{ID: "r11-x-ack", Type: agenthub.MsgXrayConfigSyncResult, Timestamp: time.Now().UTC().Unix(), ServerID: srv.ID, ReplyTo: xrayCfg.OpID, Payload: xrayResRaw},
-			{ID: "r11-f-ack", Type: agenthub.MsgForwardSyncResult, Timestamp: time.Now().UTC().Unix(), ServerID: srv.ID, Payload: fwdResRaw},
-		})
+		rlAckRaw, _ := json.Marshal(agenthub.RateLimitAckPayload{OK: true, Version: rlPayload.Version, Applied: len(rlPayload.Users)})
+		fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: fwdPayload.Version, ActiveEngine: "relay"})
+		reports := []agenthub.Envelope{
+			{ID: "r11-x-ack", Type: agenthub.MsgXrayConfigSyncResult, Timestamp: nowUnix, ServerID: srv.ID, ReplyTo: xrayCfg.OpID, Payload: xrayResRaw},
+			{ID: "r11-rl-ack", Type: agenthub.MsgRateLimitAck, Timestamp: nowUnix, ServerID: srv.ID, ReplyTo: rlEnvID, Payload: rlAckRaw},
+			{ID: "r11-f-ack", Type: agenthub.MsgForwardSyncResult, Timestamp: nowUnix, ServerID: srv.ID, ReplyTo: fwdEnvID, Payload: fwdResRaw},
+		}
+		for _, tp := range tunPayloads {
+			activeServers := make([]string, 0, len(tp.payload.Servers))
+			for _, s := range tp.payload.Servers {
+				if s.Enabled {
+					activeServers = append(activeServers, s.TunnelID)
+				}
+			}
+			connectedClients := make([]string, 0, len(tp.payload.Clients))
+			for _, c := range tp.payload.Clients {
+				if c.Enabled {
+					connectedClients = append(connectedClients, c.TunnelID)
+				}
+			}
+			tunResRaw, _ := json.Marshal(forward.AgentTunnelSyncResult{
+				OK:               true,
+				Version:          tp.payload.Version,
+				ActiveServers:    activeServers,
+				ConnectedClients: connectedClients,
+			})
+			reports = append(reports, agenthub.Envelope{
+				ID: "r11-t-ack-" + tp.envID, Type: agenthub.MsgTunnelSyncResult, Timestamp: nowUnix, ServerID: srv.ID, ReplyTo: tp.envID, Payload: tunResRaw,
+			})
+		}
+		st, raw := postSignedAgent(t, ts.Client(), ts.URL, "/api/agent/report", tok, sec, reports)
 		if st != http.StatusOK {
 			t.Fatalf("ack report status=%d body=%s", st, string(raw))
 		}

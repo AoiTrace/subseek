@@ -33,6 +33,11 @@ import (
 	"github.com/AoiTrace/subseek/internal/xraywizard"
 )
 
+type pendingRateLimitAck struct {
+	version     int64
+	dirtyBefore int64
+}
+
 // SubseekRuntime holds all wired Subseek control-plane services and background loops.
 type SubseekRuntime struct {
 	Hub           *agenthub.Hub
@@ -49,15 +54,132 @@ type SubseekRuntime struct {
 	Compiler      *XrayConfigCompiler
 	Phase2        *Phase2Runtime
 
-	pkgHook           *delegatingRateLimitHook
-	forwardSvc        atomic.Pointer[forward.Service]
-	outboxWake        chan int64
-	revokeReplayMu    sync.Mutex
-	revokeReplayRun   map[int64]bool
-	spawnMu           sync.Mutex
-	stopping          bool
-	wg                sync.WaitGroup
-	cancel            context.CancelFunc
+	pkgHook          *delegatingRateLimitHook
+	forwardSvc       atomic.Pointer[forward.Service]
+	outboxWake       chan int64
+	rlAckMu          sync.Mutex
+	rlPendingAcks    map[int64][]pendingRateLimitAck
+	outboxInFlightMu sync.Mutex
+	outboxInFlight   map[int64]bool
+	revokeReplayMu   sync.Mutex
+	revokeReplayRun  map[int64]bool
+	spawnMu          sync.Mutex
+	stopping         bool
+	wg               sync.WaitGroup
+	cancel           context.CancelFunc
+}
+
+func (rt *SubseekRuntime) markServerDirtyLogged(ctx context.Context, serverID int64, kind, reason string) error {
+	if rt == nil || rt.ServerStore == nil || serverID <= 0 {
+		return nil
+	}
+	err := rt.ServerStore.MarkServerDirty(ctx, serverID, kind, reason)
+	if err != nil {
+		logger.Warn("Subseek 写入脏同步标记失败", "server_id", serverID, "kind", kind, "reason", reason, "error", err)
+	}
+	return err
+}
+
+func (rt *SubseekRuntime) clearServerDirtyLogged(ctx context.Context, serverID int64, kind string, maxUpdatedAt int64) error {
+	if rt == nil || rt.ServerStore == nil || serverID <= 0 || maxUpdatedAt <= 0 {
+		return nil
+	}
+	err := rt.ServerStore.ClearServerDirty(ctx, serverID, kind, maxUpdatedAt)
+	if err != nil {
+		logger.Warn("Subseek 清理脏同步标记失败", "server_id", serverID, "kind", kind, "max_updated_at", maxUpdatedAt, "error", err)
+	}
+	return err
+}
+
+func (rt *SubseekRuntime) lookupDirtyUpdatedAt(ctx context.Context, serverID int64, kind string) (int64, bool) {
+	if rt == nil || rt.ServerStore == nil || serverID <= 0 {
+		return 0, false
+	}
+	rows, err := rt.ServerStore.ListDirtyServers(ctx, kind)
+	if err != nil {
+		logger.Warn("Subseek 读取脏同步水位失败", "server_id", serverID, "kind", kind, "error", err)
+		return 0, false
+	}
+	for _, r := range rows {
+		if r.ServerID == serverID {
+			return r.UpdatedAt, true
+		}
+	}
+	return 0, false
+}
+
+func (rt *SubseekRuntime) recordPendingRLAck(serverID, version, dirtyBefore int64) {
+	if rt == nil || serverID <= 0 || version <= 0 || dirtyBefore <= 0 {
+		return
+	}
+	rt.rlAckMu.Lock()
+	defer rt.rlAckMu.Unlock()
+	if rt.rlPendingAcks == nil {
+		rt.rlPendingAcks = make(map[int64][]pendingRateLimitAck)
+	}
+	list := rt.rlPendingAcks[serverID]
+	for i := range list {
+		if list[i].version == version {
+			if dirtyBefore > list[i].dirtyBefore {
+				list[i].dirtyBefore = dirtyBefore
+			}
+			return
+		}
+	}
+	list = append(list, pendingRateLimitAck{version: version, dirtyBefore: dirtyBefore})
+	if len(list) > 64 {
+		list = list[len(list)-64:]
+	}
+	rt.rlPendingAcks[serverID] = list
+}
+
+func (rt *SubseekRuntime) consumePendingRLAck(serverID, ackVersion int64) (int64, bool) {
+	if rt == nil || serverID <= 0 || ackVersion <= 0 {
+		return 0, false
+	}
+	rt.rlAckMu.Lock()
+	defer rt.rlAckMu.Unlock()
+	list := rt.rlPendingAcks[serverID]
+	if len(list) == 0 {
+		return 0, false
+	}
+	var (
+		maxBefore int64
+		matched   bool
+		remaining = list[:0]
+	)
+	for _, entry := range list {
+		if entry.version <= ackVersion {
+			matched = true
+			if entry.dirtyBefore > maxBefore {
+				maxBefore = entry.dirtyBefore
+			}
+			continue
+		}
+		remaining = append(remaining, entry)
+	}
+	if len(remaining) == 0 {
+		delete(rt.rlPendingAcks, serverID)
+	} else {
+		cp := make([]pendingRateLimitAck, len(remaining))
+		copy(cp, remaining)
+		rt.rlPendingAcks[serverID] = cp
+	}
+	return maxBefore, matched
+}
+
+func (rt *SubseekRuntime) hasPendingRLAckCovering(serverID, dirtyAt, clientRLVer int64) bool {
+	if rt == nil || serverID <= 0 {
+		return false
+	}
+	rt.rlAckMu.Lock()
+	defer rt.rlAckMu.Unlock()
+	for _, entry := range rt.rlPendingAcks[serverID] {
+		if entry.version > clientRLVer && entry.dirtyBefore >= dirtyAt {
+			return true
+		}
+	}
+	return false
 }
 
 func (rt *SubseekRuntime) trySpawn(fn func()) bool {
@@ -112,9 +234,7 @@ func (rt *SubseekRuntime) NotifyServerConfigChanged(ctx context.Context, serverI
 				if !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
 					logger.Warn("Subseek 配置变更同步 Xray 配置失败", "server_id", serverID, "error", err)
 				}
-				if rt.ServerStore != nil {
-					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "xray_full", err.Error())
-				}
+				_ = rt.markServerDirtyLogged(baseCtx, serverID, "xray_full", err.Error())
 				if !errors.Is(err, agenthub.ErrSyncQueuedOffline) {
 					needFlush = true
 				}
@@ -127,25 +247,22 @@ func (rt *SubseekRuntime) NotifyServerConfigChanged(ctx context.Context, serverI
 		if err != nil {
 			if !isTerminalDispatchErr(err) {
 				logger.Warn("Subseek 配置变更构建限速快照失败", "server_id", serverID, "error", err)
-				if rt.ServerStore != nil {
-					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", err.Error())
-				}
+				_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", err.Error())
 				needFlush = true
 			}
 		} else if _, deliveredLive, err := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); err != nil {
 			if !isTerminalDispatchErr(err) {
 				logger.Warn("Subseek 配置变更推送限速快照失败", "server_id", serverID, "error", err)
-				if rt.ServerStore != nil {
-					_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", err.Error())
-				}
+				_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", err.Error())
 				needFlush = true
 			}
 		} else if !deliveredLive {
-			if rt.ServerStore != nil {
-				_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", "queued_offline")
+			_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", "queued_offline")
+			if wm, ok := rt.lookupDirtyUpdatedAt(baseCtx, serverID, "ratelimit"); ok {
+				rt.recordPendingRLAck(serverID, rlSnap.Version, wm)
 			}
-		} else if rt.ServerStore != nil {
-			_ = rt.ServerStore.ClearServerDirty(baseCtx, serverID, "ratelimit", rlBefore)
+		} else {
+			rt.recordPendingRLAck(serverID, rlSnap.Version, rlBefore)
 		}
 	}
 	if needFlush {
@@ -198,15 +315,18 @@ func (rt *SubseekRuntime) bootstrapAgentSession(ctx context.Context, serverID in
 			rlBefore := time.Now().UTC().UnixNano()
 			if rlSnap, err := buildRateLimitSnapshotForServer(baseCtx, rt.RateLimitSvc, serverID); err == nil && (hasXrayState || hasDirtyRL || len(rlSnap.Users) > 0) {
 				if _, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); (perr != nil && !isTerminalDispatchErr(perr)) || (perr == nil && !deliveredLive) {
-					if rt.ServerStore != nil {
-						reason := "queued_offline"
-						if perr != nil {
-							reason = perr.Error()
-						}
-						_ = rt.ServerStore.MarkServerDirty(baseCtx, serverID, "ratelimit", reason)
+					reason := "queued_offline"
+					if perr != nil {
+						reason = perr.Error()
 					}
-				} else if perr == nil && deliveredLive && rt.ServerStore != nil {
-					_ = rt.ServerStore.ClearServerDirty(baseCtx, serverID, "ratelimit", rlBefore)
+					_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", reason)
+					if perr == nil {
+						if wm, ok := rt.lookupDirtyUpdatedAt(baseCtx, serverID, "ratelimit"); ok {
+							rt.recordPendingRLAck(serverID, rlSnap.Version, wm)
+						}
+					}
+				} else if perr == nil && deliveredLive {
+					rt.recordPendingRLAck(serverID, rlSnap.Version, rlBefore)
 				}
 			}
 		}
@@ -255,31 +375,92 @@ func (rt *SubseekRuntime) releaseRevokeReplay(serverID int64) {
 	rt.revokeReplayMu.Unlock()
 }
 
-func (rt *SubseekRuntime) flushOutbox(ctx context.Context, serverID int64) {
-	if rt == nil || ctx.Err() != nil {
-		return
+func (rt *SubseekRuntime) tryAcquireOutboxServer(serverID int64) bool {
+	rt.outboxInFlightMu.Lock()
+	defer rt.outboxInFlightMu.Unlock()
+	if rt.outboxInFlight == nil {
+		rt.outboxInFlight = make(map[int64]bool)
 	}
-	if fwd := rt.forwardSvc.Load(); fwd != nil {
-		if err := fwd.FlushDirtyServers(ctx); err != nil {
-			logger.Warn("Subseek 补偿冲刷脏转发服务器失败", "error", err)
+	if rt.outboxInFlight[serverID] {
+		return false
+	}
+	rt.outboxInFlight[serverID] = true
+	return true
+}
+
+func (rt *SubseekRuntime) releaseOutboxServer(serverID int64) {
+	rt.outboxInFlightMu.Lock()
+	delete(rt.outboxInFlight, serverID)
+	rt.outboxInFlightMu.Unlock()
+}
+
+func (rt *SubseekRuntime) collectOutboxDirtyServerIDs(ctx context.Context) []int64 {
+	seen := make(map[int64]struct{})
+	if rt.ServerStore != nil {
+		if dirty, err := rt.ServerStore.ListDirtyServers(ctx, ""); err != nil {
+			logger.Warn("Subseek 读取脏同步服务器列表失败", "error", err)
+		} else {
+			for _, d := range dirty {
+				if d.ServerID > 0 {
+					seen[d.ServerID] = struct{}{}
+				}
+			}
 		}
 	}
-	if rt.ServerStore != nil && rt.Compiler != nil {
+	if rt.BillingStore != nil {
+		if pending, err := rt.BillingStore.ListPendingRevocations(ctx, 0); err != nil {
+			logger.Warn("Subseek 读取待重放撤销墓碑列表失败", "error", err)
+		} else {
+			for _, t := range pending {
+				if t.ServerID > 0 {
+					seen[t.ServerID] = struct{}{}
+				}
+			}
+		}
+	}
+	if fwd := rt.forwardSvc.Load(); fwd != nil {
+		if fids, err := fwd.ListDirtyServerIDs(ctx); err != nil {
+			logger.Warn("Subseek 读取脏转发服务器列表失败", "error", err)
+		} else {
+			for _, sid := range fids {
+				if sid > 0 {
+					seen[sid] = struct{}{}
+				}
+			}
+		}
+	}
+	out := make([]int64, 0, len(seen))
+	for sid := range seen {
+		out = append(out, sid)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func (rt *SubseekRuntime) flushOneServerOutbox(ctx context.Context, serverID int64) {
+	if rt == nil || serverID <= 0 || ctx.Err() != nil {
+		return
+	}
+	isPull := false
+	if rt.ServerStore != nil {
+		if srv, gerr := rt.ServerStore.GetServerByID(ctx, serverID); gerr == nil && srv != nil && srv.CommMode == agenthub.CommPull {
+			isPull = true
+		}
+	}
+	if !isPull && rt.ServerStore != nil && rt.Compiler != nil {
 		if dirtyFull, err := rt.ServerStore.ListDirtyServers(ctx, "xray_full"); err != nil {
-			logger.Warn("Subseek 读取脏 Xray 全量配置服务器列表失败", "error", err)
+			logger.Warn("Subseek 读取脏 Xray 全量配置服务器列表失败", "server_id", serverID, "error", err)
 		} else {
 			for _, d := range dirtyFull {
 				if ctx.Err() != nil {
 					return
 				}
-				if serverID > 0 && d.ServerID != serverID {
+				if d.ServerID != serverID {
 					continue
 				}
 				if _, _, serr := rt.Compiler.SyncServerFullConfigConfirmed(ctx, d.ServerID); serr != nil {
 					if isTerminalDispatchErr(serr) {
-						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "xray_full", d.UpdatedAt); cerr != nil {
-							logger.Warn("Subseek 清理终态脏 Xray 全量配置标记失败", "server_id", d.ServerID, "error", cerr)
-						}
+						_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "xray_full", d.UpdatedAt)
 						continue
 					}
 					if !errors.Is(serr, agenthub.ErrSyncQueuedOffline) {
@@ -287,58 +468,54 @@ func (rt *SubseekRuntime) flushOutbox(ctx context.Context, serverID int64) {
 					}
 					continue
 				}
-				if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "xray_full", d.UpdatedAt); cerr != nil {
-					logger.Warn("Subseek 清理脏 Xray 全量配置标记失败", "server_id", d.ServerID, "error", cerr)
-				}
+				_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "xray_full", d.UpdatedAt)
 			}
 		}
 	}
-	if rt.ServerStore != nil && rt.Hub != nil && rt.RateLimitSvc != nil {
+	if !isPull && rt.ServerStore != nil && rt.Hub != nil && rt.RateLimitSvc != nil {
 		if dirtyRL, err := rt.ServerStore.ListDirtyServers(ctx, "ratelimit"); err != nil {
-			logger.Warn("Subseek 读取脏限速服务器列表失败", "error", err)
+			logger.Warn("Subseek 读取脏限速服务器列表失败", "server_id", serverID, "error", err)
 		} else {
 			for _, d := range dirtyRL {
 				if ctx.Err() != nil {
 					return
 				}
-				if serverID > 0 && d.ServerID != serverID {
+				if d.ServerID != serverID {
 					continue
 				}
 				if srv, gerr := rt.ServerStore.GetServerByID(ctx, d.ServerID); errors.Is(gerr, agenthub.ErrServerNotFound) || (gerr == nil && !serverSupportsXrayAndRateLimit(srv)) {
-					if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
-						logger.Warn("Subseek 清理无效脏限速标记失败", "server_id", d.ServerID, "error", cerr)
-					}
+					_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "ratelimit", d.UpdatedAt)
+					continue
+				} else if gerr == nil && srv != nil && srv.CommMode == agenthub.CommPull {
 					continue
 				}
 				snap, serr := buildRateLimitSnapshotForServer(ctx, rt.RateLimitSvc, d.ServerID)
 				if serr != nil {
 					if isTerminalDispatchErr(serr) {
-						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
-							logger.Warn("Subseek 清理终态脏限速标记失败", "server_id", d.ServerID, "error", cerr)
-						}
+						_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "ratelimit", d.UpdatedAt)
 						continue
 					}
 					logger.Warn("Subseek 构建补偿限速快照失败", "server_id", d.ServerID, "error", serr)
 					continue
 				}
-				_, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(ctx, d.ServerID, *snap)
+				_, _, perr := rt.Hub.PushRateLimitsConfirmedDelivery(ctx, d.ServerID, *snap)
 				if perr != nil {
 					if isTerminalDispatchErr(perr) {
-						if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
-							logger.Warn("Subseek 清理终态脏限速标记失败", "server_id", d.ServerID, "error", cerr)
-						}
+						_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "ratelimit", d.UpdatedAt)
 						continue
 					}
 					logger.Warn("Subseek 补偿推送限速快照失败", "server_id", d.ServerID, "error", perr)
 					continue
 				}
-				if !deliveredLive {
-					continue
-				}
-				if cerr := rt.ServerStore.ClearServerDirty(ctx, d.ServerID, "ratelimit", d.UpdatedAt); cerr != nil {
-					logger.Warn("Subseek 清理脏限速标记失败", "server_id", d.ServerID, "error", cerr)
-				}
+				// R4-03: Wait for real ratelimit.ack matching snap.Version before clearing d.UpdatedAt,
+				// for both live WS delivery and queued/HTTP long-poll delivery.
+				rt.recordPendingRLAck(d.ServerID, snap.Version, d.UpdatedAt)
 			}
+		}
+	}
+	if fwd := rt.forwardSvc.Load(); fwd != nil && ctx.Err() == nil {
+		if ferr := fwd.FlushDirtyServer(ctx, serverID); ferr != nil && !errors.Is(ferr, agenthub.ErrSyncQueuedOffline) {
+			logger.Warn("Subseek 补偿冲刷脏转发服务器失败", "server_id", serverID, "error", ferr)
 		}
 	}
 	if rt.BillingSvc != nil && rt.tryAcquireRevokeReplay(serverID) {
@@ -347,6 +524,79 @@ func (rt *SubseekRuntime) flushOutbox(ctx context.Context, serverID int64) {
 			logger.Warn("Subseek 离线撤销墓碑重放失败", "server_id", serverID, "error", rerr)
 		}
 	}
+}
+
+func (rt *SubseekRuntime) dispatchOutboxAsync(ctx context.Context, serverID int64) {
+	if rt == nil || ctx.Err() != nil {
+		return
+	}
+	if serverID > 0 {
+		if !rt.tryAcquireOutboxServer(serverID) {
+			return
+		}
+		if !rt.trySpawn(func() {
+			defer rt.releaseOutboxServer(serverID)
+			fCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			rt.flushOneServerOutbox(fCtx, serverID)
+		}) {
+			rt.releaseOutboxServer(serverID)
+		}
+		return
+	}
+	for _, sid := range rt.collectOutboxDirtyServerIDs(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		if !rt.tryAcquireOutboxServer(sid) {
+			continue
+		}
+		s := sid
+		if !rt.trySpawn(func() {
+			defer rt.releaseOutboxServer(s)
+			fCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			rt.flushOneServerOutbox(fCtx, s)
+		}) {
+			rt.releaseOutboxServer(s)
+		}
+	}
+}
+
+func (rt *SubseekRuntime) flushOutbox(ctx context.Context, serverID int64) {
+	if rt == nil || ctx.Err() != nil {
+		return
+	}
+	if serverID > 0 {
+		if !rt.tryAcquireOutboxServer(serverID) {
+			return
+		}
+		defer rt.releaseOutboxServer(serverID)
+		rt.flushOneServerOutbox(ctx, serverID)
+		return
+	}
+	var wg sync.WaitGroup
+	// R4-03: Flush every dirty server (sync, ratelimit, forward, revocation) concurrently in its own
+	// managed goroutine so one slow server never blocks others.
+	for _, sid := range rt.collectOutboxDirtyServerIDs(ctx) {
+		if ctx.Err() != nil {
+			break
+		}
+		if !rt.tryAcquireOutboxServer(sid) {
+			continue
+		}
+		s := sid
+		wg.Add(1)
+		if !rt.trySpawn(func() {
+			defer wg.Done()
+			defer rt.releaseOutboxServer(s)
+			rt.flushOneServerOutbox(ctx, s)
+		}) {
+			wg.Done()
+			rt.releaseOutboxServer(s)
+		}
+	}
+	wg.Wait()
 }
 
 func composeXrayEmail(inboundTag, credentialEmail string) string {
@@ -574,6 +824,7 @@ func subseekMasterURL() string {
 type hubRateLimitPusher struct {
 	hub         *agenthub.Hub
 	serverStore *agenthub.SQLServerStore
+	onPush      func(ctx context.Context, serverID, version int64, replaceAll, deliveredLive bool, rlBefore int64)
 }
 
 func (p *hubRateLimitPusher) PushRateLimits(ctx context.Context, serverID int64, payload ratelimit.PushPayload) error {
@@ -605,12 +856,18 @@ func (p *hubRateLimitPusher) PushRateLimits(ctx context.Context, serverID int64,
 		Users:        users,
 		RemoveEmails: append([]string(nil), payload.RemoveEmails...),
 	})
+	baseCtx := storage.WithoutTx(ctx)
 	if err != nil && !isTerminalDispatchErr(err) && p.serverStore != nil && serverID > 0 {
-		_ = p.serverStore.MarkServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", err.Error())
+		if merr := p.serverStore.MarkServerDirty(baseCtx, serverID, "ratelimit", err.Error()); merr != nil {
+			logger.Warn("Subseek 写入限速脏标记失败", "server_id", serverID, "error", merr)
+		}
 	} else if err == nil && !deliveredLive && p.serverStore != nil && serverID > 0 {
-		_ = p.serverStore.MarkServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", "queued_offline")
-	} else if err == nil && deliveredLive && payload.ReplaceAll && p.serverStore != nil && serverID > 0 {
-		_ = p.serverStore.ClearServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", rlBefore)
+		if merr := p.serverStore.MarkServerDirty(baseCtx, serverID, "ratelimit", "queued_offline"); merr != nil {
+			logger.Warn("Subseek 写入离线限速脏标记失败", "server_id", serverID, "error", merr)
+		}
+	}
+	if err == nil && payload.ReplaceAll && serverID > 0 && p.onPush != nil {
+		p.onPush(baseCtx, serverID, payload.Version, payload.ReplaceAll, deliveredLive, rlBefore)
 	}
 	return err
 }
@@ -1687,17 +1944,13 @@ func appendUniqueString(list []string, val string) []string {
 	return append(list, val)
 }
 
-func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Service, serverID int64) (*agenthub.RateLimitPushPayload, error) {
-	if rlSvc == nil {
+func toAgentRateLimitPush(snap *ratelimit.PushPayload) *agenthub.RateLimitPushPayload {
+	if snap == nil {
 		return &agenthub.RateLimitPushPayload{
 			Version:    time.Now().UTC().UnixMilli(),
 			ReplaceAll: true,
 			Users:      []agenthub.UserRateLimit{},
-		}, nil
-	}
-	snap, err := rlSvc.BuildServerSnapshot(ctx, serverID)
-	if err != nil {
-		return nil, err
+		}
 	}
 	users := make([]agenthub.UserRateLimit, 0, len(snap.Users))
 	for _, u := range snap.Users {
@@ -1715,7 +1968,18 @@ func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Servi
 		Version:    snap.Version,
 		ReplaceAll: true,
 		Users:      users,
-	}, nil
+	}
+}
+
+func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Service, serverID int64) (*agenthub.RateLimitPushPayload, error) {
+	if rlSvc == nil {
+		return toAgentRateLimitPush(nil), nil
+	}
+	snap, err := rlSvc.BuildServerSnapshot(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	return toAgentRateLimitPush(snap), nil
 }
 
 func resolveBillingMultiplier(_ *sql.DB, billingStore *billing.SQLStore) ledger.BillingResolver {
@@ -1828,7 +2092,8 @@ func wireSubseekServices(
 		WithBillingStore(billingStore)
 
 	// 4. RateLimit service (SpeedMonitor + dynamic ratelimit.push bridge).
-	rlSvc := ratelimit.NewService(rlStore, &hubRateLimitPusher{hub: hub, serverStore: serverStore})
+	rlPusher := &hubRateLimitPusher{hub: hub, serverStore: serverStore}
+	rlSvc := ratelimit.NewService(rlStore, rlPusher)
 
 	// 5. Billing service (multi-package carpooling + confirmed delta upsert/remove + RateLimitHook).
 	pkgHook := &delegatingRateLimitHook{base: rlSvc}
@@ -1838,28 +2103,105 @@ func wireSubseekServices(
 		billing.WithRateLimitHook(pkgHook),
 	)
 	rt := &SubseekRuntime{
-		Hub:           hub,
-		ServerStore:   serverStore,
-		InboundStore:  inboundStore,
-		UserExitStore: userExitStore,
-		NodeSyncer:    nodeSyncer,
-		BillingSvc:    billingSvc,
-		RateLimitSvc:  rlSvc,
-		BillingStore:  billingStore,
-		Compiler:      compiler,
-		pkgHook:       pkgHook,
-		outboxWake:    make(chan int64, 64),
-		cancel:        bgCancel,
+		Hub:            hub,
+		ServerStore:    serverStore,
+		InboundStore:   inboundStore,
+		UserExitStore:  userExitStore,
+		NodeSyncer:     nodeSyncer,
+		BillingSvc:     billingSvc,
+		RateLimitSvc:   rlSvc,
+		BillingStore:   billingStore,
+		Compiler:       compiler,
+		pkgHook:        pkgHook,
+		outboxWake:     make(chan int64, 64),
+		rlPendingAcks:  make(map[int64][]pendingRateLimitAck),
+		outboxInFlight: make(map[int64]bool),
+		cancel:         bgCancel,
 	}
+	rlPusher.onPush = func(ctx context.Context, serverID, version int64, replaceAll, deliveredLive bool, rlBefore int64) {
+		if !replaceAll {
+			return
+		}
+		if deliveredLive {
+			rt.recordPendingRLAck(serverID, version, rlBefore)
+			return
+		}
+		if wm, ok := rt.lookupDirtyUpdatedAt(ctx, serverID, "ratelimit"); ok {
+			rt.recordPendingRLAck(serverID, version, wm)
+		}
+	}
+	markRLDirtyInTx := func(ctx context.Context, serverIDs []int64, reason string) error {
+		for _, sid := range serverIDs {
+			if sid <= 0 {
+				continue
+			}
+			srv, gerr := serverStore.GetServerByID(ctx, sid)
+			if errors.Is(gerr, agenthub.ErrServerNotFound) {
+				continue
+			}
+			if gerr != nil {
+				return gerr
+			}
+			if !serverSupportsXrayAndRateLimit(srv) {
+				continue
+			}
+			if _, verr := rlStore.NextVersion(ctx, sid); verr != nil {
+				return verr
+			}
+			if merr := serverStore.MarkServerDirty(ctx, sid, "ratelimit", reason); merr != nil {
+				return merr
+			}
+		}
+		return nil
+	}
+	rlSvc.SetDirtyMarker(markRLDirtyInTx)
+	rlSvc.SetPostCommitDispatcher(func(fn func()) { rt.trySpawn(fn) })
+	billingSvc.SetDirtyMarker(markRLDirtyInTx)
+	billingSvc.SetPostCommitDispatcher(func(fn func()) { rt.trySpawn(fn) })
+
 	clearXrayFullDirtyIfCurrent := func(ctx context.Context, serverID, appliedVer int64, gotHash string) {
 		srv, err := serverStore.GetServerByID(ctx, serverID)
 		if err != nil {
 			return
 		}
 		if srv.ConfigVersion <= appliedVer && strings.TrimSpace(srv.LastConfigHash) == strings.TrimSpace(gotHash) {
-			_ = serverStore.ClearServerDirty(ctx, serverID, "xray_full", math.MaxInt64)
+			_ = rt.clearServerDirtyLogged(ctx, serverID, "xray_full", math.MaxInt64)
 		}
 	}
+	hub.OnRateLimitAck(func(serverID int64, ack agenthub.RateLimitAckPayload) {
+		if bgCtx.Err() != nil {
+			return
+		}
+		cbCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
+		defer cancel()
+		if !ack.OK {
+			errMsg := strings.TrimSpace(ack.Error)
+			if errMsg == "" {
+				errMsg = "ratelimit_ack_rejected"
+			}
+			_ = rt.markServerDirtyLogged(cbCtx, serverID, "ratelimit", errMsg)
+			return
+		}
+		if ack.Version <= 0 {
+			return
+		}
+		if maxBefore, ok := rt.consumePendingRLAck(serverID, ack.Version); ok {
+			_ = rt.clearServerDirtyLogged(cbCtx, serverID, "ratelimit", maxBefore)
+		}
+	})
+	hub.OnXrayModeSwitchSuccess(func(serverID int64, _ string, _ bool) {
+		if bgCtx.Err() != nil {
+			return
+		}
+		rt.trySpawn(func() {
+			if bgCtx.Err() != nil {
+				return
+			}
+			syncCtx, cancel := context.WithTimeout(bgCtx, 20*time.Second)
+			defer cancel()
+			rt.NotifyServerConfigChanged(syncCtx, serverID)
+		})
+	})
 	compiler.SetOnFullSyncApplied(func(ctx context.Context, serverID int64, appliedVer, expectedVer int64, gotHash, wantHash string, snapshotSeq int64) {
 		if err := billingSvc.AcknowledgeFullConfigSnapshot(ctx, serverID, appliedVer, expectedVer, gotHash, wantHash, snapshotSeq); err != nil {
 			logger.Warn("Subseek 全量同步确认回写计费状态失败", "server_id", serverID, "version", appliedVer, "error", err)
@@ -1935,6 +2277,7 @@ func wireSubseekServices(
 		}
 		baseCtx := storage.WithoutTx(ctx)
 		var hasDirtyFull, hasDirtyRL bool
+		var dirtyRLAt int64
 		if dirty, err := serverStore.ListDirtyServers(baseCtx, ""); err == nil {
 			for _, d := range dirty {
 				if d.ServerID != srv.ID {
@@ -1945,6 +2288,7 @@ func wireSubseekServices(
 					hasDirtyFull = true
 				case "ratelimit":
 					hasDirtyRL = true
+					dirtyRLAt = d.UpdatedAt
 				}
 			}
 		}
@@ -1975,8 +2319,16 @@ func wireSubseekServices(
 				_, _, _ = compiler.SyncServerFullConfigConfirmed(baseCtx, srv.ID)
 			}
 			if hasDirtyRL || coldBoot {
+				rlBefore := dirtyRLAt
+				if rlBefore <= 0 {
+					rlBefore = time.Now().UTC().UnixNano()
+				}
 				if rlSnap, serr := buildRateLimitSnapshotForServer(baseCtx, rlSvc, srv.ID); serr == nil && (hasDirtyRL || hasXrayState || len(rlSnap.Users) > 0) {
-					_, _, _ = hub.PushRateLimitsConfirmedDelivery(baseCtx, srv.ID, *rlSnap)
+					if _, _, perr := hub.PushRateLimitsConfirmedDelivery(baseCtx, srv.ID, *rlSnap); perr != nil && !isTerminalDispatchErr(perr) {
+						_ = rt.markServerDirtyLogged(baseCtx, srv.ID, "ratelimit", perr.Error())
+					} else if perr == nil && rlBefore > 0 {
+						rt.recordPendingRLAck(srv.ID, rlSnap.Version, rlBefore)
+					}
 				}
 			}
 			if coldBoot && !needXrayFull && billingSvc != nil {
@@ -1987,19 +2339,9 @@ func wireSubseekServices(
 			_ = fwd.HydrateServerOutbox(baseCtx, srv.ID, coldBoot)
 		}
 	})
-	hub.OnQueueDrained(func(ctx context.Context, srv *agenthub.ServerRecord, cmds []agenthub.Envelope) {
-		if srv == nil || len(cmds) == 0 {
-			return
-		}
-		nowNano := time.Now().UTC().UnixNano()
-		for _, env := range cmds {
-			if env.Type == agenthub.MsgRateLimitPush && len(env.Payload) > 0 {
-				var p agenthub.RateLimitPushPayload
-				if json.Unmarshal(env.Payload, &p) == nil && p.ReplaceAll {
-					_ = serverStore.ClearServerDirty(storage.WithoutTx(ctx), srv.ID, "ratelimit", nowNano)
-				}
-			}
-		}
+	hub.OnQueueDrained(func(_ context.Context, _ *agenthub.ServerRecord, _ []agenthub.Envelope) {
+		// R4-03: Never clear "ratelimit" dirty merely upon draining commandQueue;
+		// wait for real ratelimit.ack matching the dispatched ReplaceAll version.
 	})
 
 	// 6. 8-dimension Traffic Ledger service with offline IP2Region fallback and multiplier resolver.
@@ -2052,10 +2394,36 @@ func wireSubseekServices(
 		if cerr != nil {
 			return nil, cerr
 		}
-		rlBefore := time.Now().UTC().UnixNano()
-		rlSnap, rlErr := buildRateLimitSnapshotForServer(ctx, rlSvc, serverID)
-		if rlErr == nil && rlSnap != nil && rlSnap.ReplaceAll {
-			_ = serverStore.ClearServerDirty(storage.WithoutTx(ctx), serverID, "ratelimit", rlBefore)
+		baseCtx := storage.WithoutTx(ctx)
+		clientRLVer, hasClientRLVer := agenthub.PullRateLimitVersionFromContext(ctx)
+		if hasClientRLVer && clientRLVer > 0 {
+			if maxBefore, ok := rt.consumePendingRLAck(serverID, clientRLVer); ok {
+				_ = rt.clearServerDirtyLogged(baseCtx, serverID, "ratelimit", maxBefore)
+			}
+		}
+		dirtyRLAt, hasDirtyRL := rt.lookupDirtyUpdatedAt(baseCtx, serverID, "ratelimit")
+		var rlSnap *agenthub.RateLimitPushPayload
+		if rlSvc != nil {
+			curVer, curErr := rlSvc.CurrentVersion(baseCtx, serverID)
+			if curErr != nil {
+				return nil, curErr
+			}
+			var (
+				snap  *ratelimit.PushPayload
+				rlErr error
+			)
+			if hasDirtyRL && hasClientRLVer && clientRLVer >= curVer && !rt.hasPendingRLAckCovering(serverID, dirtyRLAt, clientRLVer) {
+				snap, rlErr = rlSvc.BuildServerSnapshot(baseCtx, serverID)
+			} else {
+				snap, rlErr = rlSvc.BuildServerSnapshotReadOnly(baseCtx, serverID)
+			}
+			if rlErr != nil {
+				return nil, rlErr
+			}
+			rlSnap = toAgentRateLimitPush(snap)
+			if hasDirtyRL {
+				rt.recordPendingRLAck(serverID, rlSnap.Version, dirtyRLAt)
+			}
 		}
 		xrayStopped := false
 		if snap, ok := hub.GetLiveSnapshot(serverID); ok && (snap.HasHeartbeat || snap.HasPullXrayStatus) && !snap.Metrics.XrayRunning && (srv.ConfigVersion > 0 || hasEnabledInbounds(ctx, serverID)) {
@@ -2345,13 +2713,9 @@ func wireSubseekServices(
 			case <-bgCtx.Done():
 				return
 			case sid := <-rt.outboxWake:
-				fCtx, fCancel := context.WithTimeout(bgCtx, 15*time.Second)
-				rt.flushOutbox(fCtx, sid)
-				fCancel()
+				rt.dispatchOutboxAsync(bgCtx, sid)
 			case <-ticker.C:
-				fCtx, fCancel := context.WithTimeout(bgCtx, 15*time.Second)
-				rt.flushOutbox(fCtx, 0)
-				fCancel()
+				rt.dispatchOutboxAsync(bgCtx, 0)
 			}
 		}
 	})

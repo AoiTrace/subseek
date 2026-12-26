@@ -11,7 +11,7 @@ import (
 // issue #116: AnyTLS + REALITY。该组合只有 sing-box 支持,
 // mihomo 官方声明不支持且不打算支持, 因此 clash/stash/loon 必须剔除该节点。
 func TestAnyTLSRealityIssue116(t *testing.T) {
-	uri := "anytls://L16Dwc8pK4fp1xeOK@38.1.2.3:20000?sni=www.example.com&fp=chrome" +
+	uri := "anytls://anytls_demo_secret@198.51.100.38:20000?sni=www.example.com&fp=chrome" +
 		"&security=reality&pbk=0WxD-SzAKKrjqiubZJ3o&sid=e1f7bbf1#AnyTLS-REALITY"
 
 	node, err := ParseProxyURL(uri)
@@ -81,7 +81,7 @@ func TestAnyTLSRealityIssue116(t *testing.T) {
 
 // 普通 AnyTLS(无 REALITY)不受影响, 各客户端照常下发。
 func TestAnyTLSWithoutRealityStillDelivered(t *testing.T) {
-	node, err := ParseProxyURL("anytls://pw@38.1.2.3:20000?sni=www.example.com#AnyTLS")
+	node, err := ParseProxyURL("anytls://pw@198.51.100.38:20000?sni=www.example.com#AnyTLS")
 	if err != nil {
 		t.Fatalf("解析失败: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestAnyTLSWithoutRealityStillDelivered(t *testing.T) {
 // 往返: AnyTLS+REALITY 节点导出成 anytls:// 再解析回来, REALITY 不能丢。
 func TestAnyTLSRealityURIRoundTrip(t *testing.T) {
 	const pbk, sid = "0WxD-SzAKKrjqiubZJ3o", "e1f7bbf1"
-	node, err := ParseProxyURL("anytls://pw@38.1.2.3:20000?sni=www.example.com" +
+	node, err := ParseProxyURL("anytls://pw@198.51.100.38:20000?sni=www.example.com" +
 		"&security=reality&pbk=" + pbk + "&sid=" + sid + "#N")
 	if err != nil {
 		t.Fatalf("首次解析失败: %v", err)

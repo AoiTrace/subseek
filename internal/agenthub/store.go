@@ -30,17 +30,6 @@ func isUniqueConstraintError(err error) bool {
 	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint failed: unique")
 }
 
-func normalizeReportedXrayMode(mode string) string {
-	switch strings.TrimSpace(mode) {
-	case XrayEmbedded:
-		return XrayEmbedded
-	case XrayExternal:
-		return XrayExternal
-	default:
-		return ""
-	}
-}
-
 // ServerStore is the consumer storage interface decoupled from internal/storage.
 type ServerStore interface {
 	ListServerGroups(ctx context.Context) ([]ServerGroupRecord, error)
@@ -59,6 +48,7 @@ type ServerStore interface {
 	TouchServerPresence(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode string, lastSeen time.Time) error
 	UpdateServerHeartbeat(ctx context.Context, id int64, status, agentVersion, xrayVersion, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error
 	UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode, capsJSON string, configVersion int64, lastSeen time.Time) error
+	UpdateServerXrayMode(ctx context.Context, serverID int64, xrayMode string) error
 	AddServerTraffic(ctx context.Context, id int64, upDelta, downDelta int64) error
 	IncrementConfigVersion(ctx context.Context, id int64) (int64, error)
 	EnsureFullConfigVersion(ctx context.Context, serverID int64, configHash string) (version int64, changed bool, err error)
@@ -616,40 +606,37 @@ func (s *SQLServerStore) UpdateServerStatus(ctx context.Context, id int64, statu
 	return err
 }
 
-func (s *SQLServerStore) TouchServerPresence(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode string, lastSeen time.Time) error {
+func (s *SQLServerStore) TouchServerPresence(ctx context.Context, id int64, agentVersion, xrayVersion, _ string, lastSeen time.Time) error {
 	now := time.Now().UTC()
 	agentVersion = strings.TrimSpace(agentVersion)
 	xrayVersion = strings.TrimSpace(xrayVersion)
-	xrayMode = normalizeReportedXrayMode(xrayMode)
+	// Never overwrite authoritative admin servers.xray_mode from agent presence reports (R4-04).
 	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE servers SET
 			status = ?,
 			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
 			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
-			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
 			last_seen_at = ?,
 			updated_at = ?
 		WHERE id = ?`,
 		StatusOnline,
 		agentVersion, agentVersion,
 		xrayVersion, xrayVersion,
-		xrayMode, xrayMode,
 		lastSeen.UTC(), now, id,
 	)
 	return err
 }
 
-func (s *SQLServerStore) UpdateServerHeartbeat(ctx context.Context, id int64, status, agentVersion, xrayVersion, xrayMode, metricsJSON string, configVersion int64, lastSeen time.Time) error {
+func (s *SQLServerStore) UpdateServerHeartbeat(ctx context.Context, id int64, status, agentVersion, xrayVersion, _, metricsJSON string, configVersion int64, lastSeen time.Time) error {
 	now := time.Now().UTC()
 	agentVersion = strings.TrimSpace(agentVersion)
 	xrayVersion = strings.TrimSpace(xrayVersion)
-	xrayMode = normalizeReportedXrayMode(xrayMode)
+	// Never overwrite authoritative admin servers.xray_mode from agent heartbeats (R4-04).
 	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE servers SET
 			status = ?,
 			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
 			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
-			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
 			metrics_json = ?,
 			last_seen_at = ?,
 			updated_at = ?
@@ -657,24 +644,22 @@ func (s *SQLServerStore) UpdateServerHeartbeat(ctx context.Context, id int64, st
 		status,
 		agentVersion, agentVersion,
 		xrayVersion, xrayVersion,
-		xrayMode, xrayMode,
 		metricsJSON, lastSeen.UTC(), now, id,
 	)
 	_ = configVersion
 	return err
 }
 
-func (s *SQLServerStore) UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, xrayMode, capsJSON string, configVersion int64, lastSeen time.Time) error {
+func (s *SQLServerStore) UpdateServerRegister(ctx context.Context, id int64, agentVersion, xrayVersion, _, capsJSON string, configVersion int64, lastSeen time.Time) error {
 	now := time.Now().UTC()
 	agentVersion = strings.TrimSpace(agentVersion)
 	xrayVersion = strings.TrimSpace(xrayVersion)
-	xrayMode = normalizeReportedXrayMode(xrayMode)
+	// Never overwrite authoritative admin servers.xray_mode from agent register reports (R4-04).
 	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
 		`UPDATE servers SET
 			status = ?,
 			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
 			xray_version = CASE WHEN ? != '' THEN ? ELSE xray_version END,
-			xray_mode = CASE WHEN xray_mode = 'disabled' OR role IN ('monitor_only', 'lite_landing') THEN xray_mode WHEN ? IN ('embedded', 'external') THEN ? ELSE xray_mode END,
 			capabilities_json = ?,
 			last_seen_at = ?,
 			updated_at = ?
@@ -682,11 +667,28 @@ func (s *SQLServerStore) UpdateServerRegister(ctx context.Context, id int64, age
 		StatusOnline,
 		agentVersion, agentVersion,
 		xrayVersion, xrayVersion,
-		xrayMode, xrayMode,
 		capsJSON, lastSeen.UTC(), now, id,
 	)
 	_ = configVersion
 	return err
+}
+
+func (s *SQLServerStore) UpdateServerXrayMode(ctx context.Context, serverID int64, xrayMode string) error {
+	if err := ValidateXrayMode(xrayMode); err != nil {
+		return err
+	}
+	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx,
+		`UPDATE servers SET xray_mode = ?, updated_at = ? WHERE id = ?`,
+		xrayMode, time.Now().UTC(), serverID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrServerNotFound
+	}
+	return nil
 }
 
 func (s *SQLServerStore) AddServerTraffic(ctx context.Context, id int64, upDelta, downDelta int64) error {

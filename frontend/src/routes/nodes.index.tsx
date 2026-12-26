@@ -61,8 +61,6 @@ import {
 } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
-import CaidanIcon from '@/assets/icons/125.svg'
-import CaidanWIcon from '@/assets/icons/250.svg'
 import ExchangeIcon from '@/assets/icons/exchange.svg'
 import IpIcon from '@/assets/icons/ip.svg'
 import { useAuthStore } from '@/stores/auth-store'
@@ -743,18 +741,6 @@ function NodesPage() {
 
   const [input, setInput] = useState('')
   const [subscriptionUrl, setSubscriptionUrl] = useState('')
-  const [easterEggOpen, setEasterEggOpen] = useState(false)
-  const easterEggLine = useMemo(() => {
-    const lines = input.split('\n')
-    for (let i = 0; i < lines.length; i++) {
-      if (/125|250/.test(lines[i])) return i
-    }
-    return -1
-  }, [input])
-  const showSubEasterEgg = useMemo(
-    () => /125|250/.test(subscriptionUrl),
-    [subscriptionUrl]
-  )
   const [userAgent, setUserAgent] = useState<string>('clash.meta')
   const [customUserAgent, setCustomUserAgent] = useState<string>('')
   const [tempNodes, setTempNodes] = useState<TempNode[]>([])
@@ -3929,32 +3915,6 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
                           onChange={(e) => setInput(e.target.value)}
                           className='min-h-[200px] font-mono text-sm'
                         />
-                        {easterEggLine >= 0 && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <button
-                                type='button'
-                                className='text-primary absolute right-2 z-10 animate-bounce cursor-pointer transition-transform hover:scale-125'
-                                style={{ top: `${8 + easterEggLine * 20}px` }}
-                                onClick={() => setEasterEggOpen(true)}
-                              >
-                                <img
-                                  src={CaidanIcon}
-                                  alt=''
-                                  className='h-[62.5px] w-[62.5px] dark:hidden'
-                                />
-                                <img
-                                  src={CaidanWIcon}
-                                  alt=''
-                                  className='hidden h-[62.5px] w-[62.5px] dark:block'
-                                />
-                              </button>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              恭喜你，触发了一个彩蛋！
-                            </TooltipContent>
-                          </Tooltip>
-                        )}
                       </div>
                       <div className='space-y-2'>
                         <Label
@@ -4040,31 +4000,6 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
                             onChange={handleSubscriptionUrlChange}
                             className='font-mono text-sm'
                           />
-                          {showSubEasterEgg && (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type='button'
-                                  className='text-primary absolute top-1/2 right-2 z-10 -translate-y-1/2 animate-bounce cursor-pointer transition-transform hover:scale-125'
-                                  onClick={() => setEasterEggOpen(true)}
-                                >
-                                  <img
-                                    src={CaidanIcon}
-                                    alt=''
-                                    className='h-[62.5px] w-[62.5px] dark:hidden'
-                                  />
-                                  <img
-                                    src={CaidanWIcon}
-                                    alt=''
-                                    className='hidden h-[62.5px] w-[62.5px] dark:block'
-                                  />
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                恭喜你，触发了一个彩蛋！
-                              </TooltipContent>
-                            </Tooltip>
-                          )}
                         </div>
                         <p className='text-muted-foreground text-xs'>
                           请输入 Clash 订阅链接，系统将自动获取并解析节点
@@ -10251,32 +10186,6 @@ vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
           </Button>
         </div>
       )}
-
-      {/* 小笨蛋修一专属彩蛋dialog */}
-      <Dialog open={easterEggOpen} onOpenChange={setEasterEggOpen}>
-        <DialogContent className='flex h-[85vh] !w-screen !max-w-screen flex-col p-0 sm:!w-[700px] sm:!max-w-[700px]'>
-          <DialogHeader className='flex-shrink-0 px-6 pt-6 pb-2'>
-            <DialogTitle>
-              <img
-                src={CaidanIcon}
-                alt=''
-                className='mr-2 inline h-5 w-5 dark:hidden'
-              />
-              <img
-                src={CaidanWIcon}
-                alt=''
-                className='mr-2 hidden inline h-5 w-5 dark:inline'
-              />
-              彩蛋
-            </DialogTitle>
-          </DialogHeader>
-          <iframe
-            src='https://103.73.220.250'
-            className='w-full flex-1 border-0'
-            sandbox='allow-scripts allow-same-origin allow-forms'
-          />
-        </DialogContent>
-      </Dialog>
 
       <NodeProbeDialog open={nodeProbeOpen} onOpenChange={setNodeProbeOpen} />
       <HideNodesDialog

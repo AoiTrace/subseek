@@ -18,13 +18,13 @@ func TestClashProxyMissingFields(t *testing.T) {
 		proxy map[string]any
 		want  []string
 	}{
-		{"完整节点", map[string]any{"name": "HK", "type": "vless", "server": "1.2.3.4", "port": float64(443)}, nil},
-		{"port 是 int(代码里直接赋值的)", map[string]any{"name": "HK", "type": "vless", "server": "1.2.3.4", "port": 443}, nil},
-		{"port 是字符串", map[string]any{"name": "HK", "type": "ss", "server": "1.2.3.4", "port": "8388"}, nil},
-		{"hysteria2 端口跳跃只有 ports", map[string]any{"name": "HY", "type": "hysteria2", "server": "1.2.3.4", "ports": "20000-30000"}, nil},
-		{"mieru 只有 port-range", map[string]any{"name": "MR", "type": "mieru", "server": "1.2.3.4", "port-range": "2090-2099"}, nil},
-		{"只有 server 的半个节点", map[string]any{"server": "209.248.57.93", "uuid": "u"}, []string{"name", "type", "port"}},
-		{"port 为 0", map[string]any{"name": "HK", "type": "vless", "server": "1.2.3.4", "port": float64(0)}, []string{"port"}},
+		{"完整节点", map[string]any{"name": "HK", "type": "vless", "server": "198.51.100.21", "port": float64(443)}, nil},
+		{"port 是 int(代码里直接赋值的)", map[string]any{"name": "HK", "type": "vless", "server": "198.51.100.21", "port": 443}, nil},
+		{"port 是字符串", map[string]any{"name": "HK", "type": "ss", "server": "198.51.100.21", "port": "8388"}, nil},
+		{"hysteria2 端口跳跃只有 ports", map[string]any{"name": "HY", "type": "hysteria2", "server": "198.51.100.21", "ports": "20000-30000"}, nil},
+		{"mieru 只有 port-range", map[string]any{"name": "MR", "type": "mieru", "server": "198.51.100.21", "port-range": "2090-2099"}, nil},
+		{"只有 server 的半个节点", map[string]any{"server": "198.51.100.20", "uuid": "u"}, []string{"name", "type", "port"}},
+		{"port 为 0", map[string]any{"name": "HK", "type": "vless", "server": "198.51.100.21", "port": float64(0)}, []string{"port"}},
 		{"空白 name / server", map[string]any{"name": " ", "type": "vless", "server": "", "port": float64(443)}, []string{"name", "server"}},
 		// #135:Tailscale 组网节点没有 server / port,不能当残缺剔掉
 		{"tailscale 节点", map[string]any{"name": "Tailscale-unraid", "type": "tailscale", "auth-key": "tskey-auth-x", "hostname": "mihomo-node", "udp": true}, nil},
@@ -67,15 +67,15 @@ func TestDropIncompleteProxiesFromStaticSubscription(t *testing.T) {
 	src := []byte(`proxies:
   - name: HK
     type: ss
-    server: 1.2.3.4
+    server: 198.51.100.21
     port: 443
     cipher: aes-128-gcm
     password: a
   - name: Broken
-    server: 5.6.7.8
+    server: 198.51.100.22
   - name: JP
     type: vless
-    server: 9.9.9.9
+    server: 203.0.113.9
     port: 443
     uuid: u
 proxy-groups:
@@ -105,20 +105,20 @@ rules:
 	}
 
 	// 没有残缺节点:原字节原样返回,不重新序列化
-	clean := []byte("proxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n")
+	clean := []byte("proxies:\n  - name: HK\n    type: ss\n    server: 198.51.100.21\n    port: 443\n")
 	if got := dropIncompleteProxiesFromStaticSubscription(clean); string(got) != string(clean) {
 		t.Fatalf("完整订阅不该被改写:\n%s", got)
 	}
 
 	// 全部残缺:只剩占位节点
-	allBroken := []byte("proxies:\n  - name: A\n    server: 1.2.3.4\n  - name: B\n    type: ss\n")
+	allBroken := []byte("proxies:\n  - name: A\n    server: 198.51.100.21\n  - name: B\n    type: ss\n")
 	names, _ = parseProxiesAndGroups(t, dropIncompleteProxiesFromStaticSubscription(allBroken))
 	if !reflect.DeepEqual(names, []string{noAvailableNodeName}) {
 		t.Fatalf("全部残缺时应只剩占位节点,得到 %v", names)
 	}
 
 	// 非 YAML 内容(如 Surge 原始文本)不动
-	raw := []byte("[Proxy]\nHK = ss, 1.2.3.4, 443\n")
+	raw := []byte("[Proxy]\nHK = ss, 198.51.100.21, 443\n")
 	if got := dropIncompleteProxiesFromStaticSubscription(raw); string(got) != string(raw) {
 		t.Fatalf("非 YAML 内容不该被改写:\n%s", got)
 	}
@@ -154,7 +154,7 @@ func TestGenerateFromSelectedTagsDropsIncompleteAndFallsBackToPlaceholder(t *tes
 	h := NewSubscriptionHandlerConcrete(repo, t.TempDir())
 	file := storage.SubscribeFile{Name: "agg", SelectedTags: []string{"test"}}
 
-	createProxyCompleteTestNode(t, repo, "Broken", `{"server":"5.6.7.8"}`)
+	createProxyCompleteTestNode(t, repo, "Broken", `{"server":"198.51.100.22"}`)
 	out, err := h.generateFromSelectedTags(context.Background(), "admin", file)
 	if err != nil {
 		t.Fatalf("generateFromSelectedTags: %v", err)
@@ -167,7 +167,7 @@ func TestGenerateFromSelectedTagsDropsIncompleteAndFallsBackToPlaceholder(t *tes
 		t.Fatalf("PROXY 组 = %v", groups["PROXY"])
 	}
 
-	createProxyCompleteTestNode(t, repo, "HK", `{"name":"HK","type":"ss","server":"1.2.3.4","port":443,"cipher":"aes-128-gcm","password":"a"}`)
+	createProxyCompleteTestNode(t, repo, "HK", `{"name":"HK","type":"ss","server":"198.51.100.21","port":443,"cipher":"aes-128-gcm","password":"a"}`)
 	out, err = h.generateFromSelectedTags(context.Background(), "admin", file)
 	if err != nil {
 		t.Fatalf("generateFromSelectedTags: %v", err)
@@ -185,7 +185,7 @@ func TestGenerateFromTemplateDropsIncompleteAndFallsBackToPlaceholder(t *testing
 	h := NewSubscriptionHandlerConcrete(repo, t.TempDir())
 	file := storage.SubscribeFile{Name: "tpl", TemplateFilename: "redirhost__v3.yaml"}
 
-	createProxyCompleteTestNode(t, repo, "Broken", `{"server":"5.6.7.8"}`)
+	createProxyCompleteTestNode(t, repo, "Broken", `{"server":"198.51.100.22"}`)
 	out, err := h.generateFromTemplate(context.Background(), "admin", file)
 	if err != nil {
 		t.Fatalf("generateFromTemplate: %v", err)
@@ -195,7 +195,7 @@ func TestGenerateFromTemplateDropsIncompleteAndFallsBackToPlaceholder(t *testing
 		t.Fatalf("全是残缺节点时应只剩占位节点,得到 %v", names)
 	}
 
-	createProxyCompleteTestNode(t, repo, "HK", `{"name":"HK","type":"ss","server":"1.2.3.4","port":443,"cipher":"aes-128-gcm","password":"a"}`)
+	createProxyCompleteTestNode(t, repo, "HK", `{"name":"HK","type":"ss","server":"198.51.100.21","port":443,"cipher":"aes-128-gcm","password":"a"}`)
 	out, err = h.generateFromTemplate(context.Background(), "admin", file)
 	if err != nil {
 		t.Fatalf("generateFromTemplate: %v", err)

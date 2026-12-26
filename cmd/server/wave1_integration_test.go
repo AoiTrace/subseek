@@ -1056,8 +1056,10 @@ func TestWave1_C07StatsReportAckStrictlyAfterBillingCommitAndNoDeadlock(t *testi
 		t.Fatal(err)
 	}
 
-	// Wait for stats.report_ack. At the exact moment it arrives, billing AND ledger MUST already be committed,
-	// AND the remove_users WS RPC must have completed without deadlocking wsReadPump.
+	// Wait for stats.report_ack. At the exact moment it arrives, billing (status=exhausted, billed=1200,
+	// durable revocation tombstone) AND ledger MUST already be committed without deadlocking wsReadPump.
+	// Per R3-02 + R4-03, the remote remove_users WS RPC runs asynchronously via the post-commit dispatcher
+	// so RunInStatsTx commit hooks never block on network I/O.
 	startWait := time.Now()
 	ackEnv := agent.waitFor(t, agenthub.MsgStatsReportAck, 3*time.Second)
 	var ack agenthub.StatsReportAckPayload
@@ -1072,8 +1074,8 @@ func TestWave1_C07StatsReportAckStrictlyAfterBillingCommitAndNoDeadlock(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if upAfter.Status != billing.StatusExhausted || upAfter.TrafficBilled != 1200 || !upAfter.CredentialsSynced {
-		t.Fatalf("expected billing exhausted+committed+synced BEFORE stats.report_ack, got status=%s billed=%d synced=%v",
+	if upAfter.Status != billing.StatusExhausted || upAfter.TrafficBilled != 1200 {
+		t.Fatalf("expected billing exhausted+committed BEFORE stats.report_ack, got status=%s billed=%d synced=%v",
 			upAfter.Status, upAfter.TrafficBilled, upAfter.CredentialsSynced)
 	}
 	page, err := rt.LedgerSvc.QueryLedger(ctx, ledger.Filter{Dimension: ledger.DimUser, Page: 1, PageSize: 20})
@@ -1089,10 +1091,14 @@ func TestWave1_C07StatsReportAckStrictlyAfterBillingCommitAndNoDeadlock(t *testi
 	if !foundLedger {
 		t.Fatalf("expected ledger row (billed=1200) committed BEFORE stats.report_ack, got %+v", page.Rows)
 	}
-	mu.Lock()
-	hits := syncHits
-	mu.Unlock()
-	if hits < 3 {
-		t.Fatalf("expected full + upsert + remove confirmed syncs without deadlock, got %d", hits)
-	}
+	waitForCondition(t, 2*time.Second, "async post-commit revocation converges credentials_synced and syncHits", func() bool {
+		u, uerr := rt.BillingSvc.GetUserPackage(ctx, up.ID)
+		if uerr != nil || !u.CredentialsSynced {
+			return false
+		}
+		mu.Lock()
+		hits := syncHits
+		mu.Unlock()
+		return hits >= 3
+	})
 }

@@ -243,7 +243,34 @@ func TestRound9P2ReEnableOfflineAndOnlineServerReconcilesCredentialsSyncedAndOut
 		if st != http.StatusOK {
 			t.Fatalf("demote status=%d body=%s", st, string(raw))
 		}
-		attachAckingWSAgent(t, ts.URL, rt, srv, tok, sec)
+		agent := attachAckingWSAgent(t, ts.URL, rt, srv, tok, sec)
+		go func() {
+			for {
+				select {
+				case env := <-agent.received:
+					if env.Type == agenthub.MsgRateLimitPush {
+						var rl agenthub.RateLimitPushPayload
+						if json.Unmarshal(env.Payload, &rl) == nil {
+							ackRaw, _ := json.Marshal(agenthub.RateLimitAckPayload{
+								OK:      true,
+								Version: rl.Version,
+								Applied: len(rl.Users),
+							})
+							_ = agent.writeJSON(agenthub.Envelope{
+								ID:        "rl-ack-" + env.ID,
+								Type:      agenthub.MsgRateLimitAck,
+								Timestamp: time.Now().UTC().Unix(),
+								ServerID:  srv.ID,
+								ReplyTo:   env.ID,
+								Payload:   ackRaw,
+							})
+						}
+					}
+				case <-agent.closed:
+					return
+				}
+			}
+		}()
 
 		st, raw = doAdminJSON(t, ts.Client(), ts.URL, adminTok, http.MethodPut, "/api/servers/"+itoa64(srv.ID), map[string]any{
 			"name": srv.Name, "host": srv.Host, "role": agenthub.RoleFull,
@@ -316,20 +343,76 @@ func TestRound9P3aOfflineOutboxSurvivesFlushWithoutWipingSQLiteDirtyRows(t *test
 			t.Fatalf("flushOutbox wiped dirty_forward_servers row while server offline! got %d", got)
 		}
 
-		// Now connect WS agent that ACKs both xray.config.sync and forward.sync.
+		// Now connect WS agent that ACKs xray.config.sync, ratelimit.push, forward.sync, and tunnel.sync.
 		agent := attachAckingWSAgent(t, ts.URL, rt, srv, tok, sec)
 		go func() {
-			for env := range agent.received {
-				if env.Type == agenthub.MsgForwardSync {
-					resRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: 1, ActiveEngine: "builtin"})
-					_ = agent.writeJSON(agenthub.Envelope{
-						ID:        "fwd-ack-" + env.ID,
-						Type:      agenthub.MsgForwardSyncResult,
-						Timestamp: time.Now().UTC().Unix(),
-						ServerID:  srv.ID,
-						ReplyTo:   env.ID,
-						Payload:   resRaw,
-					})
+			for {
+				select {
+				case env := <-agent.received:
+					switch env.Type {
+					case agenthub.MsgForwardSync:
+						var fwd agenthub.ForwardSyncPayload
+						if json.Unmarshal(env.Payload, &fwd) == nil {
+							resRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: fwd.Version, ActiveEngine: "relay"})
+							_ = agent.writeJSON(agenthub.Envelope{
+								ID:        "fwd-ack-" + env.ID,
+								Type:      agenthub.MsgForwardSyncResult,
+								Timestamp: time.Now().UTC().Unix(),
+								ServerID:  srv.ID,
+								ReplyTo:   env.ID,
+								Payload:   resRaw,
+							})
+						}
+					case agenthub.MsgTunnelSync:
+						var tun forward.AgentTunnelSyncPayload
+						if json.Unmarshal(env.Payload, &tun) == nil {
+							activeServers := make([]string, 0, len(tun.Servers))
+							for _, s := range tun.Servers {
+								if s.Enabled {
+									activeServers = append(activeServers, s.TunnelID)
+								}
+							}
+							connectedClients := make([]string, 0, len(tun.Clients))
+							for _, c := range tun.Clients {
+								if c.Enabled {
+									connectedClients = append(connectedClients, c.TunnelID)
+								}
+							}
+							resRaw, _ := json.Marshal(forward.AgentTunnelSyncResult{
+								OK:               true,
+								Version:          tun.Version,
+								ActiveServers:    activeServers,
+								ConnectedClients: connectedClients,
+							})
+							_ = agent.writeJSON(agenthub.Envelope{
+								ID:        "tun-ack-" + env.ID,
+								Type:      agenthub.MsgTunnelSyncResult,
+								Timestamp: time.Now().UTC().Unix(),
+								ServerID:  srv.ID,
+								ReplyTo:   env.ID,
+								Payload:   resRaw,
+							})
+						}
+					case agenthub.MsgRateLimitPush:
+						var rl agenthub.RateLimitPushPayload
+						if json.Unmarshal(env.Payload, &rl) == nil {
+							ackRaw, _ := json.Marshal(agenthub.RateLimitAckPayload{
+								OK:      true,
+								Version: rl.Version,
+								Applied: len(rl.Users),
+							})
+							_ = agent.writeJSON(agenthub.Envelope{
+								ID:        "rl-ack-" + env.ID,
+								Type:      agenthub.MsgRateLimitAck,
+								Timestamp: time.Now().UTC().Unix(),
+								ServerID:  srv.ID,
+								ReplyTo:   env.ID,
+								Payload:   ackRaw,
+							})
+						}
+					}
+				case <-agent.closed:
+					return
 				}
 			}
 		}()
@@ -393,6 +476,10 @@ func TestRound9P3aOfflineOutboxSurvivesFlushWithoutWipingSQLiteDirtyRows(t *test
 			t.Fatal(err)
 		}
 		var xrayCfg agenthub.ConfigSyncPayload
+		var rlPayload agenthub.RateLimitPushPayload
+		var rlEnvID string
+		var fwdPayload agenthub.ForwardSyncPayload
+		var fwdEnvID string
 		xrayCount, rlCount, fwdCount := 0, 0, 0
 		for _, env := range cmdResp.Commands {
 			switch env.Type {
@@ -401,30 +488,37 @@ func TestRound9P3aOfflineOutboxSurvivesFlushWithoutWipingSQLiteDirtyRows(t *test
 				_ = json.Unmarshal(env.Payload, &xrayCfg)
 			case agenthub.MsgRateLimitPush:
 				rlCount++
+				_ = json.Unmarshal(env.Payload, &rlPayload)
+				rlEnvID = env.ID
 			case agenthub.MsgForwardSync:
 				fwdCount++
+				_ = json.Unmarshal(env.Payload, &fwdPayload)
+				fwdEnvID = env.ID
 			}
 		}
 		if xrayCount != 1 || rlCount != 1 || fwdCount != 1 {
 			t.Fatalf("expected coalesced singleton commands xray=1 rl=1 fwd=1, got xray=%d rl=%d fwd=%d", xrayCount, rlCount, fwdCount)
 		}
-		// ratelimit dirty clears on HTTP command delivery.
-		if got := countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ? AND kind = 'ratelimit'`, httpSrv.ID); got != 0 {
-			t.Fatalf("expected ratelimit dirty cleared after HTTP command delivery, got %d", got)
+		// R4-03: ratelimit dirty MUST remain retained after HTTP command delivery until agent reports ratelimit.ack.
+		if got := countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ? AND kind = 'ratelimit'`, httpSrv.ID); got != 1 {
+			t.Fatalf("expected ratelimit dirty retained after HTTP command delivery before ack, got %d", got)
 		}
 
-		// Report xray + forward ACKs via POST /api/agent/report.
+		// Report xray + ratelimit + forward ACKs via POST /api/agent/report.
+		nowUnix := time.Now().UTC().Unix()
 		xrayResRaw, _ := json.Marshal(agenthub.ConfigSyncResultPayload{OK: true, OpID: xrayCfg.OpID, Version: xrayCfg.Version, ConfigHash: xrayCfg.ConfigHash})
-		fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: 1, ActiveEngine: "builtin"})
+		rlAckRaw, _ := json.Marshal(agenthub.RateLimitAckPayload{OK: true, Version: rlPayload.Version, Applied: len(rlPayload.Users)})
+		fwdResRaw, _ := json.Marshal(agenthub.ForwardStatusPayload{OK: true, Version: fwdPayload.Version, ActiveEngine: "relay"})
 		repSt, repRaw := postSignedAgent(t, ts.Client(), ts.URL, "/api/agent/report", httpCreated.AgentToken, httpCreated.HMACSecret, []agenthub.Envelope{
-			{ID: "ack-x", Type: agenthub.MsgXrayConfigSyncResult, Timestamp: time.Now().UTC().Unix(), ServerID: httpSrv.ID, ReplyTo: xrayCfg.OpID, Payload: xrayResRaw},
-			{ID: "ack-f", Type: agenthub.MsgForwardSyncResult, Timestamp: time.Now().UTC().Unix(), ServerID: httpSrv.ID, Payload: fwdResRaw},
+			{ID: "ack-x", Type: agenthub.MsgXrayConfigSyncResult, Timestamp: nowUnix, ServerID: httpSrv.ID, ReplyTo: xrayCfg.OpID, Payload: xrayResRaw},
+			{ID: "ack-rl", Type: agenthub.MsgRateLimitAck, Timestamp: nowUnix, ServerID: httpSrv.ID, ReplyTo: rlEnvID, Payload: rlAckRaw},
+			{ID: "ack-f", Type: agenthub.MsgForwardSyncResult, Timestamp: nowUnix, ServerID: httpSrv.ID, ReplyTo: fwdEnvID, Payload: fwdResRaw},
 		})
 		if repSt != http.StatusOK {
 			t.Fatalf("POST /api/agent/report status=%d body=%s", repSt, string(repRaw))
 		}
-		waitForCondition(t, 3*time.Second, "HTTP xray_full and forward dirty cleared on ACK", func() bool {
-			return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ? AND kind = 'xray_full'`, httpSrv.ID) == 0 &&
+		waitForCondition(t, 3*time.Second, "HTTP xray_full, ratelimit, and forward dirty cleared on ACK", func() bool {
+			return countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ?`, httpSrv.ID) == 0 &&
 				countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_forward_servers WHERE server_id = ?`, httpSrv.ID) == 0
 		})
 
@@ -461,11 +555,19 @@ func TestRound9P3aOfflineOutboxSurvivesFlushWithoutWipingSQLiteDirtyRows(t *test
 		if err := json.Unmarshal(pullRaw, &pullResp); err != nil {
 			t.Fatal(err)
 		}
-		if pullResp.RateLimits == nil || !pullResp.RateLimits.ReplaceAll {
-			t.Fatalf("expected PullConfigResponse.RateLimits ReplaceAll=true")
+		if pullResp.RateLimits == nil || !pullResp.RateLimits.ReplaceAll || pullResp.RateLimits.Version <= 0 {
+			t.Fatalf("expected PullConfigResponse.RateLimits ReplaceAll=true with positive version, got %+v", pullResp.RateLimits)
+		}
+		// R4-03: Pull ratelimit dirty MUST remain persisted until follow-up poll confirms ratelimit_version.
+		if got := countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ? AND kind = 'ratelimit'`, pullSrv.ID); got != 1 {
+			t.Fatalf("expected ratelimit dirty retained after initial Pull delivery before version ack, got %d", got)
+		}
+		pullAckSt, pullAckRaw := getSignedAgent(t, ts.Client(), ts.URL, "/api/agent/config?version="+itoa64(pullResp.Version)+"&ratelimit_version="+itoa64(pullResp.RateLimits.Version), pullCreated.AgentToken, pullCreated.HMACSecret)
+		if pullAckSt != http.StatusOK {
+			t.Fatalf("GET /api/agent/config ack status=%d body=%s", pullAckSt, string(pullAckRaw))
 		}
 		if got := countTableRowsForServer(t, rt, `SELECT COUNT(*) FROM dirty_sync_servers WHERE server_id = ? AND kind = 'ratelimit'`, pullSrv.ID); got != 0 {
-			t.Fatalf("expected ratelimit dirty cleared after Pull config delivery, got %d", got)
+			t.Fatalf("expected ratelimit dirty cleared after Pull config confirmed ratelimit_version=%d, got %d", pullResp.RateLimits.Version, got)
 		}
 	})
 }

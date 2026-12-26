@@ -29,8 +29,9 @@ const (
 	defaultWSWriteTimeout  = 10 * time.Second
 	defaultLongPollMax     = 30 * time.Second
 	defaultOpsBufferSize   = 512
-	defaultQueueCap        = 256
-	defaultRequestTimeout  = 20 * time.Second
+	defaultQueueCap           = 256
+	defaultRequestTimeout     = 20 * time.Second
+	defaultModeSwitchTimeout  = 30 * time.Second
 	liteLandingMaxProbeCon = 4
 	defaultProbeCon        = 16
 	maxProbeCon            = 32
@@ -39,10 +40,11 @@ const (
 )
 
 var (
-	ErrUnknownTask       = errors.New("ops task not found")
-	ErrRequestClosed     = errors.New("hub closed")
+	ErrUnknownTask          = errors.New("ops task not found")
+	ErrRequestClosed        = errors.New("hub closed")
 	ErrSyncQueuedOffline    = errors.New("agenthub: command queued for offline or non-ws agent")
 	ErrAgentSyncRejected    = errors.New("agenthub: agent rejected xray config sync")
+	ErrModeSwitchRejected   = errors.New("agenthub: agent rejected xray mode switch")
 	errInvalidReportPayload = errors.New("agenthub: invalid report payload")
 )
 
@@ -67,6 +69,18 @@ type NginxDeployResultCallback func(serverID int64, res NginxDeployResultPayload
 // ConfigSyncResultCallback receives xray.config.sync_result frames (and confirmed heartbeats).
 type ConfigSyncResultCallback func(serverID int64, res ConfigSyncResultPayload)
 
+// RateLimitAckCallback receives ratelimit.ack frames reported by any agent.
+type RateLimitAckCallback func(serverID int64, ack RateLimitAckPayload)
+
+// XrayModeSwitchSuccessCallback is invoked after an authorized xray.mode.switch persists a new mode.
+type XrayModeSwitchSuccessCallback func(serverID int64, activeMode string, needFullSync bool)
+
+type pendingModeSwitch struct {
+	cmdID      string
+	targetMode string
+	syncWait   bool
+}
+
 // AgentRegisterCallback receives agent.register frames (and cold-boot HTTP reconnect heartbeats).
 type AgentRegisterCallback func(serverID int64, reg RegisterPayload)
 
@@ -78,6 +92,22 @@ type QueueDrainedHook func(ctx context.Context, srv *ServerRecord, cmds []Envelo
 
 // PullConfigProvider supplies full configuration and rate limit snapshots to Pull-mode agents.
 type PullConfigProvider func(ctx context.Context, serverID int64, clientVersion int64) (*PullConfigResponse, error)
+
+type pullRateLimitVersionKey struct{}
+
+// WithPullRateLimitVersion attaches the Pull agent's reported ratelimit_version query parameter to ctx.
+func WithPullRateLimitVersion(ctx context.Context, version int64) context.Context {
+	return context.WithValue(ctx, pullRateLimitVersionKey{}, version)
+}
+
+// PullRateLimitVersionFromContext returns the Pull agent's reported ratelimit_version if provided.
+func PullRateLimitVersionFromContext(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(pullRateLimitVersionKey{}).(int64)
+	return v, ok
+}
 
 // HubOptions configures the central AgentHub.
 type HubOptions struct {
@@ -117,8 +147,11 @@ type Hub struct {
 	forwardStatusCallbacks    []ForwardStatusCallback
 	tunnelSyncCallbacks       []TunnelSyncResultCallback
 	nginxDeployCallbacks      []NginxDeployResultCallback
-	configSyncResultCallbacks []ConfigSyncResultCallback
-	registerCallbacks         []AgentRegisterCallback
+	configSyncResultCallbacks  []ConfigSyncResultCallback
+	rateLimitAckCallbacks      []RateLimitAckCallback
+	modeSwitchSuccessCallbacks []XrayModeSwitchSuccessCallback
+	pendingModeSwitches        map[int64]pendingModeSwitch
+	registerCallbacks          []AgentRegisterCallback
 	beforeQueueDrain          BeforeQueueDrainHook
 	onQueueDrained            QueueDrainedHook
 	seenReports               map[int64]map[string]int64
@@ -315,6 +348,8 @@ func replaceableCommandKind(env Envelope) string {
 	switch env.Type {
 	case MsgAgentRegisterAck:
 		return MsgAgentRegisterAck
+	case MsgXrayModeSwitch:
+		return MsgXrayModeSwitch
 	case MsgForwardSync:
 		return "forward.sync"
 	case MsgTunnelSync:
@@ -576,9 +611,10 @@ func NewHub(opts HubOptions) (*Hub, error) {
 		queues:         make(map[int64]*commandQueue),
 		pendingReplies: make(map[string]chan Envelope),
 		snapshots:      make(map[int64]*ServerSnapshot),
-		opsTasks:       make(map[string]*opsStreamHub),
-		syncCBWorkers:  make(map[int64]*serverCallbackWorker),
-		statsLocks:     make(map[int64]*sync.Mutex),
+		opsTasks:            make(map[string]*opsStreamHub),
+		syncCBWorkers:       make(map[int64]*serverCallbackWorker),
+		statsLocks:          make(map[int64]*sync.Mutex),
+		pendingModeSwitches: make(map[int64]pendingModeSwitch),
 	}, nil
 }
 
@@ -702,6 +738,26 @@ func (h *Hub) OnConfigSyncResult(cb ConfigSyncResultCallback) {
 	}
 	h.mu.Lock()
 	h.configSyncResultCallbacks = append(h.configSyncResultCallbacks, cb)
+	h.mu.Unlock()
+}
+
+// OnRateLimitAck registers a downstream consumer for agent ratelimit.ack frames.
+func (h *Hub) OnRateLimitAck(cb RateLimitAckCallback) {
+	if cb == nil {
+		return
+	}
+	h.mu.Lock()
+	h.rateLimitAckCallbacks = append(h.rateLimitAckCallbacks, cb)
+	h.mu.Unlock()
+}
+
+// OnXrayModeSwitchSuccess registers a downstream consumer invoked after an authorized xray.mode.switch completes.
+func (h *Hub) OnXrayModeSwitchSuccess(fn XrayModeSwitchSuccessCallback) {
+	if fn == nil {
+		return
+	}
+	h.mu.Lock()
+	h.modeSwitchSuccessCallbacks = append(h.modeSwitchSuccessCallbacks, fn)
 	h.mu.Unlock()
 }
 
@@ -968,12 +1024,40 @@ func writeAuthError(w http.ResponseWriter, err error) {
 	writeAgentJSON(w, status, map[string]string{"error": err.Error()})
 }
 
-func (h *Hub) buildRegisterAck(srv *ServerRecord, agentConfigVer int64) RegisterAckPayload {
+func (h *Hub) effectiveAckXrayMode(srv *ServerRecord, reportedMode string) string {
+	if srv == nil {
+		return ""
+	}
+	reportedMode = strings.TrimSpace(reportedMode)
+	if serverSupportsXrayPolicy(srv) && reportedMode != "" {
+		h.mu.RLock()
+		p, ok := h.pendingModeSwitches[srv.ID]
+		h.mu.RUnlock()
+		if ok && reportedMode == p.targetMode {
+			return p.targetMode
+		}
+	}
+	return srv.XrayMode
+}
+
+func (h *Hub) clearPendingModeSwitch(serverID int64, cmdID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cmdID == "" {
+		delete(h.pendingModeSwitches, serverID)
+		return
+	}
+	if p, ok := h.pendingModeSwitches[serverID]; ok && p.cmdID == cmdID {
+		delete(h.pendingModeSwitches, serverID)
+	}
+}
+
+func (h *Hub) buildRegisterAck(srv *ServerRecord, agentConfigVer int64, reportedXrayMode string) RegisterAckPayload {
 	return RegisterAckPayload{
 		ServerID:             srv.ID,
 		Role:                 srv.Role,
 		CommMode:             srv.CommMode,
-		XrayMode:             srv.XrayMode,
+		XrayMode:             h.effectiveAckXrayMode(srv, reportedXrayMode),
 		AgentDomain:          srv.AgentDomain,
 		BackupMasterURLs:     append([]string(nil), srv.BackupMasterURLs...),
 		ConfigVersion:        srv.ConfigVersion,
@@ -1119,11 +1203,11 @@ func (h *Hub) wsInboundWorker(ctx context.Context, srv *ServerRecord, sess *wsSe
 func isInlineRPCReplyType(msgType string) bool {
 	switch msgType {
 	case MsgXrayConfigSyncResult,
+		MsgXrayModeSwitchResult,
 		MsgXrayInboundsScanResp,
 		MsgAgentLogsResp,
 		MsgRealityProbeResp,
 		MsgNginxDeployResult,
-		MsgForwardSyncResult,
 		MsgTunnelSyncResult,
 		MsgForwardHopProbeResp,
 		MsgForwardIperf3Resp,
@@ -1132,6 +1216,24 @@ func isInlineRPCReplyType(msgType string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (h *Hub) deliverPendingReply(env Envelope) {
+	if env.ReplyTo == "" {
+		return
+	}
+	h.mu.Lock()
+	ch, ok := h.pendingReplies[env.ReplyTo]
+	if ok {
+		delete(h.pendingReplies, env.ReplyTo)
+	}
+	h.mu.Unlock()
+	if ok {
+		select {
+		case ch <- env:
+		default:
+		}
 	}
 }
 
@@ -1152,10 +1254,16 @@ func (h *Hub) wsReadPump(ctx context.Context, srv *ServerRecord, sess *wsSession
 			continue
 		}
 		env.ServerID = srv.ID
-		// Deliver RPC replies inline and non-blockingly immediately so wsReadPump
-		// can never stall behind queued stats/heartbeat frames.
-		if env.ReplyTo != "" || isInlineRPCReplyType(env.Type) {
-			if ack, err := h.processIncomingEnvelope(ctx, srv, env); err == nil && ack != nil {
+		// Wake any RPC waiter inline with zero DB I/O before queuing or dispatching.
+		if env.ReplyTo != "" {
+			h.deliverPendingReply(env)
+		}
+		// Keep strictly zero-DB inline reply/stream frames on the fast path;
+		// offload all DB-touching and ordered control frames (agent.register, agent.heartbeat,
+		// stats.report, forward.status, forward.sync_result, ratelimit.ack, etc.) to the
+		// per-session FIFO inboundQueue so wsReadPump performs 0 SQLite queries (8.2 / 10.4).
+		if isInlineRPCReplyType(env.Type) {
+			if ack, err := h.processIncomingEnvelopeWithMode(ctx, srv, env, true); err == nil && ack != nil {
 				if raw, merr := json.Marshal(ack); merr == nil {
 					select {
 					case sess.send <- raw:
@@ -1167,24 +1275,9 @@ func (h *Hub) wsReadPump(ctx context.Context, srv *ServerRecord, sess *wsSession
 			}
 			continue
 		}
-		// Offload stats reports and heartbeats into the non-blocking bounded FIFO deque
-		// so wsReadPump immediately continues reading xray.config.sync_result frames.
-		if env.Type == MsgStatsReport || env.Type == MsgAgentHeartbeat {
-			if !sess.inboundQueue.push(env, len(data)) {
-				// Hard memory/frame cap hit: disconnect slow session so the agent retries unacked reports.
-				return
-			}
-			continue
-		}
-		if ack, err := h.processIncomingEnvelope(ctx, srv, env); err == nil && ack != nil {
-			if raw, merr := json.Marshal(ack); merr == nil {
-				select {
-				case sess.send <- raw:
-				case <-sess.done:
-					return
-				default:
-				}
-			}
+		if !sess.inboundQueue.push(env, len(data)) {
+			// Hard memory/frame cap hit: disconnect slow session so the agent retries unacked frames.
+			return
 		}
 	}
 }
@@ -1208,23 +1301,13 @@ func (h *Hub) ensureSnapshotLocked(srv *ServerRecord) *ServerSnapshot {
 }
 
 func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, env Envelope) (*Envelope, error) {
+	return h.processIncomingEnvelopeWithMode(ctx, srv, env, false)
+}
+
+func (h *Hub) processIncomingEnvelopeWithMode(ctx context.Context, srv *ServerRecord, env Envelope, asyncDB bool) (*Envelope, error) {
 	now := h.now()
-	// Deliver RPC response to any waiting caller FIRST with zero DB I/O so wsReadPump
-	// can never deadlock against an in-flight RunInStatsTx holding MaxOpenConns(1).
-	if env.ReplyTo != "" {
-		h.mu.Lock()
-		ch, ok := h.pendingReplies[env.ReplyTo]
-		if ok {
-			delete(h.pendingReplies, env.ReplyTo)
-		}
-		h.mu.Unlock()
-		if ok {
-			select {
-			case ch <- env:
-			default:
-			}
-		}
-	}
+	// Deliver RPC response to any waiting caller FIRST with zero DB I/O (safe to call redundantly after wsReadPump).
+	h.deliverPendingReply(env)
 
 	// Refresh handshake-pinned srv metadata for non-inline inbound frames (skipping
 	// MsgOpsStream and inline RPC replies so wsReadPump never blocks on SQLite).
@@ -1272,7 +1355,7 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 			})
 		}
 
-		ackPayload, _ := json.Marshal(h.buildRegisterAck(srv, reg.ConfigVersion))
+		ackPayload, _ := json.Marshal(h.buildRegisterAck(srv, reg.ConfigVersion, reg.XrayMode))
 		return &Envelope{
 			ID:        uuid.NewString(),
 			Type:      MsgAgentRegisterAck,
@@ -1302,6 +1385,30 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 		}
 		return h.processStatsReport(ctx, srv, rep, env.ID, now)
 
+	case MsgXrayModeSwitchResult:
+		var res ModeSwitchResultPayload
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &res); err != nil {
+				return nil, err
+			}
+		}
+		h.mu.RLock()
+		pending, hasPending := h.pendingModeSwitches[srv.ID]
+		h.mu.RUnlock()
+		if !hasPending || (pending.syncWait && env.ReplyTo != "" && env.ReplyTo == pending.cmdID) {
+			return nil, nil
+		}
+		if asyncDB {
+			sid := srv.ID
+			replyTo := env.ReplyTo
+			h.enqueueServerCallback(sid, func() {
+				h.applyModeSwitchResult(context.Background(), sid, replyTo, res)
+			})
+			return nil, nil
+		}
+		h.applyModeSwitchResult(ctx, srv.ID, env.ReplyTo, res)
+		return nil, nil
+
 	case MsgXrayConfigSyncResult:
 		var res ConfigSyncResultPayload
 		if len(env.Payload) > 0 {
@@ -1314,6 +1421,30 @@ func (h *Hub) processIncomingEnvelope(ctx context.Context, srv *ServerRecord, en
 			res.OpID = env.ReplyTo
 		}
 		h.enqueueConfigSyncResultCallbacks(srv.ID, res)
+		return nil, nil
+
+	case MsgRateLimitAck:
+		var ack RateLimitAckPayload
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &ack); err != nil {
+				return nil, err
+			}
+		}
+		if !ack.OK {
+			log.Printf("WARN: agent ratelimit.ack failed on server %d (version=%d): %s", srv.ID, ack.Version, ack.Error)
+		}
+		h.mu.RLock()
+		cbs := append([]RateLimitAckCallback(nil), h.rateLimitAckCallbacks...)
+		h.mu.RUnlock()
+		if len(cbs) > 0 {
+			sid := srv.ID
+			ackCopy := ack
+			h.enqueueServerCallback(sid, func() {
+				for _, cb := range cbs {
+					cb(sid, ackCopy)
+				}
+			})
+		}
 		return nil, nil
 
 	case MsgOpsStream:
@@ -1446,21 +1577,115 @@ func policyDiverged(srv *ServerRecord, hb HeartbeatPayload) bool {
 	if !supportsXray && (hb.XrayRunning || (hb.XrayMode != "" && hb.XrayMode != XrayDisabled)) {
 		return true
 	}
-	if supportsXray && hb.XrayMode == XrayDisabled {
+	if supportsXray && hb.XrayMode != "" && hb.XrayMode != srv.XrayMode {
 		return true
 	}
 	return false
+}
+
+func (h *Hub) isHeartbeatPolicyDiverged(srv *ServerRecord, hb HeartbeatPayload) bool {
+	if !policyDiverged(srv, hb) {
+		return false
+	}
+	if serverSupportsXrayPolicy(srv) && hb.XrayMode != "" {
+		h.mu.RLock()
+		p, ok := h.pendingModeSwitches[srv.ID]
+		h.mu.RUnlock()
+		if ok && hb.XrayMode == p.targetMode {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) commitModeSwitchSuccess(ctx context.Context, serverID int64, cmdID string, res ModeSwitchResultPayload) error {
+	srv, err := h.store.GetServerByID(ctx, serverID)
+	if err != nil {
+		h.clearPendingModeSwitch(serverID, cmdID)
+		return err
+	}
+	if err := CheckServerCommandPermission(srv, MsgXrayModeSwitch, ""); err != nil {
+		h.clearPendingModeSwitch(serverID, cmdID)
+		return err
+	}
+	h.mu.RLock()
+	p, ok := h.pendingModeSwitches[serverID]
+	h.mu.RUnlock()
+	if !ok || p.cmdID != cmdID {
+		return nil
+	}
+	if err := h.store.UpdateServerXrayMode(ctx, serverID, res.ActiveMode); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if cur, exists := h.pendingModeSwitches[serverID]; exists && cur.cmdID == cmdID {
+		delete(h.pendingModeSwitches, serverID)
+	}
+	if snap := h.snapshots[serverID]; snap != nil {
+		snap.XrayMode = res.ActiveMode
+	}
+	cbs := append([]XrayModeSwitchSuccessCallback(nil), h.modeSwitchSuccessCallbacks...)
+	h.mu.Unlock()
+	if len(cbs) > 0 && (res.NeedFullSync || srv.XrayMode != res.ActiveMode) {
+		activeMode := res.ActiveMode
+		needFullSync := res.NeedFullSync
+		h.enqueueServerCallback(serverID, func() {
+			for _, cb := range cbs {
+				cb(serverID, activeMode, needFullSync)
+			}
+		})
+	}
+	return nil
+}
+
+func (h *Hub) applyModeSwitchResult(ctx context.Context, serverID int64, replyTo string, res ModeSwitchResultPayload) {
+	h.mu.RLock()
+	pending, ok := h.pendingModeSwitches[serverID]
+	h.mu.RUnlock()
+	if !ok || pending.syncWait {
+		return
+	}
+	if replyTo != "" {
+		if replyTo != pending.cmdID {
+			return
+		}
+	} else if res.OK && res.ActiveMode != pending.targetMode {
+		return
+	}
+	if !res.OK {
+		log.Printf("WARN: agent xray.mode.switch_result failed on server %d (target=%q active=%q rolled_back=%v): %s",
+			serverID, pending.targetMode, res.ActiveMode, res.RolledBack, res.Error)
+		h.clearPendingModeSwitch(serverID, pending.cmdID)
+		return
+	}
+	if res.ActiveMode == "" || res.ActiveMode != pending.targetMode {
+		log.Printf("WARN: agent xray.mode.switch_result active_mode mismatch on server %d (target=%q active=%q)",
+			serverID, pending.targetMode, res.ActiveMode)
+		h.clearPendingModeSwitch(serverID, pending.cmdID)
+		return
+	}
+	if err := h.commitModeSwitchSuccess(ctx, serverID, pending.cmdID, res); err != nil {
+		log.Printf("WARN: failed persisting xray mode switch on server %d (target=%q): %v",
+			serverID, res.ActiveMode, err)
+	}
 }
 
 // SyncServerSessionPolicy refreshes Hub snapshot/session metadata from the DB and delivers
 // an updated agent.register_ack strictly ordered ahead of subsequent WS frames (or coalesced
 // into the HTTP commandQueue for CommHTTP servers).
 func (h *Hub) SyncServerSessionPolicy(ctx context.Context, serverID int64) error {
+	return h.syncServerSessionPolicy(ctx, serverID, true)
+}
+
+func (h *Hub) syncServerSessionPolicy(ctx context.Context, serverID int64, clearPendingSwitch bool) error {
 	srv, err := h.store.GetServerByID(ctx, serverID)
 	if err != nil {
 		return err
 	}
 	h.mu.Lock()
+	if clearPendingSwitch {
+		delete(h.pendingModeSwitches, serverID)
+	}
 	snap := h.ensureSnapshotLocked(srv)
 	snap.XrayMode = srv.XrayMode
 	agentCfgVer := snap.Metrics.ConfigVersion
@@ -1470,7 +1695,7 @@ func (h *Hub) SyncServerSessionPolicy(ctx context.Context, serverID int64) error
 	}
 	h.mu.Unlock()
 
-	ackPayload, _ := json.Marshal(h.buildRegisterAck(srv, agentCfgVer))
+	ackPayload, _ := json.Marshal(h.buildRegisterAck(srv, agentCfgVer, ""))
 	ackEnv := Envelope{
 		ID:        uuid.NewString(),
 		Type:      MsgAgentRegisterAck,
@@ -1543,8 +1768,10 @@ func (h *Hub) ingestHeartbeat(ctx context.Context, srv *ServerRecord, hb Heartbe
 	cbs := append([]HeartbeatCallback(nil), h.hbCallbacks...)
 	regCbs := append([]AgentRegisterCallback(nil), h.registerCallbacks...)
 	h.mu.Unlock()
-	if policyDiverged(srv, hb) && h.HasActiveWSSession(srv.ID) {
-		_ = h.SyncServerSessionPolicy(ctx, srv.ID)
+	if h.isHeartbeatPolicyDiverged(srv, hb) && h.HasActiveWSSession(srv.ID) {
+		if syncErr := h.syncServerSessionPolicy(ctx, srv.ID, false); syncErr != nil {
+			log.Printf("WARN: failed syncing diverged session policy for server %d: %v", srv.ID, syncErr)
+		}
 	}
 	for _, cb := range cbs {
 		cb(srv.ID, hb)
@@ -1736,7 +1963,7 @@ func (h *Hub) HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	srv = h.ingestHeartbeat(r.Context(), srv, hb, h.now())
-	writeAgentJSON(w, http.StatusOK, h.buildRegisterAck(srv, hb.ConfigVersion))
+	writeAgentJSON(w, http.StatusOK, h.buildRegisterAck(srv, hb.ConfigVersion, hb.XrayMode))
 }
 
 // HandleCommands supports HTTP-mode immediate or long-poll command retrieval (GET /api/agent/commands).
@@ -1941,6 +2168,12 @@ func (h *Hub) HandlePullConfig(w http.ResponseWriter, r *http.Request) {
 			clientVer = v
 		}
 	}
+	providerCtx := r.Context()
+	if rawRLVer := strings.TrimSpace(q.Get("ratelimit_version")); rawRLVer != "" {
+		if rlv, err := strconv.ParseInt(rawRLVer, 10, 64); err == nil && rlv >= 0 {
+			providerCtx = WithPullRateLimitVersion(providerCtx, rlv)
+		}
+	}
 	h.mu.RLock()
 	provider := h.pullProvider
 	beforeHook := h.beforeQueueDrain
@@ -1949,7 +2182,7 @@ func (h *Hub) HandlePullConfig(w http.ResponseWriter, r *http.Request) {
 
 	var resp *PullConfigResponse
 	if provider != nil {
-		resp, err = provider(r.Context(), srv.ID, clientVer)
+		resp, err = provider(providerCtx, srv.ID, clientVer)
 		if err != nil {
 			writeAgentJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -1973,6 +2206,7 @@ func (h *Hub) HandlePullConfig(w http.ResponseWriter, r *http.Request) {
 			PullIntervalSec:      defaultPullSec,
 		}
 	}
+	resp.XrayMode = h.effectiveAckXrayMode(srv, q.Get("xray_mode"))
 	if len(resp.Config) > 0 && resp.Version > 0 {
 		pending = filterStaleConfigSyncCommands(pending, resp.Version)
 	}
@@ -2242,11 +2476,112 @@ func (h *Hub) requestCommandWithID(ctx context.Context, serverID int64, msgID, m
 }
 
 // SwitchXrayMode commands an agent to hot-switch between embedded and external Xray.
+// For online WS agents it waits for xray.mode.switch_result and persists servers.xray_mode
+// only after success. For HTTP/Pull/offline agents it records an authorized pending switch
+// intent and queues the command without prematurely mutating servers.xray_mode.
 func (h *Hub) SwitchXrayMode(ctx context.Context, serverID int64, req ModeSwitchPayload) (string, error) {
+	if h.closed.Load() {
+		return "", ErrRequestClosed
+	}
 	if req.TargetMode != XrayEmbedded && req.TargetMode != XrayExternal {
 		return "", fmt.Errorf("%w: %q", ErrInvalidXrayMode, req.TargetMode)
 	}
-	return h.DispatchCommand(ctx, serverID, MsgXrayModeSwitch, req)
+	srv, err := h.store.GetServerByID(ctx, serverID)
+	if err != nil {
+		return "", err
+	}
+	if err := CheckServerCommandPermission(srv, MsgXrayModeSwitch, ""); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	cmdID := uuid.NewString()
+	env := Envelope{
+		ID:        cmdID,
+		Type:      MsgXrayModeSwitch,
+		Seq:       h.seqCounter.Add(1),
+		Timestamp: h.now().Unix(),
+		ServerID:  serverID,
+		Payload:   raw,
+	}
+
+	h.mu.Lock()
+	sess := h.wsSessions[serverID]
+	if sess == nil {
+		h.pendingModeSwitches[serverID] = pendingModeSwitch{cmdID: cmdID, targetMode: req.TargetMode, syncWait: false}
+		h.mu.Unlock()
+		h.getOrCreateQueue(serverID).push(env)
+		return cmdID, nil
+	}
+	env.Seq = sess.seq.Add(1)
+	data, err := json.Marshal(env)
+	if err != nil {
+		h.mu.Unlock()
+		return "", err
+	}
+	replyCh := make(chan Envelope, 1)
+	h.pendingReplies[cmdID] = replyCh
+	h.pendingModeSwitches[serverID] = pendingModeSwitch{cmdID: cmdID, targetMode: req.TargetMode, syncWait: true}
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		delete(h.pendingReplies, cmdID)
+		h.mu.Unlock()
+	}()
+
+	select {
+	case sess.send <- data:
+	default:
+		h.mu.Lock()
+		delete(h.pendingReplies, cmdID)
+		if p, ok := h.pendingModeSwitches[serverID]; ok && p.cmdID == cmdID {
+			p.syncWait = false
+			h.pendingModeSwitches[serverID] = p
+		}
+		h.mu.Unlock()
+		h.getOrCreateQueue(serverID).push(env)
+		return cmdID, nil
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, defaultModeSwitchTimeout)
+	defer cancel()
+	select {
+	case resp, ok := <-replyCh:
+		if !ok {
+			h.clearPendingModeSwitch(serverID, cmdID)
+			return cmdID, ErrRequestClosed
+		}
+		var res ModeSwitchResultPayload
+		if len(resp.Payload) > 0 {
+			if err := json.Unmarshal(resp.Payload, &res); err != nil {
+				h.clearPendingModeSwitch(serverID, cmdID)
+				return cmdID, fmt.Errorf("decode xray.mode.switch_result: %w", err)
+			}
+		}
+		if !res.OK || res.ActiveMode != req.TargetMode {
+			h.clearPendingModeSwitch(serverID, cmdID)
+			msg := strings.TrimSpace(res.Error)
+			if msg == "" {
+				if res.RolledBack {
+					msg = fmt.Sprintf("switch rolled back (active_mode=%q)", res.ActiveMode)
+				} else {
+					msg = fmt.Sprintf("unexpected active_mode %q (want %q)", res.ActiveMode, req.TargetMode)
+				}
+			}
+			return cmdID, fmt.Errorf("%w: %s", ErrModeSwitchRejected, msg)
+		}
+		if err := h.commitModeSwitchSuccess(ctx, serverID, cmdID, res); err != nil {
+			h.clearPendingModeSwitch(serverID, cmdID)
+			return cmdID, err
+		}
+		return cmdID, nil
+	case <-reqCtx.Done():
+		h.clearPendingModeSwitch(serverID, cmdID)
+		return cmdID, reqCtx.Err()
+	}
 }
 
 func (h *Hub) prepareConfigSync(ctx context.Context, serverID int64, req *ConfigSyncPayload) error {

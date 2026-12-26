@@ -5,7 +5,7 @@ import "testing"
 // mierus:// 官方分享链接直接交给 proxyparser 解析(#115 的兼容层已移除),
 // 端口 / 凭据 / 传输协议之外,handshake-mode 和 udp 也要保留(#130)。
 func TestParseMieruShareURI(t *testing.T) {
-	raw := "mierus://r2RYIiZSxS:GuoNTOfndr@116.126.122.66?handshake-mode=HANDSHAKE_NO_WAIT&mtu=1400&multiplexing=MULTIPLEXING_OFF&port=11211&profile=default&protocol=TCP"
+	raw := "mierus://mieru_demo_user:mieru_demo_pass@198.51.100.10?handshake-mode=HANDSHAKE_NO_WAIT&mtu=1400&multiplexing=MULTIPLEXING_OFF&port=11211&profile=default&protocol=TCP"
 
 	node, err := ParseProxyURL(raw)
 	if err != nil {
@@ -13,10 +13,10 @@ func TestParseMieruShareURI(t *testing.T) {
 	}
 	for key, want := range map[string]any{
 		"type":           "mieru",
-		"server":         "116.126.122.66",
+		"server":         "198.51.100.10",
 		"port":           11211,
-		"username":       "r2RYIiZSxS",
-		"password":       "GuoNTOfndr",
+		"username":       "mieru_demo_user",
+		"password":       "mieru_demo_pass",
 		"transport":      "TCP",
 		"multiplexing":   "MULTIPLEXING_OFF",
 		"mtu":            1400,
@@ -31,7 +31,7 @@ func TestParseMieruShareURI(t *testing.T) {
 
 // 多行明文订阅里的 mierus:// 同样走原生解析。
 func TestParseV2raySubscriptionWithMierus(t *testing.T) {
-	content := "mierus://alice:s3cret@example.com?port=2999&profile=home&protocol=UDP\nss://YWVzLTEyOC1nY206dGVzdA@1.2.3.4:8388#ss\n"
+	content := "mierus://alice:s3cret@example.com?port=2999&profile=home&protocol=UDP\nss://YWVzLTEyOC1nY206dGVzdA@198.51.100.11:8388#ss\n"
 	nodes, err := ParseV2raySubscription(content)
 	if err != nil {
 		t.Fatalf("解析订阅失败: %v", err)
