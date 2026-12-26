@@ -205,13 +205,13 @@ func putBoundedVersionMap(m map[int64]map[int64]int64, serverID, version, target
 	}
 }
 
-func pruneVersionMapLE(m map[int64]map[int64]int64, serverID, version int64) {
+func pruneVersionMapLEOrSeqLE(m map[int64]map[int64]int64, serverID, version, targetSeq int64) {
 	inner := m[serverID]
 	if len(inner) == 0 {
 		return
 	}
-	for v := range inner {
-		if v <= version {
+	for v, seq := range inner {
+		if (version > 0 && v <= version) || (targetSeq > 0 && seq <= targetSeq) {
 			delete(inner, v)
 		}
 	}
@@ -262,15 +262,15 @@ func (s *Service) lookupTunnelDispatchSeq(ctx context.Context, serverID, version
 	return 0, false
 }
 
-func (s *Service) pruneForwardDispatch(serverID, version int64) {
+func (s *Service) pruneForwardDispatch(serverID, version, targetSeq int64) {
 	s.statusMu.Lock()
-	pruneVersionMapLE(s.dispatchedFwd, serverID, version)
+	pruneVersionMapLEOrSeqLE(s.dispatchedFwd, serverID, version, targetSeq)
 	s.statusMu.Unlock()
 }
 
-func (s *Service) pruneTunnelDispatch(serverID, version int64) {
+func (s *Service) pruneTunnelDispatch(serverID, version, targetSeq int64) {
 	s.statusMu.Lock()
-	pruneVersionMapLE(s.dispatchedTun, serverID, version)
+	pruneVersionMapLEOrSeqLE(s.dispatchedTun, serverID, version, targetSeq)
 	s.statusMu.Unlock()
 }
 
@@ -299,7 +299,7 @@ func (s *Service) HandleForwardStatus(serverID int64, status AgentForwardStatusP
 		logger.Warn("Forward dirty ACK CAS failed", "server_id", serverID, "version", status.Version, "error", err)
 		return
 	}
-	s.pruneForwardDispatch(serverID, status.Version)
+	s.pruneForwardDispatch(serverID, status.Version, targetSeq)
 }
 
 // GetServerForwardStatus returns the latest forward.status snapshot reported by serverID.
@@ -367,12 +367,14 @@ func (s *Service) HandleTunnelSyncResult(ctx context.Context, serverID int64, re
 			logger.Warn("Tunnel dirty ACK CAS failed", "server_id", serverID, "version", res.Version, "error", err)
 			return
 		}
-		s.pruneTunnelDispatch(serverID, res.Version)
+		s.pruneTunnelDispatch(serverID, res.Version, targetSeq)
 		return
 	}
 	// Legacy unversioned response: clear only when no newer tunnel mutation raced past dispatch.
-	if err := s.store.clearDirtyTunnelIfUnchangedSeq(baseCtx, serverID); err != nil {
+	if clearedSeq, err := s.store.clearDirtyTunnelIfUnchangedSeq(baseCtx, serverID); err != nil {
 		logger.Warn("Tunnel legacy dirty ACK CAS failed", "server_id", serverID, "error", err)
+	} else if clearedSeq > 0 {
+		s.pruneTunnelDispatch(serverID, 0, clearedSeq)
 	}
 }
 
@@ -837,7 +839,7 @@ func (s *Service) dispatchServerSync(
 					if err := s.store.clearDirtyForwardIfSeqLE(ctx, serverID, dirty.ForwardDirtySeq); err != nil {
 						return fwdStatus, err
 					}
-					s.pruneForwardDispatch(serverID, fwdPayload.Version)
+					s.pruneForwardDispatch(serverID, fwdPayload.Version, dirty.ForwardDirtySeq)
 				}
 			}
 		}

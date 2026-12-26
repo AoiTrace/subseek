@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1270,9 +1271,40 @@ func normalizeDirtyEntry(e DirtyServerEntry) DirtyServerEntry {
 
 func markServersDirtyCapsTx(ctx context.Context, db storage.DBTX, caps map[int64]dirtyCapability, reason string) error {
 	now := dirtyTimestampNow()
+	sids := make([]int64, 0, len(caps))
 	for sid, c := range caps {
-		if sid <= 0 || (!c.forward && !c.tunnel) {
-			continue
+		if sid > 0 && (c.forward || c.tunnel) {
+			sids = append(sids, sid)
+		}
+	}
+	sort.Slice(sids, func(i, j int) bool { return sids[i] < sids[j] })
+	for _, sid := range sids {
+		c := caps[sid]
+		incFwd := boolToInt(c.forward)
+		incTun := boolToInt(c.tunnel)
+		var newFwdSeq, newTunSeq int64
+		if err := db.QueryRowContext(ctx, `
+			INSERT INTO forward_server_sequences (server_id, last_fwd_seq, last_tun_seq)
+			VALUES (
+				?,
+				COALESCE((SELECT forward_dirty_seq FROM dirty_forward_servers WHERE server_id = ?), 0) + ?,
+				COALESCE((SELECT tunnel_dirty_seq FROM dirty_forward_servers WHERE server_id = ?), 0) + ?
+			)
+			ON CONFLICT(server_id) DO UPDATE SET
+				last_fwd_seq = MAX(forward_server_sequences.last_fwd_seq, COALESCE((SELECT forward_dirty_seq FROM dirty_forward_servers WHERE server_id = excluded.server_id), 0)) + ?,
+				last_tun_seq = MAX(forward_server_sequences.last_tun_seq, COALESCE((SELECT tunnel_dirty_seq FROM dirty_forward_servers WHERE server_id = excluded.server_id), 0)) + ?
+			RETURNING last_fwd_seq, last_tun_seq`,
+			sid, sid, incFwd, sid, incTun, incFwd, incTun,
+		).Scan(&newFwdSeq, &newTunSeq); err != nil {
+			return err
+		}
+		fwdVal := int64(0)
+		if c.forward {
+			fwdVal = newFwdSeq
+		}
+		tunVal := int64(0)
+		if c.tunnel {
+			tunVal = newTunSeq
 		}
 		if _, err := db.ExecContext(ctx, `
 			INSERT INTO dirty_forward_servers (
@@ -1281,10 +1313,10 @@ func markServersDirtyCapsTx(ctx context.Context, db storage.DBTX, caps map[int64
 			ON CONFLICT(server_id) DO UPDATE SET
 				reason = excluded.reason,
 				updated_at = excluded.updated_at,
-				forward_dirty_seq = forward_dirty_seq + excluded.forward_dirty_seq,
-				tunnel_dirty_seq = tunnel_dirty_seq + excluded.tunnel_dirty_seq,
-				needs_tunnel_sync = CASE WHEN excluded.needs_tunnel_sync = 1 THEN 1 ELSE needs_tunnel_sync END`,
-			sid, reason, now, boolToInt(c.forward), boolToInt(c.tunnel), boolToInt(c.tunnel),
+				forward_dirty_seq = CASE WHEN ? = 1 THEN excluded.forward_dirty_seq ELSE dirty_forward_servers.forward_dirty_seq END,
+				tunnel_dirty_seq = CASE WHEN ? = 1 THEN excluded.tunnel_dirty_seq ELSE dirty_forward_servers.tunnel_dirty_seq END,
+				needs_tunnel_sync = CASE WHEN ? = 1 THEN 1 ELSE dirty_forward_servers.needs_tunnel_sync END`,
+			sid, reason, now, fwdVal, tunVal, incTun, incFwd, incTun, incTun,
 		); err != nil {
 			return err
 		}
@@ -1384,40 +1416,95 @@ func (s *Store) getDirtyServerEntry(ctx context.Context, serverID int64) (DirtyS
 }
 
 func (s *Store) maxDispatchedVersion(ctx context.Context) (int64, error) {
+	db := storage.DBTXFromContext(ctx, s.db)
 	var maxVer int64
-	err := storage.DBTXFromContext(ctx, s.db).QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(CASE WHEN dispatched_fwd_version >= dispatched_tun_version THEN dispatched_fwd_version ELSE dispatched_tun_version END), 0)
-		FROM dirty_forward_servers`).Scan(&maxVer)
-	if err != nil {
-		if isNoSuchTable(err) {
-			return 0, nil
+	updateMax := func(v int64) {
+		if v > maxVer {
+			maxVer = v
 		}
+	}
+
+	var v1, v2 int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(last_fwd_version), 0), COALESCE(MAX(last_tun_version), 0)
+		FROM forward_server_sequences`).Scan(&v1, &v2); err == nil {
+		updateMax(v1)
+		updateMax(v2)
+	} else if !isNoSuchTable(err) {
 		return 0, err
 	}
+
+	v1, v2 = 0, 0
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(dispatched_fwd_version), 0), COALESCE(MAX(dispatched_tun_version), 0)
+		FROM dirty_forward_servers`).Scan(&v1, &v2); err == nil {
+		updateMax(v1)
+		updateMax(v2)
+	} else if !isNoSuchTable(err) {
+		return 0, err
+	}
+
+	var cv int64
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(config_version), 0) FROM forward_chains`).Scan(&cv); err == nil {
+		updateMax(cv)
+	} else if !isNoSuchTable(err) {
+		return 0, err
+	}
+
 	return maxVer, nil
 }
 
 func (s *Store) recordDispatchedForward(ctx context.Context, serverID, version, targetSeq int64) error {
-	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		UPDATE dirty_forward_servers
-		SET forward_dirty_seq = CASE WHEN forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0 THEN 1 ELSE forward_dirty_seq END,
-		    dispatched_fwd_version = ?,
-		    dispatched_fwd_seq = ?
-		WHERE server_id = ?`,
-		version, targetSeq, serverID,
-	)
-	return err
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dirty_forward_servers
+			SET forward_dirty_seq = CASE WHEN forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0 THEN 1 ELSE forward_dirty_seq END,
+			    dispatched_fwd_version = ?,
+			    dispatched_fwd_seq = ?
+			WHERE server_id = ?`,
+			version, targetSeq, serverID,
+		); err != nil {
+			return err
+		}
+		if serverID > 0 && version > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO forward_server_sequences (server_id, last_fwd_version)
+				VALUES (?, ?)
+				ON CONFLICT(server_id) DO UPDATE SET
+				    last_fwd_version = CASE WHEN excluded.last_fwd_version > forward_server_sequences.last_fwd_version THEN excluded.last_fwd_version ELSE forward_server_sequences.last_fwd_version END`,
+				serverID, version,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) recordDispatchedTunnel(ctx context.Context, serverID, version, targetSeq int64) error {
-	_, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		UPDATE dirty_forward_servers
-		SET dispatched_tun_version = ?,
-		    dispatched_tun_seq = ?
-		WHERE server_id = ?`,
-		version, targetSeq, serverID,
-	)
-	return err
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dirty_forward_servers
+			SET dispatched_tun_version = ?,
+			    dispatched_tun_seq = ?
+			WHERE server_id = ?`,
+			version, targetSeq, serverID,
+		); err != nil {
+			return err
+		}
+		if serverID > 0 && version > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO forward_server_sequences (server_id, last_tun_version)
+				VALUES (?, ?)
+				ON CONFLICT(server_id) DO UPDATE SET
+				    last_tun_version = CASE WHEN excluded.last_tun_version > forward_server_sequences.last_tun_version THEN excluded.last_tun_version ELSE forward_server_sequences.last_tun_version END`,
+				serverID, version,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ClearDirtyServer removes a dirty server marker unconditionally.
@@ -1436,12 +1523,34 @@ func (s *Store) clearDirtyServerIfUnchanged(ctx context.Context, serverID int64,
 }
 
 func (s *Store) clearDirtyForwardIfSeqLE(ctx context.Context, serverID, targetSeq int64) error {
+	if targetSeq <= 0 {
+		return nil
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var acked int64
+		if err := tx.QueryRowContext(ctx, `SELECT acked_fwd_seq FROM forward_server_sequences WHERE server_id = ?`, serverID).Scan(&acked); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if targetSeq <= acked {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO forward_server_sequences (server_id, last_fwd_seq, acked_fwd_seq)
+			VALUES (?, ?, ?)
+			ON CONFLICT(server_id) DO UPDATE SET
+				last_fwd_seq = MAX(forward_server_sequences.last_fwd_seq, excluded.last_fwd_seq),
+				acked_fwd_seq = MAX(forward_server_sequences.acked_fwd_seq, excluded.acked_fwd_seq)`,
+			serverID, targetSeq, targetSeq,
+		); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE dirty_forward_servers
-			SET forward_dirty_seq = CASE WHEN forward_dirty_seq <= ? THEN 0 ELSE forward_dirty_seq END
+			SET forward_dirty_seq = CASE WHEN forward_dirty_seq <= ? THEN 0 ELSE forward_dirty_seq END,
+			    dispatched_fwd_version = CASE WHEN dispatched_fwd_seq <= ? THEN 0 ELSE dispatched_fwd_version END,
+			    dispatched_fwd_seq = CASE WHEN dispatched_fwd_seq <= ? THEN 0 ELSE dispatched_fwd_seq END
 			WHERE server_id = ? AND forward_dirty_seq > 0`,
-			targetSeq, serverID,
+			targetSeq, targetSeq, targetSeq, serverID,
 		); err != nil {
 			return err
 		}
@@ -1456,12 +1565,33 @@ func (s *Store) clearDirtyForwardIfSeqLE(ctx context.Context, serverID, targetSe
 
 func (s *Store) clearDirtyTunnelIfSeqLE(ctx context.Context, serverID, targetSeq int64) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if targetSeq > 0 {
+			var acked int64
+			if err := tx.QueryRowContext(ctx, `SELECT acked_tun_seq FROM forward_server_sequences WHERE server_id = ?`, serverID).Scan(&acked); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if targetSeq <= acked {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO forward_server_sequences (server_id, last_tun_seq, acked_tun_seq)
+				VALUES (?, ?, ?)
+				ON CONFLICT(server_id) DO UPDATE SET
+					last_tun_seq = MAX(forward_server_sequences.last_tun_seq, excluded.last_tun_seq),
+					acked_tun_seq = MAX(forward_server_sequences.acked_tun_seq, excluded.acked_tun_seq)`,
+				serverID, targetSeq, targetSeq,
+			); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE dirty_forward_servers
 			SET tunnel_dirty_seq = CASE WHEN tunnel_dirty_seq <= ? THEN 0 ELSE tunnel_dirty_seq END,
-			    needs_tunnel_sync = CASE WHEN tunnel_dirty_seq <= ? THEN 0 ELSE needs_tunnel_sync END
+			    needs_tunnel_sync = CASE WHEN tunnel_dirty_seq <= ? THEN 0 ELSE needs_tunnel_sync END,
+			    dispatched_tun_version = CASE WHEN dispatched_tun_seq <= ? THEN 0 ELSE dispatched_tun_version END,
+			    dispatched_tun_seq = CASE WHEN dispatched_tun_seq <= ? THEN 0 ELSE dispatched_tun_seq END
 			WHERE server_id = ?`,
-			targetSeq, targetSeq, serverID,
+			targetSeq, targetSeq, targetSeq, targetSeq, serverID,
 		); err != nil {
 			return err
 		}
@@ -1474,12 +1604,41 @@ func (s *Store) clearDirtyTunnelIfSeqLE(ctx context.Context, serverID, targetSeq
 	})
 }
 
-func (s *Store) clearDirtyTunnelIfUnchangedSeq(ctx context.Context, serverID int64) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+func (s *Store) clearDirtyTunnelIfUnchangedSeq(ctx context.Context, serverID int64) (int64, error) {
+	var clearedSeq int64
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var tunSeq, dispVer, dispSeq int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT tunnel_dirty_seq, dispatched_tun_version, dispatched_tun_seq
+			FROM dirty_forward_servers
+			WHERE server_id = ?`, serverID).Scan(&tunSeq, &dispVer, &dispSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if dispVer <= 0 || dispSeq != tunSeq {
+			return nil
+		}
+		if dispSeq > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO forward_server_sequences (server_id, last_tun_seq, acked_tun_seq)
+				VALUES (?, ?, ?)
+				ON CONFLICT(server_id) DO UPDATE SET
+					last_tun_seq = MAX(forward_server_sequences.last_tun_seq, excluded.last_tun_seq),
+					acked_tun_seq = MAX(forward_server_sequences.acked_tun_seq, excluded.acked_tun_seq)`,
+				serverID, dispSeq, dispSeq,
+			); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE dirty_forward_servers
 			SET tunnel_dirty_seq = 0,
-			    needs_tunnel_sync = 0
+			    needs_tunnel_sync = 0,
+			    dispatched_tun_version = 0,
+			    dispatched_tun_seq = 0
 			WHERE server_id = ?
 			  AND dispatched_tun_version > 0
 			  AND dispatched_tun_seq = tunnel_dirty_seq`,
@@ -1487,13 +1646,20 @@ func (s *Store) clearDirtyTunnelIfUnchangedSeq(ctx context.Context, serverID int
 		); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM dirty_forward_servers
 			WHERE server_id = ? AND forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`,
 			serverID,
-		)
-		return err
+		); err != nil {
+			return err
+		}
+		clearedSeq = dispSeq
+		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return clearedSeq, nil
 }
 
 // --- Tunnels ---

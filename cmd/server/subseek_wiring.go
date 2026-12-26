@@ -243,26 +243,32 @@ func (rt *SubseekRuntime) NotifyServerConfigChanged(ctx context.Context, serverI
 	}
 	if rt.Hub != nil && rt.RateLimitSvc != nil {
 		rlBefore := time.Now().UTC().UnixNano()
-		rlSnap, err := buildRateLimitSnapshotForServer(baseCtx, rt.RateLimitSvc, serverID)
-		if err != nil {
-			if !isTerminalDispatchErr(err) {
-				logger.Warn("Subseek 配置变更构建限速快照失败", "server_id", serverID, "error", err)
-				_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", err.Error())
-				needFlush = true
+		pushCalled := false
+		if _, err := rt.RateLimitSvc.PushServerSnapshot(baseCtx, serverID, func(pCtx context.Context, snap *ratelimit.PushPayload) error {
+			pushCalled = true
+			rlSnap := toAgentRateLimitPush(snap)
+			_, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(pCtx, serverID, *rlSnap)
+			if perr != nil {
+				if !isTerminalDispatchErr(perr) {
+					logger.Warn("Subseek 配置变更推送限速快照失败", "server_id", serverID, "error", perr)
+					_ = rt.markServerDirtyLogged(pCtx, serverID, "ratelimit", perr.Error())
+					needFlush = true
+				}
+				return perr
 			}
-		} else if _, deliveredLive, err := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); err != nil {
-			if !isTerminalDispatchErr(err) {
-				logger.Warn("Subseek 配置变更推送限速快照失败", "server_id", serverID, "error", err)
-				_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", err.Error())
-				needFlush = true
+			if !deliveredLive {
+				_ = rt.markServerDirtyLogged(pCtx, serverID, "ratelimit", "queued_offline")
+				if wm, ok := rt.lookupDirtyUpdatedAt(pCtx, serverID, "ratelimit"); ok {
+					rt.recordPendingRLAck(serverID, rlSnap.Version, wm)
+				}
+			} else {
+				rt.recordPendingRLAck(serverID, rlSnap.Version, rlBefore)
 			}
-		} else if !deliveredLive {
-			_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", "queued_offline")
-			if wm, ok := rt.lookupDirtyUpdatedAt(baseCtx, serverID, "ratelimit"); ok {
-				rt.recordPendingRLAck(serverID, rlSnap.Version, wm)
-			}
-		} else {
-			rt.recordPendingRLAck(serverID, rlSnap.Version, rlBefore)
+			return nil
+		}); err != nil && !pushCalled && !isTerminalDispatchErr(err) {
+			logger.Warn("Subseek 配置变更构建限速快照失败", "server_id", serverID, "error", err)
+			_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", err.Error())
+			needFlush = true
 		}
 	}
 	if needFlush {
@@ -313,22 +319,27 @@ func (rt *SubseekRuntime) bootstrapAgentSession(ctx context.Context, serverID in
 		}
 		if rt.Hub != nil && rt.RateLimitSvc != nil {
 			rlBefore := time.Now().UTC().UnixNano()
-			if rlSnap, err := buildRateLimitSnapshotForServer(baseCtx, rt.RateLimitSvc, serverID); err == nil && (hasXrayState || hasDirtyRL || len(rlSnap.Users) > 0) {
-				if _, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(baseCtx, serverID, *rlSnap); (perr != nil && !isTerminalDispatchErr(perr)) || (perr == nil && !deliveredLive) {
+			_, _ = rt.RateLimitSvc.PushServerSnapshot(baseCtx, serverID, func(pCtx context.Context, snap *ratelimit.PushPayload) error {
+				rlSnap := toAgentRateLimitPush(snap)
+				if !(hasXrayState || hasDirtyRL || len(rlSnap.Users) > 0) {
+					return nil
+				}
+				if _, deliveredLive, perr := rt.Hub.PushRateLimitsConfirmedDelivery(pCtx, serverID, *rlSnap); (perr != nil && !isTerminalDispatchErr(perr)) || (perr == nil && !deliveredLive) {
 					reason := "queued_offline"
 					if perr != nil {
 						reason = perr.Error()
 					}
-					_ = rt.markServerDirtyLogged(baseCtx, serverID, "ratelimit", reason)
+					_ = rt.markServerDirtyLogged(pCtx, serverID, "ratelimit", reason)
 					if perr == nil {
-						if wm, ok := rt.lookupDirtyUpdatedAt(baseCtx, serverID, "ratelimit"); ok {
+						if wm, ok := rt.lookupDirtyUpdatedAt(pCtx, serverID, "ratelimit"); ok {
 							rt.recordPendingRLAck(serverID, rlSnap.Version, wm)
 						}
 					}
 				} else if perr == nil && deliveredLive {
 					rt.recordPendingRLAck(serverID, rlSnap.Version, rlBefore)
 				}
-			}
+				return nil
+			})
 		}
 	}
 	if fwd := rt.forwardSvc.Load(); fwd != nil && srv != nil && agenthub.CheckRolePermission(srv.Role, agenthub.MsgForwardSync, "") == nil {
@@ -489,8 +500,24 @@ func (rt *SubseekRuntime) flushOneServerOutbox(ctx context.Context, serverID int
 				} else if gerr == nil && srv != nil && srv.CommMode == agenthub.CommPull {
 					continue
 				}
-				snap, serr := buildRateLimitSnapshotForServer(ctx, rt.RateLimitSvc, d.ServerID)
-				if serr != nil {
+				pushCalled := false
+				if _, serr := rt.RateLimitSvc.PushServerSnapshot(ctx, d.ServerID, func(pCtx context.Context, rlSnap *ratelimit.PushPayload) error {
+					pushCalled = true
+					snap := toAgentRateLimitPush(rlSnap)
+					_, _, perr := rt.Hub.PushRateLimitsConfirmedDelivery(pCtx, d.ServerID, *snap)
+					if perr != nil {
+						if isTerminalDispatchErr(perr) {
+							_ = rt.clearServerDirtyLogged(pCtx, d.ServerID, "ratelimit", d.UpdatedAt)
+							return perr
+						}
+						logger.Warn("Subseek 补偿推送限速快照失败", "server_id", d.ServerID, "error", perr)
+						return perr
+					}
+					// R4-03: Wait for real ratelimit.ack matching snap.Version before clearing d.UpdatedAt,
+					// for both live WS delivery and queued/HTTP long-poll delivery.
+					rt.recordPendingRLAck(d.ServerID, snap.Version, d.UpdatedAt)
+					return nil
+				}); serr != nil && !pushCalled {
 					if isTerminalDispatchErr(serr) {
 						_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "ratelimit", d.UpdatedAt)
 						continue
@@ -498,18 +525,6 @@ func (rt *SubseekRuntime) flushOneServerOutbox(ctx context.Context, serverID int
 					logger.Warn("Subseek 构建补偿限速快照失败", "server_id", d.ServerID, "error", serr)
 					continue
 				}
-				_, _, perr := rt.Hub.PushRateLimitsConfirmedDelivery(ctx, d.ServerID, *snap)
-				if perr != nil {
-					if isTerminalDispatchErr(perr) {
-						_ = rt.clearServerDirtyLogged(ctx, d.ServerID, "ratelimit", d.UpdatedAt)
-						continue
-					}
-					logger.Warn("Subseek 补偿推送限速快照失败", "server_id", d.ServerID, "error", perr)
-					continue
-				}
-				// R4-03: Wait for real ratelimit.ack matching snap.Version before clearing d.UpdatedAt,
-				// for both live WS delivery and queued/HTTP long-poll delivery.
-				rt.recordPendingRLAck(d.ServerID, snap.Version, d.UpdatedAt)
 			}
 		}
 	}
@@ -1971,17 +1986,6 @@ func toAgentRateLimitPush(snap *ratelimit.PushPayload) *agenthub.RateLimitPushPa
 	}
 }
 
-func buildRateLimitSnapshotForServer(ctx context.Context, rlSvc *ratelimit.Service, serverID int64) (*agenthub.RateLimitPushPayload, error) {
-	if rlSvc == nil {
-		return toAgentRateLimitPush(nil), nil
-	}
-	snap, err := rlSvc.BuildServerSnapshot(ctx, serverID)
-	if err != nil {
-		return nil, err
-	}
-	return toAgentRateLimitPush(snap), nil
-}
-
 func resolveBillingMultiplier(_ *sql.DB, billingStore *billing.SQLStore) ledger.BillingResolver {
 	return func(ctx context.Context, serverID int64, delta ledger.UserDelta) int64 {
 		up := delta.UpBytes
@@ -2323,13 +2327,18 @@ func wireSubseekServices(
 				if rlBefore <= 0 {
 					rlBefore = time.Now().UTC().UnixNano()
 				}
-				if rlSnap, serr := buildRateLimitSnapshotForServer(baseCtx, rlSvc, srv.ID); serr == nil && (hasDirtyRL || hasXrayState || len(rlSnap.Users) > 0) {
-					if _, _, perr := hub.PushRateLimitsConfirmedDelivery(baseCtx, srv.ID, *rlSnap); perr != nil && !isTerminalDispatchErr(perr) {
-						_ = rt.markServerDirtyLogged(baseCtx, srv.ID, "ratelimit", perr.Error())
+				_, _ = rlSvc.PushServerSnapshot(baseCtx, srv.ID, func(pCtx context.Context, snap *ratelimit.PushPayload) error {
+					rlSnap := toAgentRateLimitPush(snap)
+					if !(hasDirtyRL || hasXrayState || len(rlSnap.Users) > 0) {
+						return nil
+					}
+					if _, _, perr := hub.PushRateLimitsConfirmedDelivery(pCtx, srv.ID, *rlSnap); perr != nil && !isTerminalDispatchErr(perr) {
+						_ = rt.markServerDirtyLogged(pCtx, srv.ID, "ratelimit", perr.Error())
 					} else if perr == nil && rlBefore > 0 {
 						rt.recordPendingRLAck(srv.ID, rlSnap.Version, rlBefore)
 					}
-				}
+					return nil
+				})
 			}
 			if coldBoot && !needXrayFull && billingSvc != nil {
 				_ = billingSvc.ReplayPendingRevocations(baseCtx, srv.ID)

@@ -302,3 +302,115 @@ func TestRound15R403TxDirtyMarkerAndAsyncPostCommit(t *testing.T) {
 		t.Fatalf("expected 2 total pushes after SweepExpired restore, got %d", finalPushes)
 	}
 }
+
+func TestR1902_ExecWithBusyRetryRecoversTransientSQLiteBusy(t *testing.T) {
+	t.Run("whitebox_injection", func(t *testing.T) {
+		ctx := context.Background()
+
+		var busyCalls int
+		err := execWithBusyRetry(ctx, func() error {
+			busyCalls++
+			if busyCalls <= 3 {
+				return errors.New("database is locked (5) (SQLITE_BUSY)")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("M20 BUG: execWithBusyRetry failed on transient SQLITE_BUSY: %v", err)
+		}
+		if busyCalls != 4 {
+			t.Fatalf("expected exactly 4 calls (3 busy + 1 success), got %d", busyCalls)
+		}
+
+		nonBusyErr := errors.New("syntax error")
+		var nonBusyCalls int
+		err = execWithBusyRetry(ctx, func() error {
+			nonBusyCalls++
+			return nonBusyErr
+		})
+		if !errors.Is(err, nonBusyErr) {
+			t.Fatalf("expected non-busy error %v, got %v", nonBusyErr, err)
+		}
+		if nonBusyCalls != 1 {
+			t.Fatalf("M20 BUG: expected non-busy error to return immediately after 1 call, got %d", nonBusyCalls)
+		}
+	})
+
+	t.Run("dual_pool_cross_connection_contention", func(t *testing.T) {
+		ctx := context.Background()
+		dsn := filepath.Join(t.TempDir(), "rl_r1902_busy.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(0)&_pragma=foreign_keys(ON)"
+
+		db1, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatalf("open db1: %v", err)
+		}
+		db1.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db1.Close() })
+
+		db2, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatalf("open db2: %v", err)
+		}
+		db2.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db2.Close() })
+
+		store1 := NewSQLStore(db1)
+		store2 := NewSQLStore(db2)
+		if err := store1.ensureVersionSchema(ctx); err != nil {
+			t.Fatalf("store1 ensureVersionSchema: %v", err)
+		}
+		if err := store2.ensureVersionSchema(ctx); err != nil {
+			t.Fatalf("store2 ensureVersionSchema: %v", err)
+		}
+
+		conn1, err := db1.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db1.Conn: %v", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_, _ = conn1.ExecContext(context.Background(), "ROLLBACK")
+			}
+			_ = conn1.Close()
+		}()
+
+		if _, err := conn1.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			t.Fatalf("BEGIN IMMEDIATE on db1: %v", err)
+		}
+
+		type nextVerResult struct {
+			ver int64
+			err error
+		}
+		started := make(chan struct{})
+		resCh := make(chan nextVerResult, 1)
+		go func() {
+			close(started)
+			ver, err := store2.NextVersion(ctx, 1)
+			resCh <- nextVerResult{ver: ver, err: err}
+		}()
+
+		<-started
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case res := <-resCh:
+			timer.Stop()
+			t.Fatalf("M20 BUG: store2.NextVersion finished while db1 held BEGIN IMMEDIATE: ver=%d err=%v", res.ver, res.err)
+		case <-timer.C:
+		}
+
+		if _, err := conn1.ExecContext(ctx, "COMMIT"); err != nil {
+			t.Fatalf("COMMIT on db1: %v", err)
+		}
+		committed = true
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("M20 BUG: store2.NextVersion failed under transient SQLITE_BUSY contention: %v", res.err)
+		}
+		if res.ver != 1 {
+			t.Fatalf("expected version 1 from store2.NextVersion, got %d", res.ver)
+		}
+	})
+}

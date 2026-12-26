@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS dirty_forward_servers (
     dispatched_tun_seq     INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS forward_server_sequences (
+    server_id        INTEGER PRIMARY KEY,
+    last_fwd_seq     INTEGER NOT NULL DEFAULT 0,
+    acked_fwd_seq    INTEGER NOT NULL DEFAULT 0,
+    last_tun_seq     INTEGER NOT NULL DEFAULT 0,
+    acked_tun_seq    INTEGER NOT NULL DEFAULT 0,
+    last_fwd_version INTEGER NOT NULL DEFAULT 0,
+    last_tun_version INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS forward_tunnels (
     id                 TEXT PRIMARY KEY,
     chain_id           TEXT REFERENCES forward_chains(id) ON DELETE CASCADE,
@@ -190,6 +200,9 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureDirtyForwardServerColumns(ctx, db); err != nil {
 		return fmt.Errorf("forward: ensure dirty_forward_servers columns: %w", err)
 	}
+	if err := ensureForwardServerSequencesBaseline(ctx, db); err != nil {
+		return fmt.Errorf("forward: ensure forward_server_sequences baseline: %w", err)
+	}
 	if err := backfillRuleRevisions(ctx, db); err != nil {
 		return fmt.Errorf("forward: backfill rule revisions: %w", err)
 	}
@@ -224,6 +237,36 @@ func ensureDirtyForwardServerColumns(ctx context.Context, db *sql.DB) error {
 		UPDATE dirty_forward_servers
 		SET forward_dirty_seq = 1
 		WHERE forward_dirty_seq = 0 AND tunnel_dirty_seq = 0 AND needs_tunnel_sync = 0`)
+	return err
+}
+
+func ensureForwardServerSequencesBaseline(ctx context.Context, db *sql.DB) error {
+	cols := schemaTableColumns(ctx, db, "forward_server_sequences")
+	addCols := []struct {
+		name string
+		ddl  string
+	}{
+		{"last_fwd_version", `ALTER TABLE forward_server_sequences ADD COLUMN last_fwd_version INTEGER NOT NULL DEFAULT 0`},
+		{"last_tun_version", `ALTER TABLE forward_server_sequences ADD COLUMN last_tun_version INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, c := range addCols {
+		if cols[c.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+			return err
+		}
+	}
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO forward_server_sequences (server_id, last_fwd_seq, last_tun_seq, last_fwd_version, last_tun_version)
+		SELECT server_id, forward_dirty_seq, tunnel_dirty_seq, dispatched_fwd_version, dispatched_tun_version
+		FROM dirty_forward_servers
+		WHERE forward_dirty_seq > 0 OR tunnel_dirty_seq > 0 OR dispatched_fwd_version > 0 OR dispatched_tun_version > 0
+		ON CONFLICT(server_id) DO UPDATE SET
+			last_fwd_seq = MAX(forward_server_sequences.last_fwd_seq, excluded.last_fwd_seq),
+			last_tun_seq = MAX(forward_server_sequences.last_tun_seq, excluded.last_tun_seq),
+			last_fwd_version = MAX(forward_server_sequences.last_fwd_version, excluded.last_fwd_version),
+			last_tun_version = MAX(forward_server_sequences.last_tun_version, excluded.last_tun_version)`)
 	return err
 }
 

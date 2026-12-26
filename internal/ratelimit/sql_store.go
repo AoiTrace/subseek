@@ -18,12 +18,65 @@ const sqliteTimeLayout = "2006-01-02 15:04:05"
 type SQLStore struct {
 	db       *sql.DB
 	schemaMu sync.Mutex
+	writeMu  sync.Mutex
 	schemaOK bool
 }
 
 // NewSQLStore wraps an existing SQLite *sql.DB connection.
 func NewSQLStore(db *sql.DB) *SQLStore {
 	return &SQLStore{db: db}
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func execWithBusyRetry(ctx context.Context, fn func() error) error {
+	delay := 5 * time.Millisecond
+	const maxDelay = 50 * time.Millisecond
+	const maxAttempts = 20
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := fn()
+		if !isSQLiteBusyErr(err) {
+			return err
+		}
+		lastErr = err
+		if attempt == maxAttempts-1 {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	return lastErr
+}
+
+// execWrite serializes non-transactional writes in Go before touching SQLite and applies
+// bounded exponential backoff on transient SQLITE_BUSY contention across pools/connections.
+func (s *SQLStore) execWrite(ctx context.Context, fn func(q storage.DBTX) error) error {
+	if storage.TxFromContext(ctx) != nil {
+		return fn(storage.DBTXFromContext(ctx, s.db))
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return execWithBusyRetry(ctx, func() error {
+		return fn(s.db)
+	})
 }
 
 func (s *SQLStore) ensureVersionSchema(ctx context.Context) error {
@@ -33,11 +86,14 @@ func (s *SQLStore) ensureVersionSchema(ctx context.Context) error {
 		return nil
 	}
 	inTx := storage.TxFromContext(ctx) != nil
-	if _, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS ratelimit_version_seq (
-			server_id INTEGER PRIMARY KEY,
-			version   INTEGER NOT NULL DEFAULT 0
-		)`); err != nil {
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		_, err := q.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS ratelimit_version_seq (
+				server_id INTEGER PRIMARY KEY,
+				version   INTEGER NOT NULL DEFAULT 0
+			)`)
+		return err
+	}); err != nil {
 		return fmt.Errorf("ratelimit: ensure ratelimit_version_seq: %w", err)
 	}
 	if !inTx {
@@ -52,13 +108,14 @@ func (s *SQLStore) NextVersion(ctx context.Context, serverID int64) (int64, erro
 	if err := s.ensureVersionSchema(ctx); err != nil {
 		return 0, err
 	}
-	q := storage.DBTXFromContext(ctx, s.db)
 	var ver int64
-	if err := q.QueryRowContext(ctx, `
-		INSERT INTO ratelimit_version_seq (server_id, version)
-		VALUES (?, 1)
-		ON CONFLICT(server_id) DO UPDATE SET version = ratelimit_version_seq.version + 1
-		RETURNING version`, serverID).Scan(&ver); err != nil {
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		return q.QueryRowContext(ctx, `
+			INSERT INTO ratelimit_version_seq (server_id, version)
+			VALUES (?, 1)
+			ON CONFLICT(server_id) DO UPDATE SET version = ratelimit_version_seq.version + 1
+			RETURNING version`, serverID).Scan(&ver)
+	}); err != nil {
 		return 0, err
 	}
 	return ver, nil
@@ -70,15 +127,16 @@ func (s *SQLStore) CurrentVersion(ctx context.Context, serverID int64) (int64, e
 	if err := s.ensureVersionSchema(ctx); err != nil {
 		return 0, err
 	}
-	q := storage.DBTXFromContext(ctx, s.db)
-	if _, err := q.ExecContext(ctx, `
-		INSERT INTO ratelimit_version_seq (server_id, version)
-		VALUES (?, 1)
-		ON CONFLICT(server_id) DO NOTHING`, serverID); err != nil {
-		return 0, err
-	}
 	var ver int64
-	if err := q.QueryRowContext(ctx, `SELECT version FROM ratelimit_version_seq WHERE server_id = ?`, serverID).Scan(&ver); err != nil {
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		if _, err := q.ExecContext(ctx, `
+			INSERT INTO ratelimit_version_seq (server_id, version)
+			VALUES (?, 1)
+			ON CONFLICT(server_id) DO NOTHING`, serverID); err != nil {
+			return err
+		}
+		return q.QueryRowContext(ctx, `SELECT version FROM ratelimit_version_seq WHERE server_id = ?`, serverID).Scan(&ver)
+	}); err != nil {
 		return 0, err
 	}
 	return ver, nil
@@ -170,21 +228,24 @@ func scanRule(row interface{ Scan(dest ...any) error }) (Rule, error) {
 
 func (s *SQLStore) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 	now := formatTime(time.Now().UTC())
-	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		INSERT INTO ratelimit_rules (
-			scope, scope_id, mode, threshold_mbps, sustain_seconds,
-			window_seconds, burst_count, limit_mbps, duration_seconds, cooldown_seconds,
-			enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.Scope, r.ScopeID, r.Mode, r.ThresholdMbps, r.SustainSeconds,
-		r.WindowSeconds, r.BurstCount, r.LimitMbps, r.DurationSeconds, r.CooldownSeconds,
-		boolToInt(r.Enabled), now, now,
-	)
-	if err != nil {
-		return Rule{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	var id int64
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		res, err := q.ExecContext(ctx, `
+			INSERT INTO ratelimit_rules (
+				scope, scope_id, mode, threshold_mbps, sustain_seconds,
+				window_seconds, burst_count, limit_mbps, duration_seconds, cooldown_seconds,
+				enabled, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.Scope, r.ScopeID, r.Mode, r.ThresholdMbps, r.SustainSeconds,
+			r.WindowSeconds, r.BurstCount, r.LimitMbps, r.DurationSeconds, r.CooldownSeconds,
+			boolToInt(r.Enabled), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	}); err != nil {
 		return Rule{}, err
 	}
 	return s.GetRule(ctx, id)
@@ -192,36 +253,43 @@ func (s *SQLStore) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 
 func (s *SQLStore) UpdateRule(ctx context.Context, r Rule) (Rule, error) {
 	now := formatTime(time.Now().UTC())
-	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		UPDATE ratelimit_rules SET
-			scope = ?, scope_id = ?, mode = ?, threshold_mbps = ?, sustain_seconds = ?,
-			window_seconds = ?, burst_count = ?, limit_mbps = ?, duration_seconds = ?,
-			cooldown_seconds = ?, enabled = ?, updated_at = ?
-		WHERE id = ?`,
-		r.Scope, r.ScopeID, r.Mode, r.ThresholdMbps, r.SustainSeconds,
-		r.WindowSeconds, r.BurstCount, r.LimitMbps, r.DurationSeconds,
-		r.CooldownSeconds, boolToInt(r.Enabled), now, r.ID,
-	)
-	if err != nil {
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		res, err := q.ExecContext(ctx, `
+			UPDATE ratelimit_rules SET
+				scope = ?, scope_id = ?, mode = ?, threshold_mbps = ?, sustain_seconds = ?,
+				window_seconds = ?, burst_count = ?, limit_mbps = ?, duration_seconds = ?,
+				cooldown_seconds = ?, enabled = ?, updated_at = ?
+			WHERE id = ?`,
+			r.Scope, r.ScopeID, r.Mode, r.ThresholdMbps, r.SustainSeconds,
+			r.WindowSeconds, r.BurstCount, r.LimitMbps, r.DurationSeconds,
+			r.CooldownSeconds, boolToInt(r.Enabled), now, r.ID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}); err != nil {
 		return Rule{}, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return Rule{}, ErrNotFound
 	}
 	return s.GetRule(ctx, r.ID)
 }
 
 func (s *SQLStore) DeleteRule(ctx context.Context, id int64) error {
-	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `DELETE FROM ratelimit_rules WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.execWrite(ctx, func(q storage.DBTX) error {
+		res, err := q.ExecContext(ctx, `DELETE FROM ratelimit_rules WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *SQLStore) GetRule(ctx context.Context, id int64) (Rule, error) {
@@ -265,22 +333,25 @@ func (s *SQLStore) InsertAudit(ctx context.Context, a Audit) (Audit, error) {
 	if triggeredAt.IsZero() {
 		triggeredAt = time.Now().UTC()
 	}
-	res, err := storage.DBTXFromContext(ctx, s.db).ExecContext(ctx, `
-		INSERT INTO speed_limit_audits (
-			server_id, user_package_id, username, credential_email, rule_id,
-			trigger_mode, observed_mbps, applied_limit_mbps, duration_seconds,
-			action, detail, triggered_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		formatNullInt64(a.ServerID), formatNullInt64(a.UserPackageID),
-		a.Username, a.CredentialEmail, formatNullInt64(a.RuleID),
-		a.TriggerMode, a.ObservedMbps, a.AppliedLimitMbps, a.DurationSeconds,
-		a.Action, a.Detail, formatTime(triggeredAt), formatNullTime(a.ExpiresAt),
-	)
-	if err != nil {
-		return Audit{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	var id int64
+	if err := s.execWrite(ctx, func(q storage.DBTX) error {
+		res, err := q.ExecContext(ctx, `
+			INSERT INTO speed_limit_audits (
+				server_id, user_package_id, username, credential_email, rule_id,
+				trigger_mode, observed_mbps, applied_limit_mbps, duration_seconds,
+				action, detail, triggered_at, expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			formatNullInt64(a.ServerID), formatNullInt64(a.UserPackageID),
+			a.Username, a.CredentialEmail, formatNullInt64(a.RuleID),
+			a.TriggerMode, a.ObservedMbps, a.AppliedLimitMbps, a.DurationSeconds,
+			a.Action, a.Detail, formatTime(triggeredAt), formatNullTime(a.ExpiresAt),
+		)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	}); err != nil {
 		return Audit{}, err
 	}
 	a.ID = id

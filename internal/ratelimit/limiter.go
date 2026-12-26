@@ -491,7 +491,7 @@ func (s *Service) OnPackageLimitsOrNodesChanged(ctx context.Context, _ int64, af
 	for _, sid := range sortedKeys(seen) {
 		mu := s.getServerPushLock(sid)
 		mu.Lock()
-		snap, err := s.BuildServerSnapshot(ctx, sid)
+		snap, err := s.buildServerSnapshotLocked(ctx, sid, true)
 		if err == nil {
 			snap.ReplaceAll = true
 			err = s.pusher.PushRateLimits(ctx, sid, *snap)
@@ -560,7 +560,33 @@ func (s *Service) BuildServerSnapshotReadOnly(ctx context.Context, serverID int6
 	return s.buildServerSnapshot(ctx, serverID, false)
 }
 
+// PushServerSnapshot acquires the per-server push lock across authoritative snapshot read,
+// monotonic version allocation, and pushFn delivery so full snapshots strictly linearize
+// with concurrent incremental PushUserPackage / OnUserPackageRemoved updates (R5-01).
+func (s *Service) PushServerSnapshot(ctx context.Context, serverID int64, pushFn func(ctx context.Context, snap *PushPayload) error) (*PushPayload, error) {
+	mu := s.getServerPushLock(serverID)
+	mu.Lock()
+	defer mu.Unlock()
+	snap, err := s.buildServerSnapshotLocked(ctx, serverID, true)
+	if err != nil {
+		return nil, err
+	}
+	if pushFn != nil {
+		if err := pushFn(ctx, snap); err != nil {
+			return snap, err
+		}
+	}
+	return snap, nil
+}
+
 func (s *Service) buildServerSnapshot(ctx context.Context, serverID int64, bumpVersion bool) (*PushPayload, error) {
+	mu := s.getServerPushLock(serverID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.buildServerSnapshotLocked(ctx, serverID, bumpVersion)
+}
+
+func (s *Service) buildServerSnapshotLocked(ctx context.Context, serverID int64, bumpVersion bool) (*PushPayload, error) {
 	versionFor := func() (int64, error) {
 		if bumpVersion {
 			return s.nextVersionForServer(ctx, serverID)
